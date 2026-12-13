@@ -1,0 +1,104 @@
+package app.vokoma
+
+import android.app.job.JobInfo
+import android.app.job.JobScheduler
+import android.content.ComponentName
+import android.content.Context
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
+import android.os.Build
+import android.os.Environment
+import io.flutter.embedding.engine.FlutterEngine
+import io.flutter.plugin.common.MethodChannel
+import org.json.JSONObject
+import java.net.HttpURLConnection
+import java.security.MessageDigest
+import java.util.concurrent.Executors
+
+object Downloads {
+    private const val JOB = 42
+    private val commands = Executors.newSingleThreadExecutor()
+    private val auth = Executors.newSingleThreadExecutor()
+    val worker = Executors.newSingleThreadExecutor()
+    private var owner: String? = null
+    private var current: DownloadQueue? = null
+
+    fun attach(context: Context, engine: FlutterEngine, askForNotifications: () -> Unit) {
+        val messenger = engine.dartExecutor.binaryMessenger
+        MethodChannel(messenger, "app.vokoma/downloads").setMethodCallHandler { call, result ->
+            if (call.method == "enqueue") {
+                askForNotifications()
+            }
+            val executor = if (call.method in listOf("command", "enqueue", "read")) commands else auth
+            executor.execute {
+                try {
+                    val value = when (call.method) {
+                        "read" -> Session.read(context)
+                        "save" -> {
+                            Session.save(context, call.arguments as String?)
+                            synchronized(this) {
+                                current = null
+                                context.getSystemService(JobScheduler::class.java).cancel(JOB)
+                            }
+                            null
+                        }
+                        "token" -> Session.token(context, call.argument<String>("device")!!,
+                            call.argument<String>("rejected")) { it.openConnection() as HttpURLConnection }
+                        "command", "enqueue" -> synchronized(this) {
+                            val args = JSONObject(call.arguments as String)
+                            val queue = queue(context, args.getString("server"))
+                            val response = queue.command(args)
+                            val action = args.getString("action")
+                            if (action in listOf("enqueue", "resume", "wifi", "start")) {
+                                schedule(context, queue, action == "wifi")
+                            }
+                            response
+                        }
+                        else -> throw DownloadError("Unknown command")
+                    }
+                    result.success(value)
+                } catch (e: Revoked) {
+                    result.error("revoked", "Session expired", null)
+                } catch (e: Exception) {
+                    // Connection errors may include private URLs. Return only
+                    // controlled messages and the exception class.
+                    result.error("download", if (e is DownloadError) e.message else e.javaClass.simpleName, null)
+                }
+            }
+        }
+    }
+
+    fun queue(context: Context, server: String): DownloadQueue {
+        if (owner == server) current?.let { return it }
+        val key = MessageDigest.getInstance("SHA-256").digest(server.toByteArray()).joinToString("") { "%02x".format(it) }
+        val prefs = context.getSharedPreferences("downloads", Context.MODE_PRIVATE)
+        val queue = DownloadQueue(JSONObject(prefs.getString(key, "{}")!!), context.noBackupFilesDir, {
+            context.getExternalFilesDirs(null).filterNotNull().firstOrNull {
+                Environment.getExternalStorageState(it) == Environment.MEDIA_MOUNTED &&
+                    Environment.isExternalStorageRemovable(it)
+            }
+        }) { check(prefs.edit().putString(key, it).commit()) }
+        owner = server
+        current = queue
+        return queue
+    }
+
+    fun pending() = current?.next() != null
+    fun isCurrent(queue: DownloadQueue) = queue === current
+
+    private fun schedule(context: Context, queue: DownloadQueue, replace: Boolean) {
+        val scheduler = context.getSystemService(JobScheduler::class.java)
+        if (queue.next() == null) return
+        if (!replace && scheduler.getPendingJob(JOB) != null) return
+        val job = JobInfo.Builder(JOB, ComponentName(context, DownloadJob::class.java)).setPersisted(true)
+        if (queue.wifi && Build.VERSION.SDK_INT >= 28) {
+            job.setRequiredNetwork(NetworkRequest.Builder()
+                .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED).build())
+        } else {
+            job.setRequiredNetworkType(if (queue.wifi) JobInfo.NETWORK_TYPE_UNMETERED else JobInfo.NETWORK_TYPE_ANY)
+        }
+        if (scheduler.schedule(job.build()) != JobScheduler.RESULT_SUCCESS) throw DownloadError("Could not schedule downloads")
+    }
+}

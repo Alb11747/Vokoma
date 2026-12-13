@@ -67,10 +67,13 @@ class MpvEngine implements PlayerEngine {
 
   @override
   Future<void> open(Uri uri, {Map<String, String> httpHeaders = const {}, String? fileName, bool play = true}) async {
-    _demuxerSeekOffset = hrSeekDemuxerOffsetFor(fileName);
+    _demuxerSeekOffset = hrSeekDemuxerOffsetFor(fileName ?? uri.path);
     await _native.setProperty('hr-seek-demuxer-offset', _demuxerSeekOffset);
     // media_kit passes httpHeaders to mpv's `http-header-fields` option.
-    await _player.open(Media(uri.toString(), httpHeaders: httpHeaders), play: play);
+    await _player.open(
+      Media(uri.scheme == 'file' ? uri.toFilePath() : uri.toString(), httpHeaders: httpHeaders),
+      play: play,
+    );
     _opened = true;
     _emitState();
   }

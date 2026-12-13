@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type { FastifyReply, FastifyRequest } from "fastify";
 import type { FileHandle } from "node:fs/promises";
 import { HttpError } from "../errors.js";
@@ -13,14 +14,27 @@ export async function sendContent(
 ) {
   let transferred = false;
   try {
-    const { size } = await handle.stat();
+    // A path id survives replacement. Bind resumes to the open file instead,
+    // including changes in place, without hashing multi-GB recordings on each seek.
+    const stat = await handle.stat({ bigint: true });
+    const size = Number(stat.size);
+    const tag = createHash("sha256")
+      .update(
+        [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(":"),
+      )
+      .digest("hex");
+    const etag = `"${tag}"`;
+    reply.header("ETag", etag);
+    const validator = request.headers["if-range"];
     reply.header("Accept-Ranges", "bytes").type("application/octet-stream");
     let start = 0,
       end = size - 1,
       status = 200;
     // RFC 9110: Range applies to GET; HEAD describes the full representation.
     const match =
-      request.method === "GET" && request.headers.range
+      request.method === "GET" &&
+      request.headers.range &&
+      (validator === undefined || validator === etag)
         ? /^bytes=(\d*)-(\d*)$/i.exec(request.headers.range.trim())
         : null;
     const first = match?.[1],

@@ -137,3 +137,5 @@ IMAGE=vokoma:local EXPECTED_VERSION=0.0.0 node --test test/image.test.mjs
 
 This checks the actual image as non-root with a read-only root filesystem and a
 writable temporary data directory, including `/api/server` and OpenAPI versions.
+
+File content responses include a strong ETag derived from the open file's device, inode, size and nanosecond modification and change times. Send that tag in If-Range with a resume request. A stale or unsupported validator returns the full response so a client can replace its partial safely.
