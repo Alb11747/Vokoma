@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 
+import 'package:flutter/services.dart';
 import 'package:http/http.dart' as http;
 
 import 'token_store.dart';
@@ -166,17 +167,36 @@ class Api {
     final current = _accessToken;
     if (current != null && current != rejected) return current;
     _accessToken = null;
-    return _refresh();
+    return _refresh(rejected);
   }
 
   void close() => _http.close();
 
   // One refresh at a time: the refresh token rotates, so two parallel
   // refreshes would race and the loser would present a spent token.
-  Future<String> _refresh() => _refreshing ??= _doRefresh().whenComplete(() => _refreshing = null);
+  Future<String> _refresh([String? rejected]) =>
+      _refreshing ??= _doRefresh(rejected).whenComplete(() => _refreshing = null);
 
-  Future<String> _doRefresh() async {
+  Future<String> _doRefresh(String? rejected) async {
     if (_signedOut) throw const SessionExpiredException();
+    // Android's JobService can outlive this isolate. Session.kt owns the
+    // rotating grant for both callers and reuses a newer token on a late 401.
+    if (_store case SecureTokenStore(native: true)) {
+      try {
+        final token = await SecureTokenStore.channel.invokeMethod<String>('token', {
+          'device': deviceId,
+          'rejected': rejected,
+        });
+        if (_signedOut) throw const SessionExpiredException();
+        // The native broker owns expiry. Ask it on every subsequent request.
+        _accessToken = null;
+        return token!;
+      } on PlatformException catch (e) {
+        if (e.code != 'revoked') rethrow;
+        await _signOut(notify: true);
+        throw const SessionExpiredException();
+      }
+    }
     final response = await _http.post(
       _apiUri(server, ['auth', 'refresh']),
       headers: _jsonHeaders,

@@ -1,3 +1,7 @@
+import 'dart:async';
+import 'dart:convert';
+
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 
 import '../../api/api.dart';
@@ -6,8 +10,8 @@ import '../../format.dart';
 import '../benchmark/benchmark_screen.dart';
 import '../benchmark/benchmark_section.dart';
 import '../benchmark/results.dart';
-import '../../updates/update_service.dart';
-import '../player/player_screen.dart';
+import '../downloads/downloads.dart';
+import '../downloads/downloads_screen.dart';
 
 /// Roots, then folders inside a root. Folders first, as the server sorts.
 class BrowserScreen extends StatefulWidget {
@@ -21,6 +25,7 @@ class BrowserScreen extends StatefulWidget {
 }
 
 class _BrowserScreenState extends State<BrowserScreen> {
+  Downloads? _downloads;
   MediaRoot? _root;
   final _folders = <String>[];
   Future<Object>? _load;
@@ -31,7 +36,26 @@ class _BrowserScreenState extends State<BrowserScreen> {
   @override
   void initState() {
     super.initState();
+    if (!kIsWeb && defaultTargetPlatform == TargetPlatform.android) {
+      final downloads = _downloads = Downloads(widget.api.server);
+      unawaited(downloads.start());
+    }
     _reload();
+  }
+
+  @override
+  void dispose() {
+    _downloads?.dispose();
+    super.dispose();
+  }
+
+  void _showDownloads(Downloads downloads) {
+    unawaited(downloads.command('snapshot'));
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => DownloadsScreen(api: widget.api, downloads: downloads),
+      ),
+    );
   }
 
   void _reload() {
@@ -114,6 +138,12 @@ class _BrowserScreenState extends State<BrowserScreen> {
           leading: atTop ? null : IconButton(icon: const Icon(Icons.arrow_back), onPressed: _up),
           title: Text(atTop ? 'Vokoma' : [root.name, ..._folders].join(' / '), overflow: TextOverflow.ellipsis),
           actions: [
+            if (_downloads case final Downloads downloads)
+              IconButton(
+                tooltip: 'Downloads',
+                icon: const Icon(Icons.download_for_offline_outlined),
+                onPressed: () => _showDownloads(downloads),
+              ),
             IconButton(tooltip: 'About / updates', icon: const Icon(Icons.system_update), onPressed: _openAbout),
             IconButton(icon: const Icon(Icons.refresh), tooltip: 'Reload', onPressed: _reload),
             PopupMenuButton<void>(
@@ -160,36 +190,87 @@ class _BrowserScreenState extends State<BrowserScreen> {
   Widget _entryList(MediaRoot root, Listing listing) {
     _shown = listing;
     if (listing.entries.isEmpty) return const Center(child: Text('This folder is empty.'));
-    return ListView.builder(
-      itemCount: listing.entries.length,
-      itemBuilder: (context, i) => switch (listing.entries[i]) {
-        FolderEntry(:final name) => ListTile(
-          leading: const Icon(Icons.folder_outlined),
-          title: Text(name),
-          onTap: () => _openFolder(name),
-        ),
-        final FileEntry file => GestureDetector(
-          onLongPressStart: (d) => _fileMenu(root, listing.path, file, d.globalPosition),
-          onSecondaryTapUp: (d) => _fileMenu(root, listing.path, file, d.globalPosition),
-          child: ListTile(
-            leading: const Icon(Icons.movie_outlined),
-            title: Text(file.name),
-            subtitle: Text(
-              [formatSize(file.sizeBytes), if (file.duration != null) formatDuration(file.duration!)].join(' · '),
-            ),
-            onTap: () {
-              if (UpdateService.instance.installing) return;
-              // Reserve playback before the next frame constructs PlayerScreen.
-              final releasePlayback = UpdateService.instance.reservePlayer();
-              Navigator.of(context).push(
-                MaterialPageRoute<void>(
-                  builder: (_) => PlayerScreen(api: widget.api, file: file, releasePlayback: releasePlayback),
+    final downloads = _downloads;
+    final key = jsonEncode([root.id, listing.path]);
+    final files = listing.entries.whereType<FileEntry>().map(describeFile).toList();
+    return Column(
+      children: [
+        if (downloads != null && files.isNotEmpty)
+          ListenableBuilder(
+            listenable: downloads,
+            builder: (context, _) => Row(
+              children: [
+                TextButton.icon(
+                  icon: const Icon(Icons.download),
+                  label: Text('All (${files.length})'),
+                  onPressed: () {
+                    unawaited(downloads.enqueue(files));
+                    _showDownloads(downloads);
+                  },
                 ),
-              );
+                Expanded(
+                  child: CheckboxListTile(
+                    contentPadding: EdgeInsets.zero,
+                    title: Text('Auto-download next ${downloads.count}'),
+                    value: downloads.folders.containsKey(key),
+                    onChanged: (_) async {
+                      await downloads.toggle(key, files);
+                      if (context.mounted && downloads.error != null) {
+                        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(downloads.error!)));
+                      }
+                    },
+                  ),
+                ),
+              ],
+            ),
+          ),
+        Expanded(
+          child: ListView.builder(
+            itemCount: listing.entries.length,
+            itemBuilder: (context, i) => switch (listing.entries[i]) {
+              FolderEntry(:final name) => ListTile(
+                leading: const Icon(Icons.folder_outlined),
+                title: Text(name),
+                onTap: () => _openFolder(name),
+              ),
+              final FileEntry file => GestureDetector(
+                onLongPressStart: (d) => _fileMenu(root, listing.path, file, d.globalPosition),
+                onSecondaryTapUp: (d) => _fileMenu(root, listing.path, file, d.globalPosition),
+                child: ListTile(
+                  leading: const Icon(Icons.movie_outlined),
+                  title: Text(file.name),
+                  subtitle: Text(
+                    [formatSize(file.sizeBytes), if (file.duration != null) formatDuration(file.duration!)].join(' · '),
+                  ),
+                  trailing: downloads == null
+                      ? null
+                      : ListenableBuilder(
+                          listenable: downloads,
+                          builder: (context, _) {
+                            final row = downloads.find(file.fileId);
+                            return IconButton(
+                              tooltip: row == null ? 'Download' : 'Show downloads',
+                              icon: Icon(
+                                row == null
+                                    ? Icons.download_outlined
+                                    : row['status'] == 'completed'
+                                    ? Icons.offline_pin
+                                    : Icons.downloading,
+                              ),
+                              onPressed: () {
+                                if (row == null) unawaited(downloads.enqueue([describeFile(file)]));
+                                _showDownloads(downloads);
+                              },
+                            );
+                          },
+                        ),
+                  onTap: () => playFile(context, widget.api, file, downloads, folder: key, listing: files),
+                ),
+              ),
             },
           ),
         ),
-      },
+      ],
     );
   }
 }

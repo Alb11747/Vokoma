@@ -584,6 +584,19 @@ test("single, open-ended, suffix and invalid ranges, HEAD, and offsets beyond 4 
   const full = await app.inject({ url, headers });
   assert.equal(full.statusCode, 200);
   assert.equal(full.rawPayload.length, file.sizeBytes);
+  const tag = full.headers.etag;
+  assert.ok(typeof tag === "string" && tag.startsWith('"'));
+  for (const validator of [tag, '"replaced"']) {
+    const resumed = await app.inject({
+      url,
+      headers: { ...headers, range: "bytes=10-", "if-range": validator },
+    });
+    assert.equal(resumed.statusCode, validator === tag ? 206 : 200);
+    assert.deepEqual(
+      resumed.rawPayload,
+      full.rawPayload.subarray(validator === tag ? 10 : 0),
+    );
+  }
   for (const [range, start, end] of [
     ["bytes=0-9", 0, 9],
     ["bytes=10-", 10, file.sizeBytes - 1],

@@ -16,8 +16,9 @@ import 'player_controller.dart';
 /// Plays one file. Keyboard: the M0 hotkeys. Mouse clicks on the video do
 /// nothing. Touch (Android): a tap shows or hides the controls.
 class PlayerScreen extends StatefulWidget {
-  const PlayerScreen({super.key, required this.api, required this.file, required this.releasePlayback});
+  const PlayerScreen({super.key, required this.api, required this.file, required this.releasePlayback, this.localFile});
 
+  final Uri? localFile;
   final Api api;
   final FileEntry file;
   final VoidCallback releasePlayback;
@@ -48,6 +49,11 @@ class _PlayerScreenState extends State<PlayerScreen> {
 
   Future<void> _open() async {
     try {
+      final local = widget.localFile;
+      if (local != null) {
+        await _engine.open(local, fileName: widget.file.name);
+        return;
+      }
       final proxy = await MediaProxy.start(widget.api);
       if (!mounted) return unawaited(proxy.close());
       _proxy = proxy;

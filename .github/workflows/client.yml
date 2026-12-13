@@ -64,6 +64,7 @@ jobs:
       - run: flutter pub get --enforce-lockfile
       # PR artifacts have no release secrets and are debug-signed. Never distribute.
       - run: flutter build apk --release
+      - run: cd android && ./gradlew :app:testDebugUnitTest
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: vokoma-android-apk

@@ -162,3 +162,15 @@ Only the publication job reads them, after rechecking that its main/tag commit i
 an ancestor of origin/main. Dry runs cannot produce updates trusted by the app.
 Failed Windows apply attempts are remembered by version and shown in About / updates;
 the launcher restarts the player on failure instead of closing it on every launch.
+
+## Android offline downloads
+
+The browser's download icon opens Downloads even while the library is loading or unavailable. Use the arrow beside a file or **All** for the files directly in the current folder. Enabling auto-download remembers that folder's server-sorted listing and queues the first eligible files. Playing from the browser refreshes the saved order. Playing a saved file uses the cached order without fetching metadata. The default is three new files per selection, skipping entries already in the queue or on disk.
+
+Downloads default to unmetered Wi-Fi and a 20 GB decimal budget. The queue reserves each file's full size, including paused and failed items. Cancel or delete to free a reservation. Changing storage affects new downloads only. A missing card keeps its reservations until reinserted. The queue is per server and survives signing out, which stops work until another login to that server. Windows keeps its streaming workflow.
+
+Android JobScheduler runs a persisted job independently of Flutter and can defer or preempt it under OS power and quota policies. The job binds connections to the selected network and checks its capabilities. Notification permission is optional. Android uses the same encrypted session key as existing installs. Session.kt serializes refresh and logout for the job and foreground API, with access tokens cached only in memory. An open response can finish after token expiry. Each new request obtains a current token and retries one 401 through the same broker.
+
+The client saves original media. Resume requires the server's strong ETag and a matching range and length. An older server without a validator forces a fresh transfer after interruption. Only a complete file renamed from its partial is eligible for playback. The original name still controls TS seek behavior.
+
+After building the APK, run `cd android && ./gradlew :app:testDebugUnitTest` for queue, network policy and mock HTTP tests. On a phone, verify an upgrade with a saved session, screen lock during a long transfer, loss and return of Wi-Fi, metered Wi-Fi, notification denial, SD removal and reinsertion, process restart, and playback in airplane mode.

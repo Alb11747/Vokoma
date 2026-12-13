@@ -35,6 +35,14 @@ class MainActivity : FlutterActivity() {
 
     override fun configureFlutterEngine(engine: FlutterEngine) {
         super.configureFlutterEngine(engine)
+        Downloads.attach(applicationContext, engine) {
+            if (Build.VERSION.SDK_INT >= 33 && !isFinishing &&
+                checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED &&
+                !getPreferences(MODE_PRIVATE).getBoolean("askedForNotifications", false)) {
+                getPreferences(MODE_PRIVATE).edit().putBoolean("askedForNotifications", true).apply()
+                requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 42)
+            }
+        }
         if (!receiverRegistered) {
             val filter = IntentFilter("app.vokoma.INSTALL_RESULT")
             if (Build.VERSION.SDK_INT >= 33) registerReceiver(installResult, filter, Context.RECEIVER_NOT_EXPORTED)
