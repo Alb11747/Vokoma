@@ -20,7 +20,7 @@ FileEntry asFile(Json row) => FileEntry(row['name'], fileId: row['id'], sizeByte
 List<Json> nextFiles(List<Json> folder, String? after, int count, Set<String> existing) {
   final index = after == null ? -1 : folder.indexWhere((e) => e['id'] == after);
   if (after != null && index < 0) return [];
-  return folder.skip(index + 1).where((e) => !existing.contains(e['id'])).take(count).toList();
+  return folder.skip(index + 1).take(count).where((e) => !existing.contains(e['id'])).toList();
 }
 
 Uri? playbackFile(Json? row) {
@@ -36,7 +36,6 @@ class Downloads extends ChangeNotifier {
   bool _disposed = false;
   Timer? _timer;
   String? error;
-  bool _unavailable = false;
   List<Json> get rows => (state['items'] as List? ?? []).cast<Json>();
   Json get folders => state['folders'] ?? <String, dynamic>{};
   int get count => state['count'] ?? 3;
@@ -58,11 +57,9 @@ class Downloads extends ChangeNotifier {
         jsonEncode({'server': server.toString(), 'action': action, ...args}),
       );
       state = jsonDecode(raw!) as Json;
-      _unavailable = false;
       final skipped = state['skipped'] as int;
       if (action != 'snapshot') error = skipped == 0 ? null : '$skipped skipped because they exceed your budget.';
     } on PlatformException catch (e) {
-      _unavailable = true;
       error = e.message ?? 'Downloads unavailable';
     }
     if (!_disposed) notifyListeners();
@@ -112,31 +109,41 @@ Future<void> playFile(
   List<Json>? listing,
   bool requireLocal = false,
 }) async {
-  Uri? local;
-  if (downloads != null) {
-    await downloads.command('snapshot');
-    if (!context.mounted) return;
-    final row = downloads.find(file.fileId);
-    local = playbackFile(row);
-    // Missing media (including a removed card) must never silently stream.
-    if ((requireLocal || downloads._unavailable || ['missing', 'unavailable'].contains(row?['status'])) &&
-        local == null) {
-      ScaffoldMessenger.of(context)
-          .showSnackBar(const SnackBar(content: Text('Local copy unavailable. Check storage.')));
-      return;
+  final updates = UpdateService.instance;
+  if (updates.installing || updates.playerOpen) return;
+  // Own the reservation before the snapshot yields. PlayerScreen takes
+  // responsibility for releasing it only after successful navigation.
+  final release = updates.reservePlayer();
+  var handedOff = false;
+  try {
+    Uri? local;
+    if (downloads != null) {
+      await downloads.command('snapshot');
+      if (!context.mounted) return;
+      final row = downloads.find(file.fileId);
+      local = playbackFile(row);
+      // Missing media (including a removed card) must never silently stream.
+      if ((requireLocal || ['missing', 'unavailable'].contains(row?['status'])) && local == null) {
+        ScaffoldMessenger.of(context)
+            .showSnackBar(const SnackBar(content: Text('Local copy unavailable. Check storage.')));
+        return;
+      }
+      final key =
+          folder ??
+          downloads.folders.keys
+              .where((k) => (downloads.folders[k] as List).any((e) => e['id'] == file.fileId))
+              .firstOrNull;
+      if (key != null) unawaited(downloads.prefetch(key, after: file.fileId, listing: listing));
     }
-    final key =
-        folder ??
-        downloads.folders.keys
-            .where((k) => (downloads.folders[k] as List).any((e) => e['id'] == file.fileId))
-            .firstOrNull;
-    if (key != null) unawaited(downloads.prefetch(key, after: file.fileId, listing: listing));
+    if (!context.mounted) return;
+    final route = Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => PlayerScreen(api: api, file: file, releasePlayback: release, localFile: local),
+      ),
+    );
+    handedOff = true;
+    await route;
+  } finally {
+    if (!handedOff) release();
   }
-  if (!context.mounted || UpdateService.instance.installing) return;
-  final release = UpdateService.instance.reservePlayer();
-  await Navigator.of(context).push(
-    MaterialPageRoute<void>(
-      builder: (_) => PlayerScreen(api: api, file: file, releasePlayback: release, localFile: local),
-    ),
-  );
 }

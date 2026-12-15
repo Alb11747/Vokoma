@@ -25,8 +25,9 @@ class DownloadJob : JobService() {
         running = params
         Downloads.worker.execute {
             var retry = false
+            var signedOut = false
             try {
-                val session = Session.read(this)?.let { JSONObject(it) } ?: return@execute
+                val session = JSONObject(Session.read(this) ?: throw Revoked())
                 val server = session.getString("server")
                 val device = session.getString("deviceId")
                 val queue = synchronized(Downloads) { Downloads.queue(this, server) }
@@ -49,23 +50,19 @@ class DownloadJob : JobService() {
                             retry = true
                             break
                         }
+                    } catch (e: DownloadError) {
+                        synchronized(Downloads) { queue.finish(row, e.message!!) }
                     } catch (e: Exception) {
-                        synchronized(Downloads) {
-                            if (running !== params || !eligible(params, queue)) {
-                                queue.release(row)
-                                retry = true
-                            } else {
-                                val error = when (e) {
-                                    is DownloadError -> e.message!!
-                                    is Revoked -> "Sign in again"
-                                    else -> "Transfer failed (${e.javaClass.simpleName})"
-                                }
-                                queue.finish(row, error)
-                            }
-                        }
-                        if (retry) break
+                        // Authentication and transport are shared by the
+                        // whole queue. Leave every partial in place and stop.
+                        synchronized(Downloads) { queue.release(row) }
+                        throw e
                     }
                 }
+            } catch (e: Revoked) {
+                // A new login starts the queue again. Do not reschedule a
+                // revoked grant just because outstanding rows still exist.
+                signedOut = true
             } catch (e: Exception) {
                 android.util.Log.e("Downloads", "Queue unavailable (${e.javaClass.simpleName})")
                 retry = true
@@ -74,7 +71,7 @@ class DownloadJob : JobService() {
                     if (running === params) {
                         running = null
                         notifications.cancel(42)
-                        jobFinished(params, retry || Downloads.pending())
+                        jobFinished(params, !signedOut && (retry || Downloads.pending()))
                     }
                 }
             }
@@ -93,6 +90,9 @@ class DownloadJob : JobService() {
 
     private fun eligible(params: JobParameters, queue: DownloadQueue): Boolean {
         val caps = connectivity.getNetworkCapabilities(network(params)) ?: return false
+        // Older schedulers only express ANY/UNMETERED. Check the
+        // selected network again, including VPN transport changes.
+        if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) return false
         return allowed(queue.wifi, caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI),
             caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR),
             caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED))

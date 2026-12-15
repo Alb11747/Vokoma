@@ -45,7 +45,7 @@ object Session {
     fun read(context: Context): String? = synchronized(storageLock) {
         if (!::storage.isInitialized) {
             val store = FlutterSecureStorage(context.applicationContext)
-            awaitResult<Void> { store.initialize(FlutterSecureStorageConfig(emptyMap()), it) }
+            awaitResult<Void> { store.initialize(FlutterSecureStorageConfig(mapOf("resetOnError" to "true")), it) }
             storage = store
         }
         awaitResult<String> { storage.read(key, it) }

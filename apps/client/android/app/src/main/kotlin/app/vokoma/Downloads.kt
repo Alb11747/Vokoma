@@ -77,7 +77,7 @@ object Downloads {
                 Environment.getExternalStorageState(it) == Environment.MEDIA_MOUNTED &&
                     Environment.isExternalStorageRemovable(it)
             }
-        }) { check(prefs.edit().putString(key, it).commit()) }
+        }, isCurrent = ::isCurrent) { check(prefs.edit().putString(key, it).commit()) }
         owner = server
         current = queue
         return queue
@@ -88,14 +88,21 @@ object Downloads {
 
     private fun schedule(context: Context, queue: DownloadQueue, replace: Boolean) {
         val scheduler = context.getSystemService(JobScheduler::class.java)
+        // A policy change also invalidates a dormant job with no queued rows.
+        if (replace) scheduler.cancel(JOB)
         if (queue.next() == null) return
         if (!replace && scheduler.getPendingJob(JOB) != null) return
         val job = JobInfo.Builder(JOB, ComponentName(context, DownloadJob::class.java)).setPersisted(true)
-        if (queue.wifi && Build.VERSION.SDK_INT >= 28) {
-            job.setRequiredNetwork(NetworkRequest.Builder()
-                .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+        if (Build.VERSION.SDK_INT >= 28) {
+            val network = NetworkRequest.Builder()
+                .removeCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
                 .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-                .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED).build())
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+            if (queue.wifi) {
+                network.addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+                    .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
+            }
+            job.setRequiredNetwork(network.build())
         } else {
             job.setRequiredNetworkType(if (queue.wifi) JobInfo.NETWORK_TYPE_UNMETERED else JobInfo.NETWORK_TYPE_ANY)
         }

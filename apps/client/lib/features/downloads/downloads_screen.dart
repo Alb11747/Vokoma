@@ -145,12 +145,15 @@ class DownloadsScreen extends StatelessWidget {
               onPressed: () => action('resume'),
               icon: const Icon(Icons.refresh),
             ),
-          if (status != 'unavailable')
-            IconButton(
-              tooltip: done ? 'Delete local copy' : 'Cancel download',
-              onPressed: () => action('remove'),
-              icon: Icon(done ? Icons.delete_outline : Icons.close),
-            ),
+          IconButton(
+            tooltip: status == 'unavailable'
+                ? 'Forget missing copy'
+                : done
+                ? 'Delete local copy'
+                : 'Cancel download',
+            onPressed: () => action('remove'),
+            icon: Icon(done ? Icons.delete_outline : Icons.close),
+          ),
         ],
       ),
     );
