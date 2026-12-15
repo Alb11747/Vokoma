@@ -10,6 +10,7 @@ import 'package:vokoma/api/api.dart';
 import 'package:vokoma/features/browser/browser_screen.dart';
 import 'package:vokoma/api/token_store.dart';
 import 'package:vokoma/features/downloads/downloads.dart';
+import 'package:vokoma/updates/update_service.dart';
 
 import 'fake_server.dart';
 
@@ -19,7 +20,8 @@ void main() {
       for (final id in ['1', '2', '10', '11', '12']) {'id': id},
     ];
     expect(nextFiles(folder, null, 3, {}), folder.take(3));
-    expect(nextFiles(folder, '1', 2, {'10'}), [folder[1], folder[3]]);
+    expect(nextFiles(folder, '1', 2, {'10'}), [folder[1]]);
+    expect(nextFiles(folder, '1', 2, {'2', '10'}), isEmpty);
     expect(nextFiles(folder, 'gone', 2, {}), isEmpty);
     expect(nextFiles(folder, '12', 2, {}), isEmpty);
   });
@@ -29,6 +31,36 @@ void main() {
     expect(playbackFile({'status': 'completed', 'path': path})?.toFilePath(), path);
     expect(playbackFile({'status': 'active', 'path': path}), isNull);
     expect(playbackFile(null), isNull);
+  });
+
+  testWidgets('playback reserves once while checking storage and releases on a missing copy', (tester) async {
+    final store = MemoryTokenStore()
+      ..session = StoredSession(server: Uri.https('media.example'), refreshToken: 'r', deviceId: 'd');
+    final api = (await Api.restore(store))!;
+    addTearDown(api.close);
+    final downloads = Downloads(api.server);
+    addTearDown(downloads.dispose);
+    final pending = Completer<String>();
+    final messenger = tester.binding.defaultBinaryMessenger;
+    var calls = 0;
+    messenger.setMockMethodCallHandler(SecureTokenStore.channel, (_) {
+      calls++;
+      return pending.future;
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(SecureTokenStore.channel, null));
+    await tester.pumpWidget(const MaterialApp(home: Scaffold(body: Text('Play'))));
+    final context = tester.element(find.text('Play'));
+    Future<void> tap() =>
+        playFile(context, api, const FileEntry('Movie.ts', fileId: 'a', sizeBytes: 10), downloads, requireLocal: true);
+    final first = tap();
+    expect(UpdateService.instance.playerOpen, isTrue);
+    final second = tap();
+    pending.complete(jsonEncode({'items': [], 'skipped': 0}));
+    await Future.wait([first, second]);
+    expect(calls, 1);
+    expect(UpdateService.instance.playerOpen, isFalse);
+    await tester.pump();
+    expect(find.textContaining('Local copy unavailable'), findsOneWidget);
   });
 
   testWidgets('stored session opens Downloads without a server and sends queue controls', (tester) async {

@@ -53,7 +53,9 @@ class Transfer(
                         if (tag != saved || request.getHeaderField("Content-Range") !=
                             "bytes $offset-${total - 1}/$total") throw DownloadError("Invalid resume response")
                     }
-                    else -> throw DownloadError("Server returned HTTP $status")
+                    status in 400..499 && status !in listOf(401, 408, 429) ->
+                        throw DownloadError("Server returned HTTP $status")
+                    else -> throw IOException("Temporary HTTP failure ($status)")
                 }
                 if (request.getHeaderField("Content-Length")?.toLongOrNull() != total - offset) throw DownloadError("Size changed. Queue again")
                 request.inputStream.use { input ->

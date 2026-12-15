@@ -25,7 +25,7 @@ class DownloadsTest {
 
     @Test fun queue() {
         var saved = "{}"
-        fun restore() = DownloadQueue(JSONObject(saved), temp.root, { null }) { saved = it }
+        fun restore() = DownloadQueue(JSONObject(saved), temp.root, { null }, { true }) { saved = it }
         var queue = restore()
         fun command(action: String) = JSONObject(queue.command(JSONObject().put("id", "a").put("action", action)))
         fun row() = command("snapshot").getJSONArray("items").getJSONObject(0)
@@ -69,6 +69,50 @@ class DownloadsTest {
         assertEquals("completed", row().getString("status"))
         command("remove")
         assertFalse(file.exists())
+    }
+
+    @Test fun removedCardAndStaleWorker() {
+        var saved = "{}"
+        var card: File? = temp.newFolder()
+        var current: DownloadQueue? = null
+        fun restore() = DownloadQueue(JSONObject(saved), temp.root, { card }, { it === current }) {
+            saved = it
+        }.also { current = it }
+        val old = restore()
+        old.command(JSONObject().put("action", "sd").put("value", true))
+        val files = JSONArray().put(JSONObject().put("name", "a.ts").put("id", "a").put("size", GB))
+        old.command(JSONObject().put("action", "enqueue").put("files", files))
+        val row = old.claim()!!
+        val fresh = restore()
+        card = null
+        val removed = JSONObject(fresh.command(JSONObject().put("action", "remove").put("id", "a")))
+        assertEquals(20 * GB, removed.getLong("remaining"))
+        old.finish(row)
+        assertNull(restore().next())
+        assertEquals(0, JSONObject(saved).getJSONArray("items").length())
+    }
+
+    @Test fun transientHttpFailuresKeepPartials() {
+        val server = MockWebServer()
+        server.start(InetAddress.getByName("127.0.0.1"), 0)
+        try {
+            val dest = File(temp.root, "retry.ts")
+            val partial = File("$dest.part")
+            partial.writeText("abc")
+            fun run() = Transfer(server.url("/file").toUrl(), 6, dest,
+                { it.openConnection() as HttpURLConnection }, { "test" }, { it() }, {}).run()
+            for (status in listOf(503, 429, 401)) {
+                server.enqueue(MockResponse().setResponseCode(status))
+                if (status == 401) server.enqueue(MockResponse().setResponseCode(status))
+                assertThrows(java.io.IOException::class.java) { run() }
+                assertEquals("abc", partial.readText())
+                assertFalse(dest.exists())
+            }
+            server.enqueue(MockResponse().setResponseCode(404))
+            assertThrows(DownloadError::class.java) { run() }
+        } finally {
+            server.shutdown()
+        }
     }
 
     @Test fun resume() {

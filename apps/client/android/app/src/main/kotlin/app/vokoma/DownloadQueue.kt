@@ -16,6 +16,7 @@ class DownloadQueue(
     val data: JSONObject,
     private val internal: File,
     private val card: () -> File?,
+    private val isCurrent: (DownloadQueue) -> Boolean,
     private val persist: (String) -> Unit,
 ) {
     val wifi get() = data.optBoolean("wifi", true)
@@ -31,15 +32,17 @@ class DownloadQueue(
     fun claim() = next()?.also { active = it }
     fun release(row: JSONObject) { if (active === row) active = null }
     fun finish(row: JSONObject, error: String? = null) {
-        if (active !== row) return
+        if (active !== row || !isCurrent(this)) return
         active = null
         row.put("status", if (error == null) "completed" else "failed").put("error", error)
         persist(data.toString())
     }
 
-    fun file(row: JSONObject): File {
+    fun file(row: JSONObject): File = availableFile(row) ?: throw DownloadError("Reinsert the original SD card")
+
+    private fun availableFile(row: JSONObject): File? {
         val dir = if (row.getBoolean("sd")) card() else internal
-        if (dir == null || dir.path != row.getString("directory")) throw DownloadError("Reinsert the original SD card")
+        if (dir == null || dir.path != row.getString("directory")) return null
         return File(dir, row.getString("filename"))
     }
 
@@ -87,9 +90,12 @@ class DownloadQueue(
                 val row = items.getJSONObject(index)
                 when (args.getString("action")) {
                     "remove" -> {
-                        val dest = file(row)
-                        for (f in listOf(dest, File("$dest.part"), File("$dest.etag"))) {
-                            if (f.exists() && !f.delete()) throw DownloadError("Could not remove local copy")
+                        // An absent volume can only be forgotten. Never try
+                        // to delete the same path on a replacement card.
+                        availableFile(row)?.let { dest ->
+                            for (f in listOf(dest, File("$dest.part"), File("$dest.etag"))) {
+                                if (f.exists() && !f.delete()) throw DownloadError("Could not remove local copy")
+                            }
                         }
                         items.remove(index)
                     }
