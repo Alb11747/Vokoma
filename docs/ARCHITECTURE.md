@@ -125,6 +125,22 @@ steps backward exactly, and offers high-quality speed change, loudness filters a
 optional upscaling shaders. Platform players (ExoPlayer, Media Foundation) fail on ASS
 and backward stepping; VLC cannot step backward.
 
+**Result on the real phone (M0 engine gate, 2026-11-15).** The in-app benchmark ran on the user's mid-range 2022 Android phone (Android 16) on 20 stream files over the network: 15 `.ts`, 4 AV1 archives and one `.mp4`. No anime file was in the run. Times are the range of the per-file medians.
+
+| Files | Exact seek of 5 s | Keyframe seek of 5 s back | Back step | Back steps that moved exactly one frame |
+|---|---|---|---|---|
+| 1080p60 `.ts`, demuxer offset 3 s (14 files) | 1.5–2.2 s (0.09 s in one file) | 0.08–0.83 s | 0.2–1.7 s | 52–75% |
+| The same files, offset 0 s | not measured | not measured | 0.2–1.1 s | 68–90% |
+| 720p `.ts`, offset 3 s, then 0 s (1 file) | 0.5–0.7 s | 0.27 s | 0.7 s, then 0.3 s | 73%, then 95% |
+| AV1 720p and smaller, software decoding (3 files) | 0.2–0.9 s | 0.18–0.27 s | 0.3–0.7 s | 75–95% |
+| AV1 1080p60, software decoding (1 file) | 6.6–7.0 s | 0.29 s | 0.9 s | 78% |
+
+- **Decision: go. libmpv stays.** Every file opened, forward steps took 8–33 ms, and no operation timed out. H.264 used the hardware decoder. AV1 fell back to software, as expected.
+- **Back steps are not exact on the phone,** unlike in the desktop runs above. The rest repeated the same frame or skipped one. The cause is unknown; it may partly be how the benchmark reads the position. It does not block the phone viewer, where stepping is rare.
+- **The 3 s demuxer offset for `.ts`, chosen on Windows, is wrong for back steps on the phone.** Offset 0 was faster and usually more exact.
+- **Exact seeks are too slow for touch** in `.ts` and in 1080p60 AV1. Touch seeking uses keyframes there ([phone milestone](milestones/PHONE.md)).
+- **Not yet measured:** HEVC 10-bit anime on the phone, and the Windows app.
+
 **Back-step behaviour in the app.** `,` always uses the seek-based step. Holding the
 key repeats it, which gives roughly 3 to 40 frames per second backward depending on the
 file. Reverse mode is left out of the first version; it can be added later for holding
@@ -506,6 +522,8 @@ Each milestone ends with an installed, auto-updated build.
 | M5 | Storage | Recycle bin and TTL, season delete with qBittorrent, removal of device copies |
 | M6 | Recorder | TwitchLiveDownloader v2, chapters, cut-over from v1 |
 | M7 | Web and extras | Web player, Windows PiP, auto speed |
+
+**Order change (2026-12-24):** the user wants the phone viewer first. [The phone milestone](milestones/PHONE.md) takes the phone parts of M1 and M4 ahead of the rest of M1 to M3.
 
 **Parallel server track:** the archive job (section 11) does not depend on the client
 and can start right after M0, because it is what frees the disk.
