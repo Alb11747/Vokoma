@@ -33,6 +33,21 @@ export const configSchema = z.object({
       ignoreEndMinutes: z.number().min(0).default(5),
     })
     .default({ ignoreStartMinutes: 15, ignoreEndMinutes: 5 }),
+  // Smaller copies of streams, made for downloads on a phone.
+  copies: z
+    .object({
+      // Without this device no copies are offered.
+      device: z.string().min(1).default("/dev/dri/renderD128"),
+      // The encoder's fixed quality. Lower is better and larger.
+      quality: z.number().int().min(1).max(51).default(32),
+      maxTotalGB: z.number().positive().default(60),
+      minFreeGB: z.number().min(0).default(100),
+      // After every phone that asked for a copy has saved it.
+      keepHoursAfterDownload: z.number().min(0).default(24),
+      // Otherwise.
+      keepDays: z.number().positive().default(7),
+    })
+    .prefault({}),
   roots: z
     .array(rootSchema)
     .refine(

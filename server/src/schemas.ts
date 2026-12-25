@@ -55,6 +55,28 @@ export const metadataSchema = z.object({
   ),
 });
 export type Metadata = z.infer<typeof metadataSchema>;
+export const fileSchema = metadataSchema.extend({
+  smallerCopyBytes: z
+    .number()
+    .nullable()
+    .describe("Estimated size of a smaller copy. Null if none can be made."),
+});
+export const copySchema = z.object({
+  copyId: z.string(),
+  state: z.enum(["queued", "running", "ready", "failed"]),
+  ahead: z.number().int().describe("Copies made before this one starts."),
+  waitingFor: z
+    .enum(["recording", "copies", "disk"])
+    .nullable()
+    .describe(
+      "Why a queued copy cannot start: the recording is still being written, the space for copies is used up, or the server's disk is too full.",
+    ),
+  progress: z.number().nullable().describe("From 0 to 1 while running."),
+  remainingSeconds: z.number().int().nullable(),
+  sizeBytes: z.number().nullable().describe("Known once ready."),
+  error: z.string().nullable().describe("A sentence to show to the user."),
+});
+export type CopyStatus = z.infer<typeof copySchema>;
 export const listingSchema = z.object({
   path: z.string(),
   entries: z.array(
@@ -67,6 +89,12 @@ export const listingSchema = z.object({
         itemId: z.string(),
         sizeBytes: z.number(),
         durationMs: z.number().optional(),
+        smallerCopyBytes: z
+          .number()
+          .optional()
+          .describe(
+            "Estimated size of a smaller copy, if the server can make one. The server may not have read the file yet; its metadata is certain.",
+          ),
       }),
     ]),
   ),

@@ -9,6 +9,14 @@ const app = await buildApp(
     account: { username: "placeholder", passwordHash: "$argon2id$placeholder" },
     tokenSecret: "placeholder-secret-for-contract-generation",
     watched: { ignoreStartMinutes: 15, ignoreEndMinutes: 5 },
+    copies: {
+      device: "/dev/dri/renderD128",
+      quality: 32,
+      maxTotalGB: 60,
+      minFreeGB: 100,
+      keepHoursAfterDownload: 24,
+      keepDays: 7,
+    },
     roots: [],
   },
   { contractOnly: true },
@@ -16,9 +24,12 @@ const app = await buildApp(
 try {
   const doc = app.swagger() as import("openapi-types").OpenAPIV3.Document;
   // The byte response bypasses JSON serialization; describe it explicitly for code generation.
-  const content = doc.paths?.["/api/files/{fileId}/content"];
+  const contents = [
+    doc.paths?.["/api/files/{fileId}/content"],
+    doc.paths?.["/api/copies/{copyId}/content"],
+  ];
   // GET and HEAD share one operation object; patch it once.
-  for (const route of new Set([content?.get, content?.head])) {
+  for (const route of new Set(contents.flatMap((c) => [c?.get, c?.head]))) {
     if (route) {
       route.parameters = [
         ...(route.parameters ?? []),
@@ -51,11 +62,15 @@ try {
       };
     }
   }
-  const logout = doc.paths?.["/api/auth/logout"]?.post;
-  if (logout)
-    logout.responses["204"] = {
-      description: "Device revoked; no response body",
-    };
+  for (const [route, description] of [
+    [doc.paths?.["/api/auth/logout"]?.post, "Device revoked"],
+    [doc.paths?.["/api/copies/{copyId}/saved"]?.post, "Noted"],
+    [doc.paths?.["/api/copies/{copyId}"]?.delete, "Withdrawn"],
+  ] as const)
+    if (route)
+      route.responses["204"] = {
+        description: `${description}; no response body`,
+      };
   const text = JSON.stringify(doc, null, 2) + "\n";
   const file = fileURLToPath(
     new URL("../../contracts/openapi.json", import.meta.url),

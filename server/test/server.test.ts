@@ -22,7 +22,7 @@ import argon2 from "argon2";
 import { SignJWT } from "jose";
 import { openDatabase } from "../src/db.js";
 import { buildApp } from "../src/app.js";
-import { loadConfig, type Config } from "../src/config.js";
+import { configSchema, loadConfig, type Config } from "../src/config.js";
 let scratch: string,
   root: string,
   app: Awaited<ReturnType<typeof buildApp>>,
@@ -194,6 +194,7 @@ before(async () => {
     },
     tokenSecret: "test-secret-only-for-generated-fixtures",
     watched: { ignoreStartMinutes: 15, ignoreEndMinutes: 5 },
+    copies: configSchema.shape.copies.parse(undefined),
     roots: [{ id: "media", name: "Media", kind: "anime", path: root }],
   };
   app = await buildApp(config);

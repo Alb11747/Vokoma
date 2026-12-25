@@ -217,7 +217,8 @@ docs/                   PLAN.md, ARCHITECTURE.md, decisions/
 
 **Stack.** Node with TypeScript, Fastify, SQLite in WAL mode, zod schemas that also
 generate the OpenAPI contract. ffmpeg (a QuickSync-capable build) and streamlink are in
-the image.
+the image. ffmpeg is Jellyfin's build, because Debian's cannot encode with QuickSync on
+the server's chip.
 
 **Why TypeScript.** The server is glue: HTTP, SQLite, ffmpeg and streamlink
 subprocesses, and four external APIs. TypeScript is where the implementing agents are
@@ -264,7 +265,8 @@ media disk.
 | `lane`, `device` | Session lanes and registered devices |
 | `download` | What each device holds offline, so deletions reach every copy |
 | `setting` | Synced settings, with per-device overrides |
-| `job` | Queue for probing, thumbnails, archiving and purging |
+| `job` | Long work on a file, at most one of a kind for each: smaller copies now; thumbnails, archiving and purging later |
+| `copy_request` | Which devices want a smaller copy and which have saved it. A copy that no device needs is deleted |
 
 Track preferences are stored as a description (language, and whether the track is
 full dialogue, signs and songs, or commentary), not as a track number, because track
@@ -376,10 +378,24 @@ bounded by the user's minimum and maximum.
   next unwatched broadcast.
 - The app asks once per series or channel and remembers the answer. A storage budget and
   the storage location (internal or SD card) are settings.
-- **Portable renditions:** a 6-hour stream is 17 GB as `.ts`, and its AV1 archive may
-  not play smoothly on a phone without AV1 hardware decoding. For stream downloads the
-  server makes an HEVC copy with QuickSync (fast on the server's CPU graphics). The same
-  code feeds the web player.
+- **Smaller copies:** a 6-hour stream is about 23 GB as `.ts`. For stream downloads the
+  server makes an HEVC copy with QuickSync, with the sound copied. Quality 32 of
+  `hevc_qsv` gave 4–7 GB for 6 hours at 2× real time on three real recordings (a raid
+  with tiny text, fast combat, story scenes). Mbit/s of the picture and VMAF for the same
+  busy 30 s of each:
+
+  | Setting | Raid | Combat | Story |
+  |---|---|---|---|
+  | 1080p60, quality 30 | 5.3 / 85 | 4.0 / 81 | 2.3 / 82 |
+  | **1080p60, quality 32** | 4.0 / 81 | 3.1 / 76 | 1.9 / – |
+  | 1080p60, quality 34 | 3.1 / 76 | 2.4 / 70 | 1.6 / 73 |
+  | 720p60, quality 24 | 5.6 / 71 | 4.5 / 71 | 2.5 / 73 |
+  | 720p60, quality 28 | 3.2 / 65 | 2.6 / 63 | 1.6 / 67 |
+
+  720p looked worse at the same bitrate, so it is not offered. Slower presets, 10-bit and
+  look-ahead gained next to nothing. The encoder's low-power mode must stay off: without
+  the HuC firmware it hung and reset the graphics chip. AV1 archives are not converted;
+  they have about 2.8 Mbit/s already.
 
 **Windows PiP.** The main window switches to a small, borderless, always-on-top mode
 with adjustable opacity that lets clicks pass through. Holding a modifier (default

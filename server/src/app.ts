@@ -18,6 +18,8 @@ import { Files } from "./library/files.js";
 import { Items } from "./library/items.js";
 import { Sync } from "./sync/sync.js";
 import { probe } from "./media/probe.js";
+import { Copies, smallerCopyBytes } from "./media/copies.js";
+import type { Encoder } from "./media/ffmpeg.js";
 import { sendContent } from "./media/content.js";
 import { HttpError } from "./errors.js";
 import { saveBenchmarkUpload } from "./diagnostics.js";
@@ -25,7 +27,8 @@ import {
   errorSchema,
   tokenSchema,
   loginSchema,
-  metadataSchema,
+  fileSchema,
+  copySchema,
   listingSchema,
   benchmarkUploadSchema,
   syncRequestSchema,
@@ -64,7 +67,12 @@ async function resolveDestination(target: string): Promise<string> {
 }
 export async function buildApp(
   config: Config,
-  options: { logger?: boolean; contractOnly?: boolean } = {},
+  options: {
+    logger?: boolean;
+    contractOnly?: boolean;
+    /** Replaces the graphics chip in tests. */
+    encoder?: Encoder;
+  } = {},
 ) {
   const app = Fastify({
     logger: options.logger
@@ -109,13 +117,42 @@ export async function buildApp(
       ? ":memory:"
       : path.join(config.dataDirectory, "vokoma.sqlite"),
   );
-  app.addHook("onClose", async () => {
-    db.close();
-  });
   const auth = new Auth(db, config),
     items = new Items(db, config),
     files = new Files(config, db, items, app.log),
     sync = new Sync(db, items, files);
+  /** Metadata of a file and the open file it was read from. */
+  const readFile = async (fileId: string) => {
+    const { row, handle } = await files.get(fileId);
+    try {
+      // A new duration can change what counts as watched.
+      const metadata = await probe(db, row, handle, () =>
+        items.publish(row.item_id),
+      );
+      const { size, mtimeNs } = await handle.stat({ bigint: true });
+      return {
+        metadata,
+        handle,
+        source: `${size}:${mtimeNs}`,
+        changedAt: Number(mtimeNs / 1_000_000n),
+      };
+    } catch (error) {
+      await handle.close();
+      throw error;
+    }
+  };
+  const copies = new Copies(
+    config,
+    db,
+    files,
+    readFile,
+    app.log,
+    options.encoder,
+  );
+  app.addHook("onClose", async () => {
+    await copies.close();
+    db.close();
+  });
   app.setErrorHandler((error, request, reply) => {
     const err = error as Error & { statusCode?: number; validation?: unknown };
     // Only HttpError and Fastify's own 4xx errors reach the client as such; any
@@ -206,6 +243,8 @@ export async function buildApp(
     { preHandler: secured, schema: { response: { 204: z.null(), ...errors } } },
     async (req, reply) => {
       auth.revoke(req.deviceId);
+      // Stops a copy that only this device wanted.
+      await copies.sweep();
       reply.code(204).send(null);
     },
   );
@@ -242,17 +281,19 @@ export async function buildApp(
       preHandler: secured,
       schema: {
         params: z.object({ fileId: z.string() }),
-        response: { 200: metadataSchema, ...errors },
+        response: { 200: fileSchema, ...errors },
       },
     },
     async (req) => {
-      const { row, handle } = await files.get(req.params.fileId);
-      try {
-        // A new duration can change what counts as watched.
-        return await probe(db, row, handle, () => items.publish(row.item_id));
-      } finally {
-        await handle.close();
-      }
+      const { metadata, handle } = await readFile(req.params.fileId);
+      await handle.close();
+      const kind = files.kindOf(req.params.fileId);
+      return {
+        ...metadata,
+        smallerCopyBytes: files.offersCopies
+          ? smallerCopyBytes(kind, metadata.sizeBytes, metadata)
+          : null,
+      };
     },
   );
   app.route({
@@ -269,6 +310,83 @@ export async function buildApp(
       return reply;
     },
   });
+  app.post(
+    "/api/files/:fileId/copy",
+    {
+      preHandler: secured,
+      schema: {
+        description:
+          "Asks for a smaller copy for this device, or joins one that is being made. Asking again is safe. 409 `copy_not_offered` if none can be made of this file.",
+        params: z.object({ fileId: z.string() }),
+        response: { 200: copySchema, ...errors, 409: errorSchema },
+      },
+    },
+    async (req) => copies.request(req.deviceId, req.params.fileId),
+  );
+  const copy = {
+    params: z.object({ copyId: z.string() }),
+    response: { 204: z.null(), ...errors },
+  };
+  app.get(
+    "/api/copies/:copyId",
+    {
+      preHandler: secured,
+      schema: {
+        description:
+          "404 if this device has not asked for the copy or it was deleted. Ask for it again then.",
+        params: copy.params,
+        response: { 200: copySchema, ...errors },
+      },
+    },
+    async (req) => copies.status(req.deviceId, req.params.copyId),
+  );
+  app.route({
+    method: ["GET", "HEAD"],
+    url: "/api/copies/:copyId/content",
+    preHandler: secured,
+    schema: {
+      params: copy.params,
+      response: { ...errors, 416: errorSchema },
+    },
+    handler: async (req, reply) => {
+      await sendContent(
+        req,
+        reply,
+        await copies.content(req.deviceId, req.params.copyId),
+      );
+      return reply;
+    },
+  });
+  app.post(
+    "/api/copies/:copyId/saved",
+    {
+      preHandler: secured,
+      schema: {
+        description:
+          "This device has the whole copy, so the server may delete it soon.",
+        ...copy,
+      },
+    },
+    async (req, reply) => {
+      copies.saved(req.deviceId, req.params.copyId);
+      reply.code(204).send(null);
+    },
+  );
+  app.delete(
+    "/api/copies/:copyId",
+    {
+      preHandler: secured,
+      schema: {
+        description:
+          "This device does not want the copy any more. The server stops making it, or deletes it, unless another device wants it.",
+        ...copy,
+      },
+    },
+    async (req, reply) => {
+      await copies.withdraw(req.deviceId, req.params.copyId);
+      reply.code(204).send(null);
+    },
+  );
   app.post(
     "/api/diagnostics/benchmark",
     {
@@ -318,5 +436,6 @@ export async function buildApp(
     async (req) => sync.run(req.deviceId, req.receivedAt, req.body),
   );
   await app.ready();
+  if (!options.contractOnly) await copies.start();
   return app;
 }
