@@ -242,7 +242,8 @@ test("other videos have an image every 5 s", async () => {
   assert.equal(hevc.images!.count, 6);
   matches(await phone.times(hevc), 5);
   const open = await phone.until("open.mkv");
-  assert.equal(open.images!.count, 16);
+  // Older versions of ffmpeg repeat the last picture once more.
+  assert.ok([16, 17].includes(open.images!.count));
   matches(await phone.times(open), 5);
   await app.close();
 

@@ -83,6 +83,7 @@ class MpvEngine implements PlayerEngine {
   List<MediaTrack> _tracks = const [];
   List<Chapter> _chapters = const [];
   bool _opened = false;
+  bool _disposed = false;
   bool _muted = false;
   bool _seeking = false;
   String _demuxerSeekOffset = '0';
@@ -336,9 +337,11 @@ class MpvEngine implements PlayerEngine {
   }
 
   Future<void> _applyLoudness() async {
+    if (_disposed) return;
     final (:gain, :night) = _loudness;
     if (!Platform.isAndroid) return _native.setProperty('af', loudnessFilter(gain: gain, night: night));
     final session = await _effect;
+    if (_disposed) return;
     // mpv falls back to `opensles` by itself, which the effect cannot reach.
     // The property is empty while no output is open.
     var effective = session != null && ['', 'audiotrack'].contains(await _native.getProperty('current-ao'));
@@ -411,6 +414,7 @@ class MpvEngine implements PlayerEngine {
 
   @override
   Future<void> dispose() async {
+    _disposed = true;
     for (final s in _subscriptions) {
       await s.cancel();
     }
