@@ -345,8 +345,9 @@ class DownloadsTest {
             assertFalse(images.exists())
 
             // Deleted while the images were loading.
-            val files = JSONArray().put(JSONObject().put("id", "g").put("name", "g.ts").put("size", 9))
-            queue.command(JSONObject().put("action", "enqueue").put("files", files))
+            fun enqueue() = queue.command(JSONObject().put("action", "enqueue").put("files",
+                JSONArray().put(JSONObject().put("id", "g").put("name", "g.ts").put("size", 9))))
+            enqueue()
             fetch = { row, _, _, file ->
                 queue.command(JSONObject().put("action", "remove").put("id", "g"))
                 assertFalse(queue.wants(row, file))
@@ -356,7 +357,13 @@ class DownloadsTest {
             talk()
 
             // The server could not read the file. It is not asked again.
-            queue.command(JSONObject().put("action", "enqueue").put("files", files))
+            enqueue()
+            server.enqueue(answer("queued"))
+            talk()
+            assertTrue(queue.waitsForServer)
+            queue.command(JSONObject().put("action", "pause").put("id", "g"))
+            assertFalse(queue.waitsForServer)
+            queue.command(JSONObject().put("action", "resume").put("id", "g"))
             server.enqueue(answer("failed"))
             talk()
             assertTrue(queue.withoutPreviews(now + 25 * 3600_000).isEmpty())
