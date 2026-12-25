@@ -153,7 +153,9 @@ export async function edges(
   // Usually the last seconds are enough. Sound can go on after the picture.
   for (const window of [20, 600]) {
     const from = Math.max(0, start.duration - window) + start.origin;
-    const end = await read(`${from}%`);
+    // With no limit, ffprobe 8.0 returned nothing or everything, depending on
+    // unrelated options. This one is never reached.
+    const end = await read(`${from}%+#1000000`);
     if (start.times.length && end.times.length)
       return {
         origin: start.origin,
