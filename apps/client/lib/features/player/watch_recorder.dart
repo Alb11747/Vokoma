@@ -70,6 +70,8 @@ class WatchRecorder {
   void stop() {
     save();
     _recording = false;
+    _send?.cancel();
+    _send = null;
   }
 
   void _onPlaying(bool playing) {
