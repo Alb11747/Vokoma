@@ -32,8 +32,8 @@ debug key; do not distribute it. Release builds use the existing CI keystore sec
 ```
 lib/api/          Server API client, token storage, and the loopback media proxy
 lib/engine/       PlayerEngine and MpvEngine — the only code that touches mpv/media_kit
-lib/features/     login, browser, player (hotkeys, controller, screen), benchmark
-lib/platform/     Calls into the native runners (Windows fullscreen)
+lib/features/     login, browser, downloads, benchmark, player (touch interface in player/touch)
+lib/platform/     Calls into the native runners (Windows fullscreen, PlayerHost.kt on Android)
 windows/          Runner; libmpv.cmake pins the bundled libmpv
 test/             Unit tests, with a fake server in test/fake_server.dart
 ```
@@ -65,7 +65,17 @@ the previous step has shown its frame, so releasing the key stops at once.
 target, so exact seeks landed up to one keyframe interval (2 s on Twitch
 recordings) late. `.ts` files get `hr-seek-demuxer-offset=3`, which makes exact
 seeks and back steps land on the right frame; see `hrSeekDemuxerOffsetFor` in
-`lib/engine/mpv_engine.dart` for the measurements.
+`lib/engine/mpv_engine.dart` for the measurements. On Android a back step first tries offset 0, which was faster and more exact on the phone, and repeats with 3 if the position did not move back.
+
+**Touch seeks.** `SeekMode.responsive` is a keyframe seek in `.ts` files and in AV1 decoded in software at 1080p, and exact otherwise (`responsiveSeekMode` in the engine says why). `PlayerController.touchSeek` sends one seek at a time and keeps only the newest target while one runs. Playback rests while the finger is on the seek bar.
+
+**Touch gestures.** `TouchGestures` works on raw pointer events, because Flutter's recognizers delay a tap until a double-tap is ruled out. The first tap shows the controls at once, and a second one takes that back and seeks.
+
+**Opening and tracks.** A file opens paused, `chooseTracks` picks its tracks, then it plays, so nothing is heard from the wrong track. This applies on Windows too. Choices are remembered per folder in `TrackMemory` while the app runs.
+
+**Subtitles on Android.** libass finds no system fonts there, so subtitles without embedded fonts were invisible. The engine links the system's Roboto into a folder of its own for libass. Roboto has no Japanese characters, so Japanese text needs embedded fonts.
+
+**Metered networks.** `PlayerHost.kt` reports the default network with the same test as Wi-Fi-only downloads (`allowed` in `DownloadQueue.kt`), so Ethernet also counts as metered. When streaming is not allowed, the player closes the media proxy, because a paused mpv keeps reading ahead, and opens the file again at the same place once it is allowed.
 
 **libmpv.** On Windows, `windows/libmpv.cmake` downloads the official mpv
 0.42.0 libmpv release (hash-checked) and installs it over media_kit's bundled
@@ -87,7 +97,8 @@ forward steps visited over the same range, so variable frame rate files are
 judged correctly: exact, stuck, skipped, wrong direction or unverified. A
 series whose positioning seek fails is recorded as not measured. `.ts`
 files repeat the back steps with the demuxer seek offset overridden to 0
-(benchmark only) to compare with the normal 3 s.
+(benchmark only) to compare with the normal behavior, which on Android is 0
+with a retry at 3 s. Results from before the phone player used 3 s only.
 
 Start it with a long press or right click on a file (Run engine benchmark), or
 from About / updates → Benchmark (Run on the standard set; the set is filled
@@ -106,7 +117,11 @@ previous/next frame · `[`/`]` speed −/+0.1 (0.25×–4×) · `/` normal ↔ p
 speed · `F` fullscreen · `Shift+M`/`Ctrl+M` mute · `Esc` leaves fullscreen,
 then the player. Mouse clicks on the video and number keys do nothing.
 
-Android: tap the video to show play/pause, a seek bar and frame step buttons.
+## Touch (Android)
+
+Tap shows or hides the controls, which hide after 4 s of playback. Double-tap on the left or right third seeks 10 s, and more taps add up. Holding plays at 2×. Pinching zooms after the fingers moved 15% apart or together, and two fingers move the zoomed picture. ⋮ holds speed, crop to fill, audio, subtitles and lock rotation. The seek size, the hold speed and streaming on mobile data are in Player settings, in the browser's menu.
+
+Leaving the app while a video plays starts picture-in-picture. Playback pauses for calls, when another app takes the sound and when headphones are unplugged.
 
 ## Releases and updates
 

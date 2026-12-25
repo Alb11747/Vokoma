@@ -1,17 +1,39 @@
+import 'dart:async';
 import 'dart:collection';
+
+import 'package:flutter/foundation.dart';
 
 import '../../engine/player_engine.dart';
 import 'hotkeys.dart';
+import 'tracks.dart';
 
-/// Player behaviour on top of a [PlayerEngine]: speed rules and the pacing of
-/// frame steps. Window actions (fullscreen, leaving) belong to the screen.
+/// Player behaviour on top of a [PlayerEngine]: speed rules, the pacing of
+/// frame steps and touch seeks, holding, and track choices. Window actions
+/// (fullscreen, leaving) belong to the screen.
 class PlayerController {
-  PlayerController(this.engine);
+  PlayerController(this.engine, {TrackPreference? tracks}) : trackPreference = tracks ?? TrackPreference();
 
   static const minSpeed = 0.25;
   static const maxSpeed = 4.0;
 
   final PlayerEngine engine;
+  final TrackPreference trackPreference;
+
+  /// Where a touch seek is going until it has ended, so the seek bar shows the
+  /// new place at once.
+  final seekTarget = ValueNotifier<Duration?>(null);
+
+  ({Duration position, SeekMode mode})? _nextSeek;
+  Future<void>? _seeking;
+  bool _disposed = false;
+
+  Duration _tapBase = Duration.zero;
+  Duration _tapTotal = Duration.zero;
+
+  ({double speed, bool playing})? _held;
+
+  /// Whether to play on after scrubbing; null when not scrubbing.
+  bool? _scrubResumes;
 
   /// The speed `/` returns to after switching to normal speed.
   double? previousSpeed;
@@ -36,18 +58,18 @@ class PlayerController {
       case ChangeSpeed(:final delta):
         final speed = clampSpeed(engine.speed + delta);
         await engine.setSpeed(speed);
-        return _speedLabel(speed);
+        return speedLabel(speed);
       case ToggleNormalSpeed():
         final current = engine.speed;
         if (current != 1.0) {
           previousSpeed = current;
           await engine.setSpeed(1.0);
-          return _speedLabel(1.0);
+          return speedLabel(1.0);
         }
         final previous = previousSpeed;
-        if (previous == null) return _speedLabel(1.0);
+        if (previous == null) return speedLabel(1.0);
         await engine.setSpeed(previous);
-        return _speedLabel(previous);
+        return speedLabel(previous);
       case ToggleMute():
         final muted = !engine.muted;
         await engine.setMuted(muted);
@@ -83,6 +105,139 @@ class PlayerController {
     }
   }
 
+  void dispose() {
+    _disposed = true;
+    _nextSeek = null;
+    seekTarget.dispose();
+  }
+
+  Duration get position => seekTarget.value ?? engine.position;
+
+  /// Seeks to [position]. While a seek runs, only the newest position waits.
+  void touchSeek(Duration position, {SeekMode mode = SeekMode.responsive}) {
+    if (_disposed) return;
+    final end = engine.duration;
+    final target = position < Duration.zero
+        ? Duration.zero
+        : end > Duration.zero && position > end
+        ? end
+        : position;
+    _nextSeek = (position: target, mode: mode);
+    seekTarget.value = target;
+    _seeking ??= _drainSeeks();
+  }
+
+  /// Completes when no touch seek is waiting or running.
+  Future<void> get seeksIdle => _seeking ?? Future.value();
+
+  Future<void> _drainSeeks() async {
+    try {
+      for (var next = _nextSeek; next != null; next = _nextSeek) {
+        _nextSeek = null;
+        await engine.seekAndSettle(next.position, mode: next.mode);
+      }
+    } catch (_) {
+      // The engine rejects commands once it is disposed.
+      if (!_disposed) rethrow;
+    } finally {
+      _seeking = null;
+      if (!_disposed && _scrubResumes == null) seekTarget.value = null;
+    }
+  }
+
+  /// One jump of a double-tap series. All jumps count from the position at its
+  /// [first] one, because keyframe seeks added to each other would drift.
+  /// Returns the total.
+  Duration tapSeek(Duration step, {required bool first}) {
+    if (first) {
+      _tapBase = position;
+      _tapTotal = Duration.zero;
+    }
+    _tapTotal += step;
+    touchSeek(_tapBase + _tapTotal);
+    return _tapTotal;
+  }
+
+  /// Playback rests while the finger moves, so nothing but the seeks changes
+  /// the picture.
+  void scrubStart() {
+    if (_scrubResumes != null) return;
+    _scrubResumes = engine.playing;
+    if (engine.playing) unawaited(engine.pause());
+  }
+
+  void scrubTo(Duration position) => touchSeek(position, mode: SeekMode.keyframe);
+
+  void scrubEnd(Duration position) {
+    if (_disposed) return;
+    final resume = _scrubResumes ?? false;
+    _scrubResumes = null;
+    touchSeek(position);
+    if (resume) unawaited(engine.play());
+  }
+
+  void holdStart(double speed) {
+    if (_held != null || engine.state == EngineState.ended) return;
+    _held = (speed: engine.speed, playing: engine.playing);
+    unawaited(engine.setSpeed(speed));
+    if (!engine.playing) unawaited(engine.play());
+  }
+
+  void holdEnd() {
+    final held = _held;
+    if (held == null) return;
+    _held = null;
+    unawaited(engine.setSpeed(held.speed));
+    if (!held.playing) unawaited(engine.pause());
+  }
+
+  /// Ends any touch in progress and pauses. Returns whether the video was
+  /// playing.
+  bool suspend() {
+    final playing = _held?.playing ?? _scrubResumes ?? engine.playing;
+    holdEnd();
+    _scrubResumes = null;
+    _nextSeek = null;
+    if (_seeking == null) seekTarget.value = null;
+    unawaited(engine.pause());
+    return playing;
+  }
+
+  /// Selects the tracks for a file that was just opened.
+  Future<void> applyTracks() => _select(chooseTracks(engine.tracks, preference: trackPreference));
+
+  /// English to Japanese or back, with the subtitle choice for that language.
+  Future<void> switchAudioLanguage() async {
+    final language = switchTarget(engine.tracks);
+    if (language == null) return;
+    trackPreference.audioLanguage = language;
+    await _select(chooseTracks(engine.tracks, preference: trackPreference));
+  }
+
+  Future<void> _select(TrackSelection selection) async {
+    if (selection.audio case final audio?) await engine.selectTrack(TrackKind.audio, audio.id);
+    await engine.selectTrack(TrackKind.subtitle, selection.subtitle?.id);
+  }
+
+  /// Plays [track] and remembers its language. The subtitles change only if
+  /// the user has chosen some for that language before.
+  Future<void> pickAudio(MediaTrack track) async {
+    final language = languageOf(track);
+    trackPreference.audioLanguage = language;
+    await engine.selectTrack(TrackKind.audio, track.id);
+    if (trackPreference.subtitles.containsKey(language ?? '')) {
+      final subtitle = chooseSubtitle(engine.tracks, track, preference: trackPreference);
+      await engine.selectTrack(TrackKind.subtitle, subtitle?.id);
+    }
+  }
+
+  /// Shows [track], or none, and remembers it for the current audio language.
+  Future<void> pickSubtitle(MediaTrack? track) async {
+    final audio = selected(engine.tracks, TrackKind.audio);
+    trackPreference.subtitles[(audio == null ? null : languageOf(audio)) ?? ''] = describeSubtitle(track);
+    await engine.selectTrack(TrackKind.subtitle, track?.id);
+  }
+
   /// Clamps to [minSpeed]–[maxSpeed] and rounds to 0.05 so repeated ±0.1
   /// steps do not drift (0.1 is not exact in binary).
   static double clampSpeed(double speed) {
@@ -90,5 +245,5 @@ class PlayerController {
     return rounded.clamp(minSpeed, maxSpeed);
   }
 
-  static String _speedLabel(double speed) => '${speed.toStringAsFixed(2)}×';
+  static String speedLabel(double speed) => '${speed.toStringAsFixed(2)}×';
 }

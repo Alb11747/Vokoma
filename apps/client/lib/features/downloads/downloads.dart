@@ -8,6 +8,7 @@ import '../../api/api.dart';
 import '../../api/token_store.dart';
 import '../../updates/update_service.dart';
 import '../player/player_screen.dart';
+import '../player/player_settings.dart';
 
 typedef Json = Map<String, dynamic>;
 
@@ -117,6 +118,7 @@ Future<void> playFile(
   var handedOff = false;
   try {
     Uri? local;
+    String? key = folder;
     if (downloads != null) {
       await downloads.command('snapshot');
       if (!context.mounted) return;
@@ -128,17 +130,24 @@ Future<void> playFile(
             .showSnackBar(const SnackBar(content: Text('Local copy unavailable. Check storage.')));
         return;
       }
-      final key =
-          folder ??
-          downloads.folders.keys
-              .where((k) => (downloads.folders[k] as List).any((e) => e['id'] == file.fileId))
-              .firstOrNull;
+      key ??= downloads.folders.keys
+          .where((k) => (downloads.folders[k] as List).any((e) => e['id'] == file.fileId))
+          .firstOrNull;
       if (key != null) unawaited(downloads.prefetch(key, after: file.fileId, listing: listing));
     }
+    final settings = await PlayerSettings.load();
     if (!context.mounted) return;
     final route = Navigator.of(context).push(
       MaterialPageRoute<void>(
-        builder: (_) => PlayerScreen(api: api, file: file, releasePlayback: release, localFile: local),
+        builder: (_) => PlayerScreen(
+          api: api,
+          file: file,
+          releasePlayback: release,
+          settings: settings,
+          // A file from no known folder remembers its tracks alone.
+          folder: key ?? file.fileId,
+          localFile: local,
+        ),
       ),
     );
     handedOff = true;

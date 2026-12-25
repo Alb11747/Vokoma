@@ -14,6 +14,12 @@ import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
 
+// The one test for both downloads and streaming (PlayerHost.kt).
+fun allowed(wifiOnly: Boolean, caps: NetworkCapabilities) =
+    allowed(wifiOnly, caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI),
+        caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR),
+        caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED))
+
 // JobScheduler owns the wake lock, network constraint and rescheduling on
 // preemption. No Activity, Flutter engine or foreground-service launch needed.
 class DownloadJob : JobService() {
@@ -93,9 +99,7 @@ class DownloadJob : JobService() {
         // Older schedulers only express ANY/UNMETERED. Check the
         // selected network again, including VPN transport changes.
         if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) return false
-        return allowed(queue.wifi, caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI),
-            caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR),
-            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED))
+        return allowed(queue.wifi, caps)
     }
 
     private fun download(params: JobParameters, queue: DownloadQueue, row: JSONObject, server: String, device: String) {
