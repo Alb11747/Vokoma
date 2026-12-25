@@ -78,7 +78,9 @@ seeks and back steps land on the right frame; see `hrSeekDemuxerOffsetFor` in
 
 `SyncClient` sends all changes and fetches all pages. A change made while a request runs has a new number in the database, so the answer does not remove it. The time of sending is read again for every attempt, also after a 401. A failed attempt is repeated while the app is open and something waits. An answer only changes the database: the player reads its start position once, when it opens a file.
 
-`WatchRecorder` saves the position and what was seen every 5 s, on pause, on every jump and when the app is left. It sends after a pause, one second after the last seek, on leaving and every 30 s of playback. Opening a video without playing or seeking saves nothing, or the app would make each video it opens by itself the last one played.
+`WatchRecorder` saves the position and what was seen every 5 s of playback, on pause, on every jump and when the app is left. It sends after a pause, one second after the last seek, on leaving and every 30 s of playback. Opening a video without playing or seeking saves nothing, or the app would make each video it opens by itself the last one played.
+
+Until the engine reports a position of its own, the place the file was opened at counts as the position (`PlayerController.opened`). The engine says 0 until then, and on a slow connection that lasts.
 
 `WatchTracker` decides what was seen. The player announces every jump, because the engine's positions around a seek are ambiguous. A part grows only while the position moves as fast as the elapsed time and the speed explain. Each double-tap or key press is a jump of its own, so eight taps of 10 s are skimming, not one jump of 80 s. Scrubbing marks nothing.
 

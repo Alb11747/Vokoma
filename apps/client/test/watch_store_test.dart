@@ -1,6 +1,7 @@
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:sqlite3/sqlite3.dart';
 import 'package:vokoma/api/api.dart';
 import 'package:vokoma/features/player/tracks.dart';
 import 'package:vokoma/sync/watch_state.dart';
@@ -84,6 +85,36 @@ void main() {
     expect(store.unsent().changes.map((c) => c['type']), ['position', 'range', 'markWatched']);
   });
 
+  test('a range does not take one from before "mark unwatched" along', () {
+    store.remember('i1', file, place);
+    progress('i1', 5000, seen: [(0, 5000)]);
+    now += 10;
+    store.mark('i1', watched: false);
+    now += 10;
+    progress('i1', 9000, seen: [(5000, 9000)]);
+    expect(store.item('i1')!.ranges, const [WatchRange(5000, 9000, RangeKind.played, 1020)]);
+  });
+
+  test('times below 0 are saved as 0', () {
+    progress('i1', -20, seen: [(-20, 400), (-30, -10)]);
+    final changes = store.unsent().changes;
+    expect(changes.map((c) => c['positionMs'] ?? c['startMs']), [0, 0]);
+  });
+
+  test('a damaged database is reported each time', () {
+    final folder = Directory.systemTemp.createTempSync('vokoma-store');
+    addTearDown(() => folder.deleteSync(recursive: true));
+    WatchStore open() => WatchStore.open(folder, server: Uri.https('damaged.example'), username: null);
+    // Finds out the name of the file.
+    open();
+    final path = folder.listSync().singleWhere((f) => f.path.endsWith('.sqlite')).path;
+    final other = Directory('${folder.path}/other')..createSync();
+    File('${other.path}/${path.split('/').last}').writeAsStringSync('not a database' * 100);
+    WatchStore openOther() => WatchStore.open(other, server: Uri.https('damaged.example'), username: null);
+    expect(openOther, throwsA(isA<SqliteException>()));
+    expect(openOther, throwsA(isA<SqliteException>()));
+  });
+
   test('requests stay within the limits', () {
     for (var i = 0; i < 25; i++) {
       store.mark('i$i', watched: true);
@@ -104,7 +135,8 @@ void main() {
     expect(store.unsent().changes, isEmpty, reason: 'the server does not know this id');
     expect(store.item(id)!.position!.ms, 5000);
 
-    store.learn(place, [file]);
+    expect(store.learn(place, [file]), isTrue);
+    expect(store.learn(place, [file]), isFalse);
     expect(store.item('i1')!.position!.ms, 5000);
     expect(store.unsent().changes.map((c) => c['itemId']).toSet(), {'i1'});
     // A player that is still open goes on with the old id.
@@ -128,6 +160,7 @@ void main() {
     );
     expect(store.item('i1')!.position!.ms, 5000);
     expect(store.recent(), hasLength(1));
+    expect(store.hasUnsent, isTrue);
   });
 
   test('the item of a wanted file is kept after the server replaced the file', () {

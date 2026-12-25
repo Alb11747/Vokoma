@@ -103,7 +103,7 @@ class SyncClient {
         return {'since': since, 'deviceTime': deviceTime, 'changes': batch.changes};
       }, timeout: timeout);
       if (_closed) return;
-      store.apply(
+      final moved = store.apply(
         answer,
         sent: batch.ids,
         // From the time of sending, like the server. With the time of the
@@ -111,7 +111,7 @@ class SyncClient {
         // that was in it.
         clockOffset: (answer['serverTime'] as num).round() - deviceTime,
       );
-      if (answer['more'] != true && !batch.more) return;
+      if (answer['more'] != true && !batch.more && !moved) return;
     }
   }
 }

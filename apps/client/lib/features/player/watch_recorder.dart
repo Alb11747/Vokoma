@@ -22,7 +22,6 @@ class WatchRecorder {
       engine.seekingStream.listen((seeking) => _tracker.seeking = seeking),
       engine.playingStream.listen(_onPlaying),
     ];
-    _save = Timer.periodic(saveEvery, (_) => save());
     _sync.store.addListener(_showRanges);
     _showRanges();
   }
@@ -45,8 +44,11 @@ class WatchRecorder {
   final ranges = ValueNotifier<List<WatchRange>>(const []);
 
   late final List<StreamSubscription<Object?>> _subscriptions;
-  late final Timer _save;
   Timer? _settle;
+
+  /// Both run only while the video plays. Everything else that changes the
+  /// place saves by itself.
+  Timer? _save;
   Timer? _send;
   bool _recording = false;
 
@@ -55,7 +57,7 @@ class WatchRecorder {
   bool _touched = false;
   Duration? _saved;
 
-  /// Seen but not saved because of an error.
+  /// Seen but not saved because of an error. The next save tries again.
   List<SeenRange> _unsaved = const [];
 
   /// Call when the file is open at its start position. Before that the engine
@@ -70,8 +72,13 @@ class WatchRecorder {
   void stop() {
     save();
     _recording = false;
+    _stopTimers();
+  }
+
+  void _stopTimers() {
+    _save?.cancel();
     _send?.cancel();
-    _send = null;
+    _save = _send = null;
   }
 
   void _onPlaying(bool playing) {
@@ -79,10 +86,10 @@ class WatchRecorder {
     _tracker.playingChanged();
     if (playing) {
       _touched = true;
+      _save ??= Timer.periodic(saveEvery, (_) => save());
       _send ??= Timer.periodic(sendEvery, (_) => saveAndSend());
     } else {
-      _send?.cancel();
-      _send = null;
+      _stopTimers();
       saveAndSend();
     }
   }
@@ -137,9 +144,8 @@ class WatchRecorder {
     saveAndSend();
     _recording = false;
     _controller.onSeek = null;
-    _save.cancel();
     _settle?.cancel();
-    _send?.cancel();
+    _stopTimers();
     for (final s in _subscriptions) {
       unawaited(s.cancel());
     }

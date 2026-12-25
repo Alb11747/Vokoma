@@ -62,6 +62,48 @@ void main() {
     });
   });
 
+  test('until the engine reports a position, the place it was opened at counts', () {
+    withVideo((async, video) {
+      video.controller.opened(const Duration(minutes: 10));
+      video.engine.position = Duration.zero;
+      video.engine.play();
+      async.elapse(const Duration(seconds: 12));
+      expect(video.item!.position!.ms, 600000);
+      expect(video.item!.ranges, isEmpty);
+      // A jump counts from there, too.
+      video.controller.perform(const SeekBy(Duration(seconds: 30)));
+      expect(video.item!.position!.ms, 630000);
+      async.elapse(const Duration(seconds: 6));
+      expect(video.item!.position!.ms, 630000);
+      video.engine
+        ..position = const Duration(seconds: 629)
+        ..positions.add(const Duration(seconds: 629))
+        ..pause();
+      expect(video.item!.position!.ms, 629000);
+    });
+  });
+
+  test('nothing is saved over and over while paused, but a failed save is repeated', () {
+    withVideo((async, video) {
+      video.play(seconds: 3);
+      final errors = <Object>[];
+      video.recorder.onError = errors.add;
+      // Like a full disk.
+      final db = video.sync.store.database
+        ..execute("CREATE TEMP TRIGGER full BEFORE INSERT ON change BEGIN SELECT RAISE(ABORT, 'full'); END");
+      video.engine.pause();
+      expect(video.item, isNull);
+      expect(errors, hasLength(1));
+      async.elapse(const Duration(minutes: 1));
+      expect(errors, hasLength(1));
+      db.execute('DROP TRIGGER full');
+      // As when the app is left.
+      video.recorder.saveAndSend();
+      expect(video.item!.position!.ms, 63000);
+      expect(video.item!.ranges.single.endMs, 63000);
+    });
+  });
+
   test('a seek saves its target at once and sends it when it has settled', () {
     withVideo((async, video) {
       video.controller.touchSeek(const Duration(seconds: 90));
@@ -146,6 +188,7 @@ void main() {
         sent: const [],
         clockOffset: 0,
       );
+      async.flushMicrotasks();
       expect(video.engine.calls, isEmpty);
       expect(video.engine.position, const Duration(seconds: 66));
       expect(video.recorder.ranges.value.last.endMs, 900000, reason: 'but the seek bar shows it');

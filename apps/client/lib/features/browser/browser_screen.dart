@@ -114,11 +114,12 @@ class _BrowserScreenState extends State<BrowserScreen> {
         if (!(value as List).any((e) => wanted.contains(e['id']))) continue;
         final [String rootId, String folder] = (jsonDecode(key) as List).cast<String>();
         final listing = await widget.api.entries(rootId, path: folder);
-        _store.learn(
+        final moved = _store.learn(
           MediaPlace(rootId, folder, kind: kinds[rootId]),
           listing.entries.whereType<FileEntry>(),
           wanted: wanted,
         );
+        if (moved) unawaited(widget.sync.sync());
       }
     } catch (error) {
       // Not needed for anything now; the next start tries again.
@@ -179,11 +180,12 @@ class _BrowserScreenState extends State<BrowserScreen> {
 
   Future<Listing> _loadFolder(MediaRoot root, String path) async {
     final listing = await widget.api.entries(root.id, path: path);
-    _store.learn(
+    final moved = _store.learn(
       MediaPlace(root.id, listing.path, kind: root.kind),
       listing.entries.whereType<FileEntry>(),
       wanted: _downloads?.unidentified ?? const {},
     );
+    if (moved) unawaited(widget.sync.sync());
     return listing;
   }
 
