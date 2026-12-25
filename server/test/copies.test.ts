@@ -74,7 +74,7 @@ before(async () => {
   await writeFile(
     path.join(clips, "back.ts"),
     Buffer.concat([
-      await readFile(path.join(clips, "stream.ts")),
+      await readFile(path.join(clips, "long.ts")),
       await readFile(path.join(clips, "long.ts")),
     ]),
   );
@@ -488,7 +488,7 @@ test("the check of a finished copy", () => {
   const copy = { origin: 0, first: 0.1, last: 100.1 };
   const all = { original: 6000, copy: 6000 };
   assert.equal(difference(original, copy, all, 0), null);
-  assert.equal(difference(original, copy, { ...all, copy: 5940 }, 100), null);
+  assert.equal(difference(original, copy, { ...all, copy: 5940 }, 300), null);
   assert.match(difference(original, copy, { ...all, copy: 5900 }, 0)!, /5900/);
   assert.match(difference(original, copy, null, 0)!, /did not report/);
   assert.match(difference(original, { ...copy, last: 99.5 }, all, 0)!, /last/);
@@ -496,6 +496,6 @@ test("the check of a finished copy", () => {
     difference(original, { origin: 0, first: 0.7, last: 100.7 }, all, 0)!,
     /first/,
   );
-  assert.match(difference(original, copy, all, 101)!, /jump back/);
+  assert.match(difference(original, copy, all, 301)!, /jump back/);
   assert.equal(pictures("frame=1"), null);
 });

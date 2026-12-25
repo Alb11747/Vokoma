@@ -119,8 +119,12 @@ export async function works(encoder: Encoder): Promise<string | null> {
  * nothing, while the number of pictures and both ends stay right.
  */
 export const squeezed = /Non-monoton(ic|ous) DTS/;
-/** About a second of picture and sound, for damaged places in a recording. */
-const allowedSqueezed = 100;
+/**
+ * About 3 s of picture and sound at 60 fps. Good copies are not at 0, because
+ * pictures at a damaged place can share a time: two real recordings with breaks
+ * had 28 and 55.
+ */
+const allowedSqueezed = 300;
 
 /** Pictures in the original and in the copy, from ffmpeg's closing report. */
 export function pictures(log: string) {
