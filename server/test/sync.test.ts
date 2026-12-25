@@ -1,0 +1,646 @@
+import { before, beforeEach, test } from "node:test";
+import assert from "node:assert/strict";
+import {
+  mkdir,
+  mkdtemp,
+  readFile,
+  rename,
+  rm,
+  unlink,
+  writeFile,
+} from "node:fs/promises";
+import { DatabaseSync } from "node:sqlite";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import argon2 from "argon2";
+import { buildApp } from "../src/app.js";
+import type { Config } from "../src/config.js";
+import { migrations, openDatabase } from "../src/db.js";
+import { Files } from "../src/library/files.js";
+import { Items } from "../src/library/items.js";
+import { Sync } from "../src/sync/sync.js";
+import type { syncItemSchema, syncResponseSchema } from "../src/schemas.js";
+import type { z } from "zod";
+type App = Awaited<ReturnType<typeof buildApp>>;
+type Answer = z.infer<typeof syncResponseSchema>;
+type Item = z.infer<typeof syncItemSchema>;
+type Entry = { name: string; fileId: string; itemId: string };
+const minute = 60_000;
+
+let passwordHash: string;
+let scratch: string, streams: string, anime: string, config: Config, app: App;
+before(async () => {
+  passwordHash = await argon2.hash("test-password", { type: argon2.argon2id });
+});
+/** Every test gets its own empty library, database and server. */
+beforeEach(async (t) => {
+  scratch = await mkdtemp(path.join(tmpdir(), "vokoma-sync-"));
+  streams = path.join(scratch, "streams");
+  anime = path.join(scratch, "anime");
+  await mkdir(path.join(streams, "channel"), { recursive: true });
+  await mkdir(path.join(anime, "Show"), { recursive: true });
+  config = {
+    listen: { host: "127.0.0.1", port: 3000 },
+    trustProxy: false,
+    dataDirectory: path.join(scratch, "data"),
+    account: { username: "placeholder", passwordHash },
+    tokenSecret: "test-secret-only-for-generated-fixtures",
+    watched: { ignoreStartMinutes: 15, ignoreEndMinutes: 5 },
+    roots: [
+      { id: "streams", name: "Streams", kind: "stream", path: streams },
+      { id: "anime", name: "Anime", kind: "anime", path: anime },
+    ],
+  };
+  app = await buildApp(config);
+  const [opened, directory] = [() => app, scratch];
+  (t as import("node:test").TestContext).after(async () => {
+    await opened().close();
+    await rm(directory, { recursive: true, force: true });
+  });
+});
+
+async function restart(change: Partial<Config> = {}) {
+  await app.close();
+  config = { ...config, ...change };
+  app = await buildApp(config);
+}
+async function login() {
+  const res = await app.inject({
+    method: "POST",
+    url: "/api/auth/login",
+    payload: {
+      username: "placeholder",
+      password: "test-password",
+      deviceName: "test",
+      platform: "test",
+    },
+  });
+  assert.equal(res.statusCode, 200);
+  return new Device(res.json().accessToken);
+}
+class Device {
+  /** How far this device's clock is ahead of the server's. */
+  skew = 0;
+  constructor(readonly token: string) {}
+  headers() {
+    return { authorization: `Bearer ${this.token}` };
+  }
+  now() {
+    return Date.now() + this.skew;
+  }
+  async list(rootId: string, folder: string): Promise<Entry[]> {
+    const res = await app.inject({
+      url: `/api/roots/${rootId}/entries?path=${encodeURIComponent(folder)}`,
+      headers: this.headers(),
+    });
+    assert.equal(res.statusCode, 200);
+    return res.json().entries;
+  }
+  send(payload: object) {
+    return app.inject({
+      method: "POST",
+      url: "/api/sync",
+      headers: this.headers(),
+      payload,
+    });
+  }
+  async sync(changes: object[] = [], since = 0): Promise<Answer> {
+    const res = await this.send({ since, deviceTime: this.now(), changes });
+    assert.equal(res.statusCode, 200, res.body);
+    return res.json();
+  }
+  position(itemId: string, positionMs: number, age = 0, durationMs = 1000) {
+    const at = this.now() - age;
+    return { type: "position", itemId, at, positionMs, durationMs };
+  }
+  range(itemId: string, startMs: number, endMs: number, age = 0) {
+    const at = this.now() - age;
+    return { type: "range", itemId, at, kind: "played", startMs, endMs };
+  }
+  mark(type: "markWatched" | "markUnwatched", itemId: string, age = 0) {
+    return { type, itemId, at: this.now() - age };
+  }
+}
+const stream = (name: string) => path.join(streams, "channel", name);
+async function addStream(device: Device, name = "Part 1") {
+  await writeFile(stream(`${name}.ts`), "recording");
+  const entries = await device.list("streams", "channel");
+  return entries.find((e) => e.name === `${name}.ts`)!;
+}
+/** An answer without the one field that always differs. */
+const stable = ({ serverTime, ...rest }: Answer) => {
+  assert.ok(Math.abs(serverTime - Date.now()) < 5000);
+  return rest;
+};
+const only = (answer: Answer): Item => {
+  assert.equal(answer.items.length, 1);
+  return answer.items[0]!;
+};
+
+test("a paused video is found by another device with all it needs to open it", async () => {
+  const pc = await login();
+  const phone = await login();
+  const file = await addStream(pc);
+  const empty = await phone.sync();
+  assert.deepEqual(empty, {
+    serverTime: empty.serverTime,
+    items: [],
+    trackPrefs: [],
+    ignored: [],
+    cursor: 0,
+    more: false,
+  });
+  const sent = await pc.sync([
+    pc.position(file.itemId, 61_000, 0, 7_200_000),
+    pc.range(file.itemId, 0, 61_000),
+  ]);
+  const got = await phone.sync();
+  assert.deepEqual(got.items, sent.items);
+  const item = only(got);
+  assert.ok(Math.abs(item.position!.at - Date.now()) < 5000);
+  assert.deepEqual(item, {
+    itemId: file.itemId,
+    name: "Part 1",
+    rootId: "streams",
+    folder: "channel",
+    kind: "stream",
+    file: { fileId: file.fileId, name: "Part 1.ts", sizeBytes: 9 },
+    durationMs: 7_200_000,
+    position: { positionMs: 61_000, at: item.position!.at },
+    watched: false,
+    markedWatchedAt: null,
+    markedUnwatchedAt: null,
+    ranges: [
+      { startMs: 0, endMs: 61_000, kind: "played", at: item.ranges[0]!.at },
+    ],
+  });
+  // Nothing new after the cursor.
+  const again = await phone.sync([], got.cursor);
+  assert.deepEqual(
+    [again.items, again.cursor, again.more],
+    [[], got.cursor, false],
+  );
+});
+
+test("fast and slow clocks do not decide which position is newest", async () => {
+  const fast = await login();
+  const slow = await login();
+  fast.skew = 3 * 3_600_000;
+  slow.skew = -24 * 3_600_000;
+  const { itemId } = await addStream(fast);
+  await fast.sync([fast.position(itemId, 111, 60_000)]);
+  await slow.sync([slow.position(itemId, 222, 30_000)]);
+  // Older than the slow device's change although its clock says later.
+  const answer = await fast.sync([fast.position(itemId, 333, 45_000)]);
+  const { position } = only(answer);
+  assert.equal(position!.positionMs, 222);
+  assert.ok(Math.abs(position!.at - (Date.now() - 30_000)) < 5000);
+  // A clock that was set back makes changes from the future: they count as now.
+  await slow.sync([slow.position(itemId, 444, -3_600_000)]);
+  assert.ok(only(await slow.sync()).position!.at <= Date.now());
+});
+
+test("the same request again changes nothing, also after another device's change", async () => {
+  const a = await login();
+  const b = await login();
+  const { itemId } = await addStream(a);
+  const request = {
+    since: 0,
+    deviceTime: a.now(),
+    changes: [
+      a.position(itemId, 100, 20),
+      a.range(itemId, 0, 100, 20),
+      a.mark("markWatched", itemId, 20),
+      a.mark("markUnwatched", itemId, 30),
+      {
+        type: "trackPref",
+        rootId: "streams",
+        folder: "channel",
+        at: a.now(),
+        choice: { audioLanguage: "ja", subtitles: {} },
+      },
+    ],
+  };
+  const first = stable((await a.send(request)).json());
+  const second = stable((await a.send(request)).json());
+  assert.deepEqual(second, first);
+  const newer = await b.sync([b.position(itemId, 200, 10)]);
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  const late: Answer = (await a.send(request)).json();
+  assert.deepEqual(late.items, newer.items);
+  assert.equal(late.cursor, newer.cursor);
+  assert.equal(only(late).position!.positionMs, 200);
+});
+
+test("changes reach the same state in every order", async () => {
+  const device = await login();
+  const base = Date.now() - 100_000;
+  const states: Item[] = [];
+  const orders = [
+    [0, 1, 2, 3, 4, 5],
+    [5, 4, 3, 2, 1, 0],
+    [3, 0, 5, 1, 4, 2],
+    [2, 5, 0, 4, 3, 1],
+  ];
+  for (const [n, order] of orders.entries()) {
+    const { itemId } = await addStream(device, `Copy ${n}`);
+    const at = (seconds: number) => ({ itemId, at: base + seconds * 1000 });
+    const range = (s: number, startMs: number, endMs: number) => ({
+      ...at(s),
+      ...{ type: "range", kind: "played", startMs, endMs },
+    });
+    const position = { type: "position", durationMs: 1000 };
+    const changes = [
+      range(1, 0, 100),
+      { type: "markUnwatched", ...at(3) },
+      range(5, 100, 200),
+      { ...position, ...at(2), positionMs: 100 },
+      { ...position, ...at(6), positionMs: 200 },
+      { type: "markWatched", ...at(2) },
+    ];
+    for (const i of order) {
+      // One fixed clock offset, because latency would shift the times.
+      const res = await app.inject({
+        method: "POST",
+        url: "/api/sync",
+        headers: device.headers(),
+        payload: { since: 0, deviceTime: Date.now(), changes: [changes[i]] },
+      });
+      assert.equal(res.statusCode, 200);
+    }
+    const all = (await device.sync()).items;
+    states.push(all.find((i) => i.itemId === itemId)!);
+  }
+  const comparable = states.map((s) => ({
+    position: s.position!.positionMs,
+    watched: s.watched,
+    marked: s.markedWatchedAt,
+    ranges: s.ranges.map((r) => [r.startMs, r.endMs, r.kind]),
+  }));
+  for (const s of comparable)
+    assert.deepEqual(s, {
+      position: 200,
+      watched: false,
+      marked: null,
+      ranges: [[100, 200, "played"]],
+    });
+});
+
+test("mark unwatched beats an offline device's older ranges, not newer ones", async () => {
+  const a = await login();
+  const b = await login();
+  const { itemId } = await addStream(a);
+  await a.sync([
+    a.position(itemId, 500, 60_000),
+    a.mark("markWatched", itemId, 50_000),
+  ]);
+  assert.equal(only(await a.sync()).watched, true);
+  const reset = only(await a.sync([a.mark("markUnwatched", itemId, 30_000)]));
+  assert.equal(reset.watched, false);
+  assert.equal(reset.markedWatchedAt, null);
+  assert.equal(reset.position!.positionMs, 500);
+  const late = only(
+    await b.sync([
+      b.range(itemId, 0, 300, 40_000),
+      b.mark("markWatched", itemId, 40_000),
+      b.range(itemId, 700, 800, 10_000),
+    ]),
+  );
+  assert.equal(late.watched, false);
+  assert.deepEqual(
+    late.ranges.map((r) => [r.startMs, r.endMs]),
+    [[700, 800]],
+  );
+});
+
+test("bad and unknown changes are reported and do not block the others", async () => {
+  const device = await login();
+  const { itemId } = await addStream(device);
+  const good = device.position(itemId, 5);
+  const answer = await device.sync([
+    { ...good, itemId: "deleted" },
+    { ...good, positionMs: -1 },
+    null as unknown as object,
+    { type: "fromTheFuture", itemId, at: 1 },
+    { ...device.range(itemId, 5, 5) },
+    { ...good, at: "yesterday" },
+    good,
+    {
+      type: "trackPref",
+      rootId: "streams",
+      folder: "nowhere",
+      at: 1,
+      choice: { audioLanguage: null, subtitles: {} },
+    },
+  ]);
+  assert.deepEqual(answer.ignored, [
+    { index: 0, reason: "unknown_item" },
+    { index: 1, reason: "invalid" },
+    { index: 2, reason: "invalid" },
+    { index: 3, reason: "invalid" },
+    { index: 4, reason: "invalid" },
+    { index: 5, reason: "invalid" },
+    { index: 7, reason: "unknown_folder" },
+  ]);
+  assert.equal(only(answer).position!.positionMs, 5);
+  // The envelope itself must be right.
+  for (const bad of [
+    {},
+    { since: -1, deviceTime: 1, changes: [] },
+    { since: 0, changes: [] },
+    { since: 0, deviceTime: 1, changes: Array(10_001).fill(0) },
+  ])
+    assert.equal((await device.send(bad)).statusCode, 400);
+});
+
+test("the size limit applies after sign-in", async () => {
+  const device = await login();
+  const { itemId } = await addStream(device);
+  const change = device.position(itemId, 5);
+  const body = (size: number) => ({
+    since: 0,
+    deviceTime: device.now(),
+    changes: [change, "x".repeat(size)],
+  });
+  const large = await device.send(body(1024 * 1024));
+  assert.equal(large.statusCode, 413);
+  assert.equal(large.json().error.code, "payload_too_large");
+  assert.equal((await device.send(body(1000 * 1024))).statusCode, 200);
+  for (const authorization of [undefined, "Bearer wrong"]) {
+    const res = await app.inject({
+      method: "POST",
+      url: "/api/sync",
+      headers: { ...(authorization && { authorization }) },
+      payload: body(1024 * 1024),
+    });
+    assert.equal(res.statusCode, 401);
+  }
+  // Refused before the body arrives, not only before it is used.
+  await app.listen({ host: "127.0.0.1", port: 0 });
+  const { port } = app.server.address() as import("node:net").AddressInfo;
+  const { request } = await import("node:http");
+  const status = await new Promise((resolve, reject) => {
+    const req = request(
+      {
+        port,
+        host: "127.0.0.1",
+        method: "POST",
+        path: "/api/sync",
+        headers: {
+          "content-type": "application/json",
+          "content-length": 500_000,
+        },
+      },
+      (res) => {
+        resolve(res.statusCode);
+        req.destroy();
+      },
+    );
+    req.on("error", reject);
+    req.write("{");
+  });
+  assert.equal(status, 401);
+});
+
+test("an archive that replaces its recording keeps the state, without anyone opening the folder", async () => {
+  const device = await login();
+  const file = await addStream(device);
+  const first = await device.sync([
+    device.position(file.itemId, 77),
+    device.range(file.itemId, 0, 77),
+  ]);
+  await writeFile(stream("Part 1.mkv"), "archive");
+  // Both exist: one item, and a listing makes the archive the offered file.
+  const both = await device.list("streams", "channel");
+  assert.deepEqual(
+    both.map((e) => [e.name, e.itemId]),
+    [
+      ["Part 1.mkv", file.itemId],
+      ["Part 1.ts", file.itemId],
+    ],
+  );
+  const second = await device.sync([], first.cursor);
+  assert.equal(only(second).file!.name, "Part 1.mkv");
+  await unlink(stream("Part 1.mkv"));
+  const third = await device.sync([], second.cursor);
+  assert.equal(only(third).file!.fileId, file.fileId);
+  // The usual case: swapped while no device looks at the folder.
+  await rename(stream("Part 1.ts"), stream("Part 1.mkv"));
+  const fourth = await device.sync([], third.cursor);
+  const item = only(fourth);
+  assert.equal(item.itemId, file.itemId);
+  assert.equal(item.file!.name, "Part 1.mkv");
+  assert.equal(item.position!.positionMs, 77);
+  assert.equal(item.ranges.length, 1);
+  assert.deepEqual((await device.sync([], fourth.cursor)).items, []);
+});
+
+test("a deleted file leaves the item and its state, and can come back", async () => {
+  const device = await login();
+  const { itemId } = await addStream(device);
+  const first = await device.sync([device.position(itemId, 77)]);
+  await rename(path.join(streams, "channel"), path.join(scratch, "away"));
+  const gone = await device.sync([device.position(itemId, 88)], first.cursor);
+  assert.equal(only(gone).file, null);
+  assert.equal(only(gone).position!.positionMs, 88);
+  assert.deepEqual(gone.ignored, []);
+  await rename(path.join(scratch, "away"), path.join(streams, "channel"));
+  const back = await device.sync([], gone.cursor);
+  assert.equal(only(back).file!.name, "Part 1.ts");
+  assert.equal(only(back).itemId, itemId);
+});
+
+test("watched follows the library kind, the settings and marks by hand", async () => {
+  const device = await login();
+  const recording = await addStream(device);
+  await writeFile(path.join(anime, "Show", "01.mkv"), "episode");
+  const episode = (await device.list("anime", "Show"))[0]!;
+  const watched = async (since = 0) =>
+    Object.fromEntries(
+      (await device.sync([], since)).items.map((i) => [i.kind, i.watched]),
+    );
+  await device.sync([
+    device.position(recording.itemId, 0, 0, 180 * minute),
+    device.range(recording.itemId, 10 * minute, 175 * minute),
+    device.position(episode.itemId, 0, 0, 20 * minute),
+    device.range(episode.itemId, 4.5 * minute, 20 * minute),
+  ]);
+  assert.deepEqual(await watched(), { stream: true, anime: false });
+  await device.sync([device.range(episode.itemId, 0, minute)]);
+  const { cursor } = await device.sync();
+  assert.deepEqual(await watched(), { stream: true, anime: true });
+  // New server settings reach devices as a change; what stays equal does not.
+  await restart({ watched: { ignoreStartMinutes: 5, ignoreEndMinutes: 5 } });
+  assert.deepEqual(await watched(cursor), { stream: false });
+  await device.sync([device.mark("markWatched", recording.itemId)]);
+  assert.deepEqual(await watched(), { stream: true, anime: true });
+});
+
+test("track preferences belong to a folder and the newest choice wins", async () => {
+  const a = await login();
+  const b = await login();
+  await addStream(a);
+  const pref = (device: Device, audioLanguage: string, age: number) => ({
+    type: "trackPref",
+    rootId: "streams",
+    folder: "channel",
+    at: device.now() - age,
+    choice: {
+      audioLanguage,
+      subtitles: {
+        ja: { kind: "full", language: "en" },
+        en: { kind: "off", language: null },
+        "": { kind: "signs", language: null },
+      },
+    },
+  });
+  const first = await a.sync([pref(a, "ja", 5000)]);
+  const { at, ...stored } = first.trackPrefs[0]!;
+  assert.ok(Math.abs(at - (Date.now() - 5000)) < 3000);
+  assert.deepEqual(stored, {
+    rootId: "streams",
+    folder: "channel",
+    choice: pref(a, "ja", 0).choice,
+  });
+  const older = await b.sync([pref(b, "en", 60_000)], first.cursor);
+  assert.deepEqual([older.trackPrefs, older.cursor], [[], first.cursor]);
+  const newer = await b.sync([pref(b, "en", 0)], first.cursor);
+  assert.equal(newer.trackPrefs[0]!.choice.audioLanguage, "en");
+  assert.ok(newer.cursor > first.cursor);
+});
+
+test("a version 1 database keeps its logins and files, and restarts change nothing", async () => {
+  const device = await login();
+  await writeFile(stream("Part 1.ts"), "recording");
+  await app.close();
+  // Turn the data directory back into what version 1 left behind.
+  const file = path.join(config.dataDirectory, "vokoma.sqlite");
+  const current = new DatabaseSync(file);
+  const devices = current.prepare("SELECT * FROM device").all();
+  current.close();
+  await rm(config.dataDirectory, { recursive: true });
+  await mkdir(config.dataDirectory);
+  const old = openDatabase(file, migrations.slice(0, 1));
+  for (const d of devices)
+    old
+      .prepare(
+        "INSERT INTO device(id,name,platform,refresh_hash,refresh_expires) VALUES(?,?,?,?,?)",
+      )
+      .run(d.id!, d.name!, d.platform!, d.refresh_hash!, d.refresh_expires!);
+  old.exec(
+    "INSERT INTO media_file VALUES ('old-id','streams','channel/Part 1.ts',1,'1',NULL)",
+  );
+  old.close();
+  app = await buildApp(config);
+  assert.ok((await readFile(`${file}.bak`)).length > 0);
+  const [entry] = await device.list("streams", "channel");
+  assert.equal(entry!.fileId, "old-id");
+  const answer = await device.sync([device.position(entry!.itemId, 9)]);
+  assert.equal(only(answer).kind, "stream");
+  await restart();
+  assert.deepEqual(stable(await device.sync()), stable(answer));
+});
+
+test("pages lose nothing while items change, and numbers are unique and grow", async () => {
+  await login();
+  await app.close();
+  const db = openDatabase(path.join(config.dataDirectory, "vokoma.sqlite"));
+  const items = new Items(db, config);
+  const log = { warn: assert.fail } as never;
+  const files = new Files(config, db, items, log);
+  const sync = new Sync(db, items, files, 3);
+  try {
+    for (let i = 0; i < 10; i++)
+      await writeFile(stream(`Part ${i}.ts`), "recording");
+    const { entries } = await files.list("streams", "channel");
+    const ids = (entries as Entry[]).map((e) => e.itemId);
+    const send = (since: number, changes: object[] = []) =>
+      sync.run("a", Date.now(), { since, deviceTime: Date.now(), changes });
+    const position = (itemId: string, positionMs: number) => ({
+      type: "position",
+      itemId,
+      at: Date.now(),
+      positionMs,
+      durationMs: null,
+    });
+    const pref = {
+      type: "trackPref",
+      rootId: "streams",
+      folder: "channel",
+      at: Date.now(),
+      choice: { audioLanguage: "en", subtitles: {} },
+    };
+    const entriesOf = (a: Answer) => a.items.length + a.trackPrefs.length;
+    // One transaction touches everything.
+    const first = await send(0, [...ids.map((id) => position(id, 1)), pref]);
+    assert.deepEqual([entriesOf(first), first.more], [3, true]);
+    const numbers = db
+      .prepare(
+        "SELECT seq FROM item WHERE seq IS NOT NULL UNION ALL SELECT seq FROM track_pref",
+      )
+      .all()
+      .map((row) => row.seq as number);
+    assert.equal(new Set(numbers).size, 11);
+
+    const seen = new Map<string, number>();
+    const read = (answer: Answer) => {
+      for (const i of answer.items) seen.set(i.itemId, i.position!.positionMs);
+    };
+    read(first);
+    let answer = first;
+    let prefs = first.trackPrefs.length;
+    // Another device changes one item already read and one not yet read
+    // after each of the first pages.
+    for (let page = 0; answer.more; page++) {
+      assert.ok(page < 20);
+      if (page < 3)
+        await send(Number.MAX_SAFE_INTEGER, [
+          position(ids[page]!, 100 + page),
+          position(ids[9 - page]!, 200 + page),
+        ]);
+      const next = await send(answer.cursor);
+      assert.ok(next.cursor > answer.cursor);
+      answer = next;
+      read(answer);
+      prefs += answer.trackPrefs.length;
+    }
+    assert.equal(prefs, 1);
+    const expected = new Map(
+      ids.map((id) => [id, items.state(id).position!.positionMs]),
+    );
+    assert.deepEqual(
+      [...seen].sort(),
+      [...expected].sort(),
+      "the device has every item in its final state",
+    );
+    // A device that is ahead of the server (restored backup) starts over.
+    const ahead = await send(answer.cursor + 1_000_000_000);
+    assert.deepEqual([entriesOf(ahead), ahead.more], [3, true]);
+  } finally {
+    db.close();
+    app = await buildApp(config);
+  }
+});
+
+test("a request full of changes for one item is quick", async () => {
+  const device = await login();
+  const { itemId } = await addStream(device);
+  const sent = Date.now();
+  const changes = Array.from({ length: 10_000 }, (_, i) => ({
+    type: "range",
+    itemId,
+    at: sent - 10_000 + i,
+    kind: "played",
+    startMs: i * 5000,
+    endMs: i * 5000 + 5000,
+  }));
+  const body = { since: 0, deviceTime: sent, changes };
+  const res = await device.send(body);
+  // These are over the limit; the app has to split them.
+  assert.equal(res.statusCode, 413);
+  const started = performance.now();
+  const half = await device.send({ ...body, changes: changes.slice(0, 7000) });
+  assert.equal(half.statusCode, 200);
+  assert.deepEqual(only(half.json()).ranges.length, 1);
+  assert.ok(performance.now() - started < 3000);
+});

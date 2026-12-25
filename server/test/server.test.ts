@@ -193,6 +193,7 @@ before(async () => {
       }),
     },
     tokenSecret: "test-secret-only-for-generated-fixtures",
+    watched: { ignoreStartMinutes: 15, ignoreEndMinutes: 5 },
     roots: [{ id: "media", name: "Media", kind: "anime", path: root }],
   };
   app = await buildApp(config);
@@ -532,6 +533,39 @@ test("MP4 and transport-stream fixtures probe through read-only descriptors", as
   }
 });
 
+test("a duration learned from the file reaches synced devices", async () => {
+  const file = (await list())
+    .json()
+    .entries.find((entry: { name: string }) => entry.name.startsWith("aaa"));
+  const sync = async (since: number, changes: object[] = []) => {
+    const res = await app.inject({
+      method: "POST",
+      url: "/api/sync",
+      headers,
+      payload: { since, deviceTime: Date.now(), changes },
+    });
+    assert.equal(res.statusCode, 200, res.body);
+    return res.json();
+  };
+  const at = Date.now();
+  const { itemId } = file;
+  const before = await sync(0, [
+    { type: "position", itemId, at, positionMs: 900, durationMs: null },
+    { type: "range", itemId, at, kind: "played", startMs: 0, endMs: 900 },
+  ]);
+  assert.deepEqual(
+    [before.items[0].durationMs, before.items[0].watched],
+    [null, false],
+  );
+  const { durationMs } = (
+    await app.inject({ url: `/api/files/${file.fileId}`, headers })
+  ).json();
+  const after = await sync(before.cursor);
+  assert.deepEqual(
+    [after.items[0].durationMs, after.items[0].watched],
+    [durationMs, true],
+  );
+});
 test("a data directory inside a media root is refused before anything is written", async () => {
   const root = config.roots[0]!.path;
   const link = path.join(scratch, "data-link");

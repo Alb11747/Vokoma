@@ -93,9 +93,35 @@ writable data directory first. `docker compose -f deploy/compose.example.yaml up
 --build` starts it. Media mounts are read
 only and only the API port is published, on loopback for a reverse proxy.
 
-No scanning jobs, series/broadcast model, recorder behavior, encoding jobs, sync,
-watch tracking, downloads, web player or nginx deployment are included. The
-real-device engine gate is the next M0 part.
+No scanning jobs, series/broadcast model, recorder behavior, encoding jobs, web
+player or nginx deployment are included.
+
+## Sync
+
+`POST /api/sync` stores where the user stopped, what was watched and which tracks were chosen, and returns everything that changed on any device. The exact shapes are in `contracts/openapi.json`.
+
+The request has `since` (the `cursor` of the last answer, 0 at first), `deviceTime` (the device's clock when sending) and up to 10,000 `changes` in at most 1 MiB. A device with more to send splits them; the order does not matter. All times are milliseconds since 1970 UTC. Each change has `at`, the time it happened on the device's clock:
+
+| `type`          | Fields                                                       | Effect                                                     |
+| --------------- | ------------------------------------------------------------ | ---------------------------------------------------------- |
+| `position`      | `itemId`, `positionMs`, `durationMs` or null                 | The newest one wins                                        |
+| `range`         | `itemId`, `kind` (`played` or `skimmed`), `startMs`, `endMs` | Added to what was watched                                  |
+| `markWatched`   | `itemId`                                                     | Watched until marked otherwise                             |
+| `markUnwatched` | `itemId`                                                     | Drops ranges and marks up to this time; the position stays |
+| `trackPref`     | `rootId`, `folder`, `choice`                                 | The newest one wins as a whole                             |
+
+- Set `deviceTime` again for every attempt. The server turns `at` into its own time by the age of the change, so the device's clock may be wrong. Only an exact copy of a request keeps its first arrival time, for a day.
+- Positions and ranges count from the first picture, not from the time stamps in the file, because a `.ts` can start at any value.
+- Items in the answer are complete. The device replaces its copy and applies its unsent changes on top. `at` values in the answer are in the server's clock; `serverTime` shows the difference.
+- `more` means that another page follows: ask again with the new `cursor`. An item that changes in between comes again later. Change numbers are unique and grow, but have gaps.
+- `ignored` lists changes that were not used, with the reason. They are finished; do not send them again.
+- `file` is the file to open now, or null if none exists. The server checks the items in the answer and the 10 most recently played of each library folder on every request. Older ones are checked when their folder is opened.
+
+State belongs to an item: all files in one folder whose names differ only in the video extension. An `.mkv` that replaces its `.ts` keeps the state. File lists give the `itemId` of each file. Items are kept after their files are gone.
+
+The server decides what is watched: 80% of anime, movies and TV; for streams no gap above 60 s and less than 3 minutes (at most 20%) missed in total. Skimmed parts count. The first 15 and last 5 minutes of a stream are ignored, set by `watched.ignoreStartMinutes` and `watched.ignoreEndMinutes` in the configuration. If less than a minute is left after that, the whole recording counts. A changed setting applies after a restart, also to earlier watching.
+
+Watched ranges are stored with the newest time of every moment and joined only for the answer. Joining them earlier would make the result of "mark unwatched" depend on the order in which devices connect.
 
 ## Published images and manual updates
 

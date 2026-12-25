@@ -14,6 +14,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openDatabase, migrations } from "../src/db.js";
 
+// Tests of the mechanism itself stay on version 1, so that a new migration does
+// not change them.
+const v1 = migrations.slice(0, 1);
 function fixture(t: import("node:test").TestContext) {
   const dir = mkdtempSync(join(tmpdir(), "vokoma-db-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -23,14 +26,14 @@ function version(db: DatabaseSync) {
   return db.prepare("PRAGMA user_version").get()!.user_version;
 }
 function seed(path: string) {
-  const db = openDatabase(path);
+  const db = openDatabase(path, v1);
   db.exec("INSERT INTO login_limit VALUES ('fixture', 3, 123)");
   db.close();
 }
 
 test("fresh database runs migrations once and needs no backup", (t) => {
   const { path, dir } = fixture(t);
-  let db = openDatabase(path);
+  let db = openDatabase(path, v1);
   assert.equal(version(db), 1);
   assert.equal(
     db
@@ -41,7 +44,7 @@ test("fresh database runs migrations once and needs no backup", (t) => {
     0,
   );
   db.close();
-  db = openDatabase(path);
+  db = openDatabase(path, v1);
   assert.equal(version(db), 1);
   db.close();
   assert.deepEqual(readdirSync(dir), ["database.sqlite"]);
@@ -57,7 +60,7 @@ test("current unversioned database is stamped without schema or data changes", (
   db.exec("INSERT INTO login_limit VALUES ('fixture', 3, 123)");
   const schema = db.prepare("SELECT * FROM sqlite_schema").all();
   db.close();
-  db = openDatabase(path);
+  db = openDatabase(path, v1);
   assert.equal(version(db), 1);
   assert.deepEqual(db.prepare("SELECT * FROM sqlite_schema").all(), schema);
   assert.equal(
@@ -79,7 +82,7 @@ test("a later migration replaces the previous backup", (t) => {
   seed(path);
   // A later migration replaces the backup rather than accumulating copies.
   const db = openDatabase(path, [
-    ...migrations,
+    ...v1,
     (db) => db.exec("CREATE TABLE next (id TEXT)"),
   ]);
   assert.equal(version(db), 2);
@@ -100,7 +103,7 @@ test("newer database is refused without changing it or creating a backup", (t) =
   db.close();
   const before = readFileSync(path);
   assert.throws(
-    () => openDatabase(path),
+    () => openDatabase(path, v1),
     /version 99 is newer than supported version 1/,
   );
   assert.deepEqual(readFileSync(path), before);
@@ -114,7 +117,7 @@ test("failing migration rolls back schema, data and version", (t) => {
   assert.throws(
     () =>
       openDatabase(path, [
-        ...migrations,
+        ...v1,
         (db) => {
           db.exec(
             "ALTER TABLE device ADD COLUMN example TEXT; DELETE FROM login_limit",
@@ -141,7 +144,7 @@ test("failing migration rolls back schema, data and version", (t) => {
     undefined,
   );
   backup.close();
-  const db = openDatabase(path);
+  const db = openDatabase(path, v1);
   assert.equal(version(db), 1);
   assert.equal(
     db.prepare("SELECT attempts FROM login_limit").get()!.attempts,
@@ -152,12 +155,12 @@ test("failing migration rolls back schema, data and version", (t) => {
 
 test("backup includes committed data still in the WAL", (t) => {
   const { path } = fixture(t);
-  const writer = openDatabase(path);
+  const writer = openDatabase(path, v1);
   try {
     writer.exec(
       "PRAGMA wal_autocheckpoint=0; PRAGMA user_version=0; INSERT INTO login_limit VALUES ('wal',4,123)",
     );
-    const db = openDatabase(path);
+    const db = openDatabase(path, v1);
     db.close();
     const backup = new DatabaseSync(`${path}.bak`);
     try {
@@ -186,7 +189,7 @@ test("a failed backup stops startup without changing the database", (t) => {
   const before = readFileSync(path);
   // A directory cannot be replaced by the completed backup, even when tests run as root.
   mkdirSync(`${path}.bak`);
-  assert.throws(() => openDatabase(path), { code: "EISDIR" });
+  assert.throws(() => openDatabase(path, v1), { code: "EISDIR" });
   assert.deepEqual(readFileSync(path), before);
   assert.deepEqual(readdirSync(dir).sort(), [
     "database.sqlite",
@@ -219,7 +222,7 @@ test("concurrent openers recheck the version after acquiring the write lock", as
         }
         return exec.call(this, sql);
       };
-      const db = openDatabase(${JSON.stringify(path)}, [...migrations,
+      const db = openDatabase(${JSON.stringify(path)}, [...migrations.slice(0, 1),
         db => db.exec('ALTER TABLE device ADD COLUMN concurrency_fixture TEXT')]);
       db.close();
       process.disconnect();
@@ -260,4 +263,69 @@ test("concurrent openers recheck the version after acquiring the write lock", as
   } finally {
     db.close();
   }
+});
+
+test("version 2 keeps devices and files, and gives every file its item", (t) => {
+  const { path } = fixture(t);
+  let db = openDatabase(path, v1);
+  db.exec(
+    "INSERT INTO device(id,name,platform,refresh_hash,refresh_expires,previous_refresh_hash,previous_refresh_until) VALUES ('d','Phone','android','hash',99,'old',50); INSERT INTO login_limit VALUES ('fixture',3,123)",
+  );
+  const insert = db.prepare(
+    "INSERT INTO media_file(id,root_id,path,size,mtime,probe) VALUES(?,?,?,7,'8',?)",
+  );
+  const paths = [
+    ["a", "one", "Folder/Part 1.ts", '{"durationMs":5}'],
+    ["b", "one", "Folder/Part 1.MKV", null],
+    ["c", "one", "Folder/Part 1.5.ts", null],
+    ["d", "one", "Part 1.ts", null],
+    ["e", "two", "Folder/Part 1.ts", null],
+    ["f", "one", "Folder/Deep/Part 1.ts", null],
+    ["g", "one", "Folder/Part 1.ts.mkv", null],
+  ] as const;
+  for (const row of paths) insert.run(...row);
+  const devices = db.prepare("SELECT * FROM device").all();
+  const files = db.prepare("SELECT * FROM media_file ORDER BY id").all();
+  db.close();
+
+  db = openDatabase(path);
+  assert.equal(version(db), 2);
+  assert.deepEqual(db.prepare("SELECT * FROM device").all(), devices);
+  assert.equal(
+    db.prepare("SELECT attempts FROM login_limit").get()!.attempts,
+    3,
+  );
+  assert.deepEqual(
+    db
+      .prepare(
+        "SELECT id,root_id,path,size,mtime,probe FROM media_file ORDER BY id",
+      )
+      .all(),
+    files,
+  );
+  const items = db
+    .prepare(
+      "SELECT media_file.id AS file, item.id AS item, item.root_id, folder, name FROM media_file JOIN item ON item.id=item_id ORDER BY media_file.id",
+    )
+    .all() as Record<string, string>[];
+  assert.deepEqual(
+    items.map((i) => [i.root_id, i.folder, i.name]),
+    [
+      ["one", "Folder", "Part 1"],
+      ["one", "Folder", "Part 1"],
+      ["one", "Folder", "Part 1.5"],
+      ["one", "", "Part 1"],
+      ["two", "Folder", "Part 1"],
+      ["one", "Folder/Deep", "Part 1"],
+      ["one", "Folder", "Part 1.ts"],
+    ],
+  );
+  assert.equal(items[0]!.item, items[1]!.item);
+  assert.equal(new Set(items.map((i) => i.item)).size, 6);
+  assert.equal(db.prepare("SELECT count(*) AS n FROM item").get()!.n, 6);
+  assert.deepEqual(db.prepare("PRAGMA foreign_key_check").all(), []);
+  db.close();
+  const backup = new DatabaseSync(`${path}.bak`);
+  assert.equal(version(backup), 1);
+  backup.close();
 });
