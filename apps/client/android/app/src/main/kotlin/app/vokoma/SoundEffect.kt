@@ -39,7 +39,8 @@ class SoundEffect(context: Context, engine: FlutterEngine) {
     @RequiresApi(28)
     private fun start(): Int? = try {
         val session = audio.generateAudioSessionId()
-        val config = DynamicsProcessing.Config.Builder(DynamicsProcessing.VARIANT_FAVOR_TIME_RESOLUTION, 2,
+        // Android itself contains only this variant.
+        val config = DynamicsProcessing.Config.Builder(DynamicsProcessing.VARIANT_FAVOR_FREQUENCY_RESOLUTION, 2,
             false, 0, true, 1, false, 0, true).build()
         val effect = DynamicsProcessing(0, session, config)
         if (set(effect, 0f, false)) {
