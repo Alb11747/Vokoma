@@ -25,6 +25,14 @@ export const configSchema = z.object({
     passwordHash: z.string().startsWith("$argon2id$"),
   }),
   tokenSecret: z.string().min(32),
+  // The parts of a stream recording that may be missed without it counting as
+  // unwatched: the waiting screen at the start and the goodbye at the end.
+  watched: z
+    .object({
+      ignoreStartMinutes: z.number().min(0).default(15),
+      ignoreEndMinutes: z.number().min(0).default(5),
+    })
+    .default({ ignoreStartMinutes: 15, ignoreEndMinutes: 5 }),
   roots: z
     .array(rootSchema)
     .refine(

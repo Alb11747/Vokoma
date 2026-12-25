@@ -1214,6 +1214,9 @@
                               "fileId": {
                                 "type": "string"
                               },
+                              "itemId": {
+                                "type": "string"
+                              },
                               "sizeBytes": {
                                 "type": "number"
                               },
@@ -1225,6 +1228,7 @@
                               "name",
                               "type",
                               "fileId",
+                              "itemId",
                               "sizeBytes"
                             ],
                             "additionalProperties": false
@@ -2549,6 +2553,771 @@
                   },
                   "required": [
                     "name"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Default Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "object",
+                      "properties": {
+                        "code": {
+                          "type": "string"
+                        },
+                        "message": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "code",
+                        "message"
+                      ],
+                      "additionalProperties": false
+                    }
+                  },
+                  "required": [
+                    "error"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Default Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "object",
+                      "properties": {
+                        "code": {
+                          "type": "string"
+                        },
+                        "message": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "code",
+                        "message"
+                      ],
+                      "additionalProperties": false
+                    }
+                  },
+                  "required": [
+                    "error"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Default Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "object",
+                      "properties": {
+                        "code": {
+                          "type": "string"
+                        },
+                        "message": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "code",
+                        "message"
+                      ],
+                      "additionalProperties": false
+                    }
+                  },
+                  "required": [
+                    "error"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Default Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "object",
+                      "properties": {
+                        "code": {
+                          "type": "string"
+                        },
+                        "message": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "code",
+                        "message"
+                      ],
+                      "additionalProperties": false
+                    }
+                  },
+                  "required": [
+                    "error"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Default Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "object",
+                      "properties": {
+                        "code": {
+                          "type": "string"
+                        },
+                        "message": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "code",
+                        "message"
+                      ],
+                      "additionalProperties": false
+                    }
+                  },
+                  "required": [
+                    "error"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Default Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "object",
+                      "properties": {
+                        "code": {
+                          "type": "string"
+                        },
+                        "message": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "code",
+                        "message"
+                      ],
+                      "additionalProperties": false
+                    }
+                  },
+                  "required": [
+                    "error"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Default Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "object",
+                      "properties": {
+                        "code": {
+                          "type": "string"
+                        },
+                        "message": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "code",
+                        "message"
+                      ],
+                      "additionalProperties": false
+                    }
+                  },
+                  "required": [
+                    "error"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Default Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "object",
+                      "properties": {
+                        "code": {
+                          "type": "string"
+                        },
+                        "message": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "code",
+                        "message"
+                      ],
+                      "additionalProperties": false
+                    }
+                  },
+                  "required": [
+                    "error"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/sync": {
+      "post": {
+        "description": "Sends this device's changes and returns every item and track preference that changed after `since`. Items are complete: replace the local copy, then apply unsent changes on top. Sending a change again is safe.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "since": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 9007199254740991,
+                    "description": "The `cursor` of the last answer; 0 for everything."
+                  },
+                  "deviceTime": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 8640000000000000,
+                    "description": "The device's clock when this request is sent. Set it again for every retry."
+                  },
+                  "changes": {
+                    "maxItems": 10000,
+                    "type": "array",
+                    "items": {
+                      "oneOf": [
+                        {
+                          "type": "object",
+                          "properties": {
+                            "type": {
+                              "type": "string",
+                              "enum": [
+                                "position"
+                              ]
+                            },
+                            "itemId": {
+                              "type": "string",
+                              "maxLength": 64
+                            },
+                            "at": {
+                              "type": "integer",
+                              "minimum": 0,
+                              "maximum": 8640000000000000
+                            },
+                            "positionMs": {
+                              "type": "integer",
+                              "minimum": 0,
+                              "maximum": 9007199254740991
+                            },
+                            "durationMs": {
+                              "nullable": true,
+                              "type": "integer",
+                              "minimum": 1,
+                              "maximum": 9007199254740991
+                            }
+                          },
+                          "required": [
+                            "type",
+                            "itemId",
+                            "at",
+                            "positionMs",
+                            "durationMs"
+                          ]
+                        },
+                        {
+                          "type": "object",
+                          "properties": {
+                            "type": {
+                              "type": "string",
+                              "enum": [
+                                "range"
+                              ]
+                            },
+                            "itemId": {
+                              "type": "string",
+                              "maxLength": 64
+                            },
+                            "at": {
+                              "type": "integer",
+                              "minimum": 0,
+                              "maximum": 8640000000000000
+                            },
+                            "kind": {
+                              "type": "string",
+                              "enum": [
+                                "played",
+                                "skimmed"
+                              ]
+                            },
+                            "startMs": {
+                              "type": "integer",
+                              "minimum": 0,
+                              "maximum": 9007199254740991
+                            },
+                            "endMs": {
+                              "type": "integer",
+                              "minimum": 0,
+                              "maximum": 9007199254740991
+                            }
+                          },
+                          "required": [
+                            "type",
+                            "itemId",
+                            "at",
+                            "kind",
+                            "startMs",
+                            "endMs"
+                          ]
+                        },
+                        {
+                          "type": "object",
+                          "properties": {
+                            "type": {
+                              "type": "string",
+                              "enum": [
+                                "markWatched"
+                              ]
+                            },
+                            "itemId": {
+                              "type": "string",
+                              "maxLength": 64
+                            },
+                            "at": {
+                              "type": "integer",
+                              "minimum": 0,
+                              "maximum": 8640000000000000
+                            }
+                          },
+                          "required": [
+                            "type",
+                            "itemId",
+                            "at"
+                          ]
+                        },
+                        {
+                          "type": "object",
+                          "properties": {
+                            "type": {
+                              "type": "string",
+                              "enum": [
+                                "markUnwatched"
+                              ]
+                            },
+                            "itemId": {
+                              "type": "string",
+                              "maxLength": 64
+                            },
+                            "at": {
+                              "type": "integer",
+                              "minimum": 0,
+                              "maximum": 8640000000000000
+                            }
+                          },
+                          "required": [
+                            "type",
+                            "itemId",
+                            "at"
+                          ]
+                        },
+                        {
+                          "type": "object",
+                          "properties": {
+                            "type": {
+                              "type": "string",
+                              "enum": [
+                                "trackPref"
+                              ]
+                            },
+                            "rootId": {
+                              "type": "string",
+                              "maxLength": 256
+                            },
+                            "folder": {
+                              "type": "string",
+                              "maxLength": 4096
+                            },
+                            "at": {
+                              "type": "integer",
+                              "minimum": 0,
+                              "maximum": 8640000000000000
+                            },
+                            "choice": {
+                              "type": "object",
+                              "properties": {
+                                "audioLanguage": {
+                                  "nullable": true,
+                                  "type": "string",
+                                  "maxLength": 64
+                                },
+                                "subtitles": {
+                                  "type": "object",
+                                  "additionalProperties": {
+                                    "type": "object",
+                                    "properties": {
+                                      "kind": {
+                                        "type": "string",
+                                        "enum": [
+                                          "full",
+                                          "signs",
+                                          "commentary",
+                                          "off"
+                                        ]
+                                      },
+                                      "language": {
+                                        "nullable": true,
+                                        "type": "string",
+                                        "maxLength": 64
+                                      }
+                                    },
+                                    "required": [
+                                      "kind",
+                                      "language"
+                                    ]
+                                  },
+                                  "description": "The subtitle choice for each audio language."
+                                }
+                              },
+                              "required": [
+                                "audioLanguage",
+                                "subtitles"
+                              ]
+                            }
+                          },
+                          "required": [
+                            "type",
+                            "rootId",
+                            "folder",
+                            "at",
+                            "choice"
+                          ]
+                        }
+                      ],
+                      "description": "One change. `at` is the time of the change on the device's own clock."
+                    }
+                  }
+                },
+                "required": [
+                  "since",
+                  "deviceTime",
+                  "changes"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Default Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "serverTime": {
+                      "type": "number",
+                      "description": "The server's clock. All times in the answer are in this clock."
+                    },
+                    "cursor": {
+                      "type": "number",
+                      "description": "Send this as `since` in the next request."
+                    },
+                    "more": {
+                      "type": "boolean",
+                      "description": "Ask again at once with the new `cursor`."
+                    },
+                    "items": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "itemId": {
+                            "type": "string"
+                          },
+                          "name": {
+                            "type": "string",
+                            "description": "File name without its extension."
+                          },
+                          "rootId": {
+                            "type": "string"
+                          },
+                          "folder": {
+                            "type": "string"
+                          },
+                          "kind": {
+                            "type": "string",
+                            "enum": [
+                              "anime",
+                              "stream",
+                              "movie",
+                              "tv"
+                            ]
+                          },
+                          "file": {
+                            "nullable": true,
+                            "description": "The file to play now. Null when none exists any more.",
+                            "type": "object",
+                            "properties": {
+                              "fileId": {
+                                "type": "string"
+                              },
+                              "name": {
+                                "type": "string"
+                              },
+                              "sizeBytes": {
+                                "type": "number"
+                              }
+                            },
+                            "required": [
+                              "fileId",
+                              "name",
+                              "sizeBytes"
+                            ],
+                            "additionalProperties": false
+                          },
+                          "durationMs": {
+                            "nullable": true,
+                            "type": "number"
+                          },
+                          "position": {
+                            "nullable": true,
+                            "type": "object",
+                            "properties": {
+                              "positionMs": {
+                                "type": "number"
+                              },
+                              "at": {
+                                "type": "number"
+                              }
+                            },
+                            "required": [
+                              "positionMs",
+                              "at"
+                            ],
+                            "additionalProperties": false
+                          },
+                          "watched": {
+                            "type": "boolean",
+                            "description": "Marked by hand, or enough of it was seen."
+                          },
+                          "markedWatchedAt": {
+                            "nullable": true,
+                            "type": "number"
+                          },
+                          "markedUnwatchedAt": {
+                            "nullable": true,
+                            "type": "number"
+                          },
+                          "ranges": {
+                            "type": "array",
+                            "items": {
+                              "type": "object",
+                              "properties": {
+                                "startMs": {
+                                  "type": "number"
+                                },
+                                "endMs": {
+                                  "type": "number"
+                                },
+                                "kind": {
+                                  "type": "string",
+                                  "enum": [
+                                    "played",
+                                    "skimmed"
+                                  ]
+                                },
+                                "at": {
+                                  "type": "number"
+                                }
+                              },
+                              "required": [
+                                "startMs",
+                                "endMs",
+                                "kind",
+                                "at"
+                              ],
+                              "additionalProperties": false
+                            },
+                            "description": "Sorted, without overlaps."
+                          }
+                        },
+                        "required": [
+                          "itemId",
+                          "name",
+                          "rootId",
+                          "folder",
+                          "kind",
+                          "file",
+                          "durationMs",
+                          "position",
+                          "watched",
+                          "markedWatchedAt",
+                          "markedUnwatchedAt",
+                          "ranges"
+                        ],
+                        "additionalProperties": false
+                      }
+                    },
+                    "trackPrefs": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "rootId": {
+                            "type": "string"
+                          },
+                          "folder": {
+                            "type": "string"
+                          },
+                          "at": {
+                            "type": "number"
+                          },
+                          "choice": {
+                            "type": "object",
+                            "properties": {
+                              "audioLanguage": {
+                                "nullable": true,
+                                "type": "string",
+                                "maxLength": 64
+                              },
+                              "subtitles": {
+                                "type": "object",
+                                "additionalProperties": {
+                                  "type": "object",
+                                  "properties": {
+                                    "kind": {
+                                      "type": "string",
+                                      "enum": [
+                                        "full",
+                                        "signs",
+                                        "commentary",
+                                        "off"
+                                      ]
+                                    },
+                                    "language": {
+                                      "nullable": true,
+                                      "type": "string",
+                                      "maxLength": 64
+                                    }
+                                  },
+                                  "required": [
+                                    "kind",
+                                    "language"
+                                  ],
+                                  "additionalProperties": false
+                                },
+                                "description": "The subtitle choice for each audio language."
+                              }
+                            },
+                            "required": [
+                              "audioLanguage",
+                              "subtitles"
+                            ],
+                            "additionalProperties": false
+                          }
+                        },
+                        "required": [
+                          "rootId",
+                          "folder",
+                          "at",
+                          "choice"
+                        ],
+                        "additionalProperties": false
+                      }
+                    },
+                    "ignored": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "index": {
+                            "type": "integer",
+                            "minimum": -9007199254740991,
+                            "maximum": 9007199254740991
+                          },
+                          "reason": {
+                            "type": "string",
+                            "enum": [
+                              "invalid",
+                              "unknown_item",
+                              "unknown_folder"
+                            ]
+                          }
+                        },
+                        "required": [
+                          "index",
+                          "reason"
+                        ],
+                        "additionalProperties": false
+                      },
+                      "description": "Changes that were not used, by their place in the request. Do not send them again."
+                    }
+                  },
+                  "required": [
+                    "serverTime",
+                    "cursor",
+                    "more",
+                    "items",
+                    "trackPrefs",
+                    "ignored"
                   ],
                   "additionalProperties": false
                 }

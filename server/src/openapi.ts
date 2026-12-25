@@ -8,6 +8,7 @@ const app = await buildApp(
     dataDirectory: ".",
     account: { username: "placeholder", passwordHash: "$argon2id$placeholder" },
     tokenSecret: "placeholder-secret-for-contract-generation",
+    watched: { ignoreStartMinutes: 15, ignoreEndMinutes: 5 },
     roots: [],
   },
   { contractOnly: true },

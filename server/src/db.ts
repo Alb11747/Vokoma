@@ -6,9 +6,55 @@ const schema = `
   CREATE TABLE IF NOT EXISTS device (id TEXT PRIMARY KEY, name TEXT NOT NULL, platform TEXT NOT NULL, refresh_hash TEXT UNIQUE NOT NULL, refresh_expires INTEGER NOT NULL, revoked INTEGER NOT NULL DEFAULT 0, previous_refresh_hash TEXT, previous_refresh_until INTEGER);
   CREATE TABLE IF NOT EXISTS media_file (id TEXT PRIMARY KEY, root_id TEXT NOT NULL, path TEXT NOT NULL, size INTEGER NOT NULL, mtime TEXT NOT NULL, probe TEXT, UNIQUE(root_id,path));
   CREATE TABLE IF NOT EXISTS login_limit (ip TEXT PRIMARY KEY, attempts INTEGER NOT NULL, reset INTEGER NOT NULL);`;
+/**
+ * State belongs to an item, not to a file: an archived recording gets another
+ * extension and must keep its state. `folder` and `name` are only how a file
+ * finds its item.
+ */
+const itemSchema = `
+  CREATE TABLE item (id TEXT PRIMARY KEY, root_id TEXT NOT NULL, folder TEXT NOT NULL, name TEXT NOT NULL, kind TEXT, seq INTEGER UNIQUE, published TEXT, UNIQUE(root_id,folder,name));
+  CREATE TABLE item_state (item_id TEXT PRIMARY KEY REFERENCES item(id), position_ms INTEGER, position_duration_ms INTEGER, position_at INTEGER, position_device TEXT, marked_at INTEGER, reset_at INTEGER) WITHOUT ROWID;
+  CREATE TABLE watch_range (item_id TEXT NOT NULL REFERENCES item(id), kind TEXT NOT NULL, start_ms INTEGER NOT NULL, end_ms INTEGER NOT NULL, at INTEGER NOT NULL, PRIMARY KEY(item_id,kind,start_ms)) WITHOUT ROWID;
+  CREATE TABLE track_pref (root_id TEXT NOT NULL, folder TEXT NOT NULL, value TEXT NOT NULL, at INTEGER NOT NULL, device_id TEXT NOT NULL, seq INTEGER UNIQUE NOT NULL, PRIMARY KEY(root_id,folder)) WITHOUT ROWID;
+  CREATE TABLE sync_counter (id INTEGER PRIMARY KEY CHECK(id=1), value INTEGER NOT NULL);
+  INSERT INTO sync_counter VALUES (1,0);
+  CREATE TABLE sync_request (device_id TEXT NOT NULL, device_time INTEGER NOT NULL, received_at INTEGER NOT NULL, PRIMARY KEY(device_id,device_time)) WITHOUT ROWID;
+  ALTER TABLE media_file ADD COLUMN item_id TEXT REFERENCES item(id);
+  ALTER TABLE media_file ADD COLUMN missing INTEGER NOT NULL DEFAULT 0;
+  CREATE INDEX media_file_item ON media_file(item_id);`;
+function addItems(db: DatabaseSync) {
+  db.exec(itemSchema);
+  const find = db.prepare(
+    "SELECT id FROM item WHERE root_id=? AND folder=? AND name=?",
+  );
+  const insert = db.prepare(
+    "INSERT INTO item(id,root_id,folder,name) VALUES(?,?,?,?)",
+  );
+  const link = db.prepare("UPDATE media_file SET item_id=? WHERE id=?");
+  const files = db.prepare("SELECT id,root_id,path FROM media_file").all() as {
+    id: string;
+    root_id: string;
+    path: string;
+  }[];
+  for (const file of files) {
+    // Written out here, not shared with the library code: a migration must
+    // keep doing the same when that code changes.
+    const slash = file.path.lastIndexOf("/");
+    const folder = slash < 0 ? "" : file.path.slice(0, slash);
+    const name = file.path
+      .slice(slash + 1)
+      .replace(/\.(mkv|mp4|ts|webm|mov|avi|m4v)$/i, "");
+    const found = find.get(file.root_id, folder, name) as
+      { id: string } | undefined;
+    const id = found?.id ?? randomUUID();
+    if (!found) insert.run(id, file.root_id, folder, name);
+    link.run(id, file.id);
+  }
+}
 // Array position + 1 is the version. Never edit an applied migration; append one.
 export const migrations: readonly ((db: DatabaseSync) => void)[] = [
   (db) => db.exec(schema),
+  addItems,
 ];
 
 export function openDatabase(path: string, steps = migrations) {
@@ -80,3 +126,16 @@ export function openDatabase(path: string, steps = migrations) {
   }
 }
 export type Database = ReturnType<typeof openDatabase>;
+
+/** Runs `work` in one write transaction. Do not nest. */
+export function transaction<T>(db: Database, work: () => T): T {
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    const result = work();
+    db.exec("COMMIT");
+    return result;
+  } catch (error) {
+    db.exec("ROLLBACK");
+    throw error;
+  }
+}

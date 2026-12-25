@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { rootSchema } from "./config.js";
 export const errorSchema = z.object({
   error: z.object({ code: z.string(), message: z.string() }),
 });
@@ -63,6 +64,7 @@ export const listingSchema = z.object({
         name: z.string(),
         type: z.literal("file"),
         fileId: z.string(),
+        itemId: z.string(),
         sizeBytes: z.number(),
         durationMs: z.number().optional(),
       }),
@@ -75,4 +77,129 @@ export const benchmarkUploadSchema = z.object({
   appVersion: z.string().min(1).max(64),
   /** The results file (JSON Lines) as text. */
   content: z.string().regex(/\S/, "Results are empty"),
+});
+
+// Sync. Times are milliseconds since 1970 UTC. Positions and ranges are
+// milliseconds from the first picture, because the time stamps inside a
+// transport stream start anywhere.
+const time = z.int().min(0).max(8_640_000_000_000_000);
+const offset = z.int().min(0);
+const rangeKind = z.enum(["played", "skimmed"]);
+export const trackChoiceSchema = z.object({
+  audioLanguage: z.string().max(64).nullable(),
+  subtitles: z
+    .record(
+      z.string().max(64),
+      z.object({
+        kind: z.enum(["full", "signs", "commentary", "off"]),
+        language: z.string().max(64).nullable(),
+      }),
+    )
+    .describe("The subtitle choice for each audio language."),
+});
+const itemChange = { itemId: z.string().max(64), at: time };
+export const changeSchema = z
+  .discriminatedUnion("type", [
+    z.object({
+      type: z.literal("position"),
+      ...itemChange,
+      positionMs: offset,
+      durationMs: z.int().min(1).nullable(),
+    }),
+    z
+      .object({
+        type: z.literal("range"),
+        ...itemChange,
+        kind: rangeKind,
+        startMs: offset,
+        endMs: offset,
+      })
+      .refine((r) => r.startMs < r.endMs, "Range is empty"),
+    z.object({ type: z.literal("markWatched"), ...itemChange }),
+    z.object({ type: z.literal("markUnwatched"), ...itemChange }),
+    z.object({
+      type: z.literal("trackPref"),
+      rootId: z.string().max(256),
+      folder: z.string().max(4096),
+      at: time,
+      choice: trackChoiceSchema,
+    }),
+  ])
+  .describe(
+    "One change. `at` is the time of the change on the device's own clock.",
+  );
+export type Change = z.infer<typeof changeSchema>;
+export const syncRequestSchema = z.object({
+  since: z
+    .int()
+    .min(0)
+    .describe("The `cursor` of the last answer; 0 for everything."),
+  deviceTime: time.describe(
+    "The device's clock when this request is sent. Set it again for every retry.",
+  ),
+  // Validated one by one in Sync, so a change this server does not understand
+  // cannot block the others. The contract still documents the real shape.
+  changes: z
+    .array(
+      z.unknown().meta(
+        z.toJSONSchema(changeSchema, {
+          target: "openapi-3.0",
+          io: "input",
+        }) as Record<string, unknown>,
+      ),
+    )
+    .max(10_000),
+});
+export const syncItemSchema = z.object({
+  itemId: z.string(),
+  name: z.string().describe("File name without its extension."),
+  rootId: z.string(),
+  folder: z.string(),
+  kind: rootSchema.shape.kind,
+  file: z
+    .object({ fileId: z.string(), name: z.string(), sizeBytes: z.number() })
+    .nullable()
+    .describe("The file to play now. Null when none exists any more."),
+  durationMs: z.number().nullable(),
+  position: z.object({ positionMs: z.number(), at: z.number() }).nullable(),
+  watched: z.boolean().describe("Marked by hand, or enough of it was seen."),
+  markedWatchedAt: z.number().nullable(),
+  markedUnwatchedAt: z.number().nullable(),
+  ranges: z
+    .array(
+      z.object({
+        startMs: z.number(),
+        endMs: z.number(),
+        kind: rangeKind,
+        at: z.number(),
+      }),
+    )
+    .describe("Sorted, without overlaps."),
+});
+export type SyncItem = z.infer<typeof syncItemSchema>;
+export const syncResponseSchema = z.object({
+  serverTime: z
+    .number()
+    .describe("The server's clock. All times in the answer are in this clock."),
+  cursor: z.number().describe("Send this as `since` in the next request."),
+  more: z.boolean().describe("Ask again at once with the new `cursor`."),
+  items: z.array(syncItemSchema),
+  trackPrefs: z.array(
+    z.object({
+      rootId: z.string(),
+      folder: z.string(),
+      at: z.number(),
+      choice: trackChoiceSchema,
+    }),
+  ),
+  ignored: z
+    .array(
+      z.object({
+        index: z.number().int(),
+        reason: z.enum(["invalid", "unknown_item", "unknown_folder"]),
+      }),
+    )
+    .describe(
+      "Changes that were not used, by their place in the request. Do not send them again.",
+    ),
 });

@@ -12,9 +12,11 @@ import { mkdir, realpath } from "node:fs/promises";
 import path from "node:path";
 import type { Config } from "./config.js";
 import { rootSchema } from "./config.js";
-import { openDatabase } from "./db.js";
+import { openDatabase, transaction } from "./db.js";
 import { Auth } from "./auth.js";
 import { Files } from "./library/files.js";
+import { Items } from "./library/items.js";
+import { Sync } from "./sync/sync.js";
 import { probe } from "./media/probe.js";
 import { sendContent } from "./media/content.js";
 import { HttpError } from "./errors.js";
@@ -26,6 +28,8 @@ import {
   metadataSchema,
   listingSchema,
   benchmarkUploadSchema,
+  syncRequestSchema,
+  syncResponseSchema,
 } from "./schemas.js";
 // package.json sits one level above both src/ and dist/.
 const { version } = JSON.parse(
@@ -34,6 +38,7 @@ const { version } = JSON.parse(
 declare module "fastify" {
   interface FastifyRequest {
     deviceId: string;
+    receivedAt: number;
   }
 }
 const statusCodes: Record<number, string> = {
@@ -108,7 +113,9 @@ export async function buildApp(
     db.close();
   });
   const auth = new Auth(db, config),
-    files = new Files(config, db, app.log);
+    items = new Items(db, config),
+    files = new Files(config, db, items, app.log),
+    sync = new Sync(db, items, files);
   app.setErrorHandler((error, request, reply) => {
     const err = error as Error & { statusCode?: number; validation?: unknown };
     // Only HttpError and Fastify's own 4xx errors reach the client as such; any
@@ -152,6 +159,7 @@ export async function buildApp(
     500: errorSchema,
   };
   app.decorateRequest("deviceId", "");
+  app.decorateRequest("receivedAt", 0);
   const secured = async (request: import("fastify").FastifyRequest) => {
     request.deviceId = await auth.authorize(request.headers.authorization);
   };
@@ -240,7 +248,10 @@ export async function buildApp(
     async (req) => {
       const { row, handle } = await files.get(req.params.fileId);
       try {
-        return await probe(db, row, handle);
+        const metadata = await probe(db, row, handle);
+        // The duration may be new, and with it what counts as watched.
+        transaction(db, () => items.publish(row.item_id));
+        return metadata;
       } finally {
         await handle.close();
       }
@@ -286,6 +297,27 @@ export async function buildApp(
       reply.code(201);
       return { name };
     },
+  );
+  app.post(
+    "/api/sync",
+    {
+      onRequest: [
+        // Before the body: a slow upload must not make its changes look newer.
+        async (request) => {
+          request.receivedAt = Date.now();
+        },
+        // Also before the body, so only a signed-in device can send a large one.
+        secured,
+      ],
+      bodyLimit: 1024 * 1024,
+      schema: {
+        description:
+          "Sends this device's changes and returns every item and track preference that changed after `since`. Items are complete: replace the local copy, then apply unsent changes on top. Sending a change again is safe.",
+        body: syncRequestSchema,
+        response: { 200: syncResponseSchema, ...errors, 413: errorSchema },
+      },
+    },
+    async (req) => sync.run(req.deviceId, req.receivedAt, req.body),
   );
   await app.ready();
   return app;
