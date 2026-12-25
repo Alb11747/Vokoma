@@ -129,13 +129,16 @@ void main() {
 
   test('a damaged database is reported each time', () {
     final folder = Directory.systemTemp.createTempSync('vokoma-store');
-    addTearDown(() => folder.deleteSync(recursive: true));
+    addTearDown(() {
+      WatchStore.closeAll();
+      folder.deleteSync(recursive: true);
+    });
     WatchStore open() => WatchStore.open(folder, server: Uri.https('damaged.example'), username: null);
     // Finds out the name of the file.
     open();
-    final path = folder.listSync().singleWhere((f) => f.path.endsWith('.sqlite')).path;
+    final name = folder.listSync().singleWhere((f) => f.path.endsWith('.sqlite')).uri.pathSegments.last;
     final other = Directory('${folder.path}/other')..createSync();
-    File('${other.path}/${path.split('/').last}').writeAsStringSync('not a database' * 100);
+    File('${other.path}/$name').writeAsStringSync('not a database' * 100);
     WatchStore openOther() => WatchStore.open(other, server: Uri.https('damaged.example'), username: null);
     expect(openOther, throwsA(isA<SqliteException>()));
     expect(openOther, throwsA(isA<SqliteException>()));
@@ -239,7 +242,10 @@ void main() {
 
   test('every user of every server has a database of their own, which survives a restart', () {
     final folder = Directory.systemTemp.createTempSync('vokoma-store');
-    addTearDown(() => folder.deleteSync(recursive: true));
+    addTearDown(() {
+      WatchStore.closeAll();
+      folder.deleteSync(recursive: true);
+    });
     WatchStore open(String host, String? user) => WatchStore.open(folder, server: Uri.https(host), username: user);
     open('a.example', 'one').mark('i1', watched: true);
     expect(open('a.example', 'two').hasUnsent, isFalse);

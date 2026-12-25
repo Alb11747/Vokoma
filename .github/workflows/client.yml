@@ -82,6 +82,8 @@ jobs:
           flutter-version-file: apps/client/pubspec.yaml
           cache: true
       - run: flutter pub get --enforce-lockfile
+      # The release runs them on Windows, too, and would fail only after the merge.
+      - run: flutter test
       - run: flutter build windows --release
       - name: Check the bundled libmpv is the pinned release
         shell: pwsh
