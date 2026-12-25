@@ -33,4 +33,17 @@ void main() {
   test('always allow', () {
     expect(StreamGate(streaming: true, alwaysAllow: true, unmetered: false).allowed, isTrue);
   });
+
+  test('images beside a local copy only without cost', () {
+    final gate = StreamGate(streaming: false, alwaysAllow: false);
+    expect(gate.mayLoadExtras, isFalse);
+    gate.network(false);
+    expect(gate.mayLoadExtras, isFalse);
+    gate.network(true);
+    expect(gate.mayLoadExtras, isTrue);
+    final streaming = StreamGate(streaming: true, alwaysAllow: false, unmetered: false);
+    expect(streaming.mayLoadExtras, isFalse);
+    streaming.allowOnce();
+    expect(streaming.mayLoadExtras, isTrue);
+  });
 }

@@ -6,6 +6,11 @@ import 'package:vokoma/engine/player_engine.dart';
 /// Records calls. Steps and touch seeks complete only when the test releases
 /// them.
 class FakeEngine implements PlayerEngine {
+  FakeEngine({this.audio = false});
+
+  /// Whether an opened file has an audio track.
+  final bool audio;
+
   final calls = <String>[];
   final pendingSteps = <Completer<bool>>[];
   final pendingSeeks = <Completer<void>>[];
@@ -62,6 +67,10 @@ class FakeEngine implements PlayerEngine {
   }
 
   @override
+  Future<void> setLoudness({required double gain, required bool night}) async =>
+      calls.add('gain ${gain.toStringAsFixed(1)}${night ? ' night' : ''}');
+
+  @override
   Future<void> seekBy(Duration offset, {SeekMode mode = SeekMode.exact}) async =>
       calls.add('seekBy ${offset.inSeconds} ${mode.name}');
 
@@ -92,13 +101,18 @@ class FakeEngine implements PlayerEngine {
     calls.add('open $fileName ${start.inSeconds}');
     ended = false;
     position = reportsStart ? start : Duration.zero;
-    tracks = const [MediaTrack(id: '1', kind: TrackKind.video)];
+    tracks = [
+      const MediaTrack(id: '1', kind: TrackKind.video),
+      if (audio) const MediaTrack(id: '1', kind: TrackKind.audio, language: 'eng'),
+    ];
   }
 
   @override
   Future<void> dispose() async => disposed = true;
   @override
   Stream<String> get errorStream => errors.stream;
+  @override
+  Size? get videoSize => null;
   @override
   Stream<Size?> get videoSizeStream => const Stream.empty();
 
@@ -118,12 +132,15 @@ class FakeEngine implements PlayerEngine {
   }
 
   @override
-  Future<void> selectTrack(TrackKind kind, String? id) async => tracks = [
-    for (final t in tracks)
-      t.kind != kind
-          ? t
-          : MediaTrack(id: t.id, kind: t.kind, title: t.title, language: t.language, isSelected: t.id == id),
-  ];
+  Future<void> selectTrack(TrackKind kind, String? id) async {
+    if (kind == TrackKind.audio) calls.add('audio $id');
+    tracks = [
+      for (final t in tracks)
+        t.kind != kind
+            ? t
+            : MediaTrack(id: t.id, kind: t.kind, title: t.title, language: t.language, isSelected: t.id == id),
+    ];
+  }
 
   @override
   Stream<bool> get playingStream => _playing.stream;

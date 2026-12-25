@@ -64,7 +64,10 @@ class DownloadsScreen extends StatelessWidget {
       builder: (context, _) {
         final state = downloads.state;
         final budget = state['budget'] as int? ?? 20;
-        final used = downloads.rows.fold<int>(0, (sum, e) => sum + (e['bytes'] as int? ?? 0));
+        final used = downloads.rows.fold<int>(
+          0,
+          (sum, e) => sum + (e['bytes'] as int? ?? 0) + (e['previewBytes'] as int? ?? 0),
+        );
         final sd = state['sd'] == true;
         return ListView(
           padding: const EdgeInsets.only(bottom: 32),

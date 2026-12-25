@@ -192,8 +192,8 @@ class DownloadsTest {
             val files = JSONArray().put(JSONObject().put("id", "f").put("name", "s.ts").put("size", 9).put("copySize", 3))
             queue.command(JSONObject().put("action", "enqueue").put("files", files))
             val row = queue.toPrepare().single()
-            val copies = Copies(server.url("/base/").toString(), { it.openConnection() as HttpURLConnection },
-                { if (it == null) "old" else "new" })
+            val copies = Copies(ServerApi(server.url("/base/").toString(), { it.openConnection() as HttpURLConnection },
+                { if (it == null) "old" else "new" }))
             fun ask() = copies.ask(row, queue) { it() }
             fun expect(line: String) = assertEquals(line, server.takeRequest().requestLine.removeSuffix(" HTTP/1.1"))
 
@@ -272,8 +272,97 @@ class DownloadsTest {
         } finally {
             server.shutdown()
         }
-        val gone = Copies("http://127.0.0.1:1", { it.openConnection() as HttpURLConnection }, { "t" })
+        val gone = Copies(ServerApi("http://127.0.0.1:1", { it.openConnection() as HttpURLConnection }, { "t" }))
         assertFalse(gone.tell(JSONObject().put("copyId", "n").put("saved", true)))
+    }
+
+    @Test fun previews() {
+        val server = MockWebServer()
+        server.start(InetAddress.getByName("127.0.0.1"), 0)
+        var saved = "{}"
+        fun restore() = DownloadQueue(JSONObject(saved), temp.root, { null }, { true }) { saved = it }
+        var queue = restore()
+        try {
+            val api = ServerApi(server.url("/").toString(), { it.openConnection() as HttpURLConnection }, { "t" })
+            var fetch: Fetch = { _, _, _, _ -> fail("nothing to load") }
+            fun talk() = Previews(api) { row, url, size, file -> fetch(row, url, size, file) }
+                .talk(queue, mutableSetOf(), this) { it() }
+            fun row() = JSONObject(queue.command(JSONObject().put("action", "snapshot"))).getJSONArray("items").getJSONObject(0)
+            fun answer(state: String, size: Long? = null) = MockResponse().setBody(JSONObject()
+                .put("previewId", "p").put("state", state).put("loudness", if (state == "ready") JSONArray("[-20.5]") else JSONObject.NULL)
+                .put("images", size?.let { JSONObject().put("sizeBytes", it) } ?: JSONObject.NULL).toString())
+
+            // A download of a version without previews.
+            val video = File(temp.root, "old.ts").apply { writeText("abc") }
+            saved = JSONObject().put("items", JSONArray().put(JSONObject().put("id", "f").put("name", "s.ts").put("size", 3)
+                .put("filename", "old.ts").put("directory", temp.root.path).put("sd", false).put("status", "completed"))).toString()
+            queue = restore()
+            server.enqueue(MockResponse().setResponseCode(502))
+            talk()
+            assertFalse(queue.waitsForServer)
+            server.enqueue(answer("queued"))
+            talk()
+            assertEquals("POST /api/files/f/previews HTTP/1.1", server.takeRequest().requestLine)
+            assertTrue(queue.waitsForServer)
+            assertTrue(row().isNull("previews"))
+
+            // Too large for the budget: only the loudness, and a new try tomorrow.
+            server.enqueue(answer("ready", 30 * GB))
+            talk()
+            assertEquals(-20.5, row().getJSONObject("previews").getJSONArray("loudness").getDouble(0), 0.0)
+            assertFalse(row().has("previewPath"))
+            assertFalse(queue.waitsForServer)
+            val now = System.currentTimeMillis()
+            assertTrue(queue.withoutPreviews(now).isEmpty())
+            assertEquals(1, queue.withoutPreviews(now + 25 * 3600_000).size)
+
+            // The connection breaks: soon again, and the videos go on.
+            queue.withoutPreviews(now + 25 * 3600_000)[0].put("previewsAskedAt", 0)
+            fetch = { _, _, _, _ -> throw java.io.IOException() }
+            server.enqueue(answer("ready", 4))
+            talk()
+            assertTrue(queue.waitsForServer)
+            assertTrue(row().getJSONObject("previews").isNull("images"))
+
+            fetch = { row, url, size, file ->
+                assertEquals("/api/previews/p/content", url.path)
+                assertEquals(4, size)
+                assertTrue(queue.wants(row, file))
+                file.writeText("jpgs")
+            }
+            server.enqueue(answer("ready", 4))
+            talk()
+            queue = restore()
+            assertFalse(queue.waitsForServer)
+            assertTrue(queue.withoutPreviews(now + 25 * 3600_000).isEmpty())
+            val images = File(row().getString("previewPath"))
+            assertEquals("old.ts.jpgs", images.name)
+            assertEquals(4, row().getJSONObject("previews").getJSONObject("images").getInt("sizeBytes"))
+            assertEquals(20 * GB - 7, JSONObject(queue.command(JSONObject().put("action", "snapshot"))).getLong("remaining"))
+
+            queue.command(JSONObject().put("action", "remove").put("id", "f"))
+            assertFalse(video.exists())
+            assertFalse(images.exists())
+
+            // Deleted while the images were loading.
+            val files = JSONArray().put(JSONObject().put("id", "g").put("name", "g.ts").put("size", 9))
+            queue.command(JSONObject().put("action", "enqueue").put("files", files))
+            fetch = { row, _, _, file ->
+                queue.command(JSONObject().put("action", "remove").put("id", "g"))
+                assertFalse(queue.wants(row, file))
+                throw Stopped()
+            }
+            server.enqueue(answer("ready", 4))
+            talk()
+
+            // The server could not read the file. It is not asked again.
+            queue.command(JSONObject().put("action", "enqueue").put("files", files))
+            server.enqueue(answer("failed"))
+            talk()
+            assertTrue(queue.withoutPreviews(now + 25 * 3600_000).isEmpty())
+        } finally {
+            server.shutdown()
+        }
     }
 
     @Test fun transientHttpFailuresKeepPartials() {

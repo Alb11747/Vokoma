@@ -31,6 +31,16 @@ void main() {
     expect(mode(codec: 'hevc'), SeekMode.exact);
   });
 
+  test('gain and night mode', () {
+    expect(loudnessFilter(gain: 0, night: false), '');
+    final loud = loudnessFilter(gain: 7.94, night: false);
+    expect(loud, contains('volume=7.9dB'));
+    expect(loud, contains('alimiter'));
+    expect(loud, isNot(contains('acompressor')));
+    expect(loudnessFilter(gain: 0, night: true), contains('acompressor'));
+    expect((volumeFor(5), volumeFor(0), volumeFor(-6)), ('100.0', '100.0', '79.4'));
+  });
+
   test('tracks from mpv, with their marks', () {
     final tracks = parseTracks(
       '[{"id":1,"type":"video","codec":"hevc","selected":true},'

@@ -1,6 +1,7 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:vokoma/engine/player_engine.dart';
 import 'package:vokoma/features/player/hotkeys.dart';
+import 'package:vokoma/features/player/loudness.dart';
 import 'package:vokoma/features/player/player_controller.dart';
 import 'package:vokoma/features/player/tracks.dart';
 
@@ -247,6 +248,27 @@ void main() {
       final next = PlayerController(engine, tracks: c.trackPreference);
       await next.applyTracks();
       expect(playing(), ('1', null));
+    });
+
+    test('a track gets its own gain, and neither is heard with too much of it', () async {
+      c.loudness = [-26, -14];
+      await c.applyTracks();
+      await c.switchAudioLanguage();
+      await c.switchAudioLanguage();
+      expect(engine.calls, ['gain -2.0', 'audio 2', 'audio 1', 'gain 10.0', 'gain -2.0', 'audio 2']);
+      engine.calls.clear();
+      await c.setNight(true);
+      await c.setNight(true);
+      expect(engine.calls, ['gain -2.0 night']);
+    });
+
+    test('without a loudness the sound is left alone', () async {
+      await c.setNight(false);
+      await c.applyTracks();
+      c.loudness = [null];
+      await c.switchAudioLanguage();
+      expect(engine.calls, ['audio 2', 'audio 1']);
+      expect((gainFor(-60), gainFor(0)), (15, -16));
     });
   });
 }

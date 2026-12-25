@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math';
 
 import 'package:flutter/material.dart';
 
@@ -6,10 +7,11 @@ import '../../../engine/player_engine.dart';
 import '../../../format.dart';
 import '../../../sync/watch_state.dart';
 import '../chapters.dart';
+import '../previews.dart';
 
 /// The seek bar of the touch controls, with the file's chapters as gaps and
-/// watched parts brighter. Part 4 of docs/milestones/PHONE.md adds preview
-/// images above the finger.
+/// watched parts brighter. While the finger moves, the time and a preview image are
+/// above it.
 class SeekBar extends StatefulWidget {
   const SeekBar({
     super.key,
@@ -17,6 +19,8 @@ class SeekBar extends StatefulWidget {
     required this.duration,
     required this.chapters,
     this.watched = const [],
+    this.previews,
+    this.shape,
     required this.onStart,
     required this.onMove,
     required this.onEnd,
@@ -27,6 +31,11 @@ class SeekBar extends StatefulWidget {
   final Duration duration;
   final List<Chapter> chapters;
   final List<WatchRange> watched;
+
+  final Previews? previews;
+
+  /// Width of the video by its height, if known.
+  final double? shape;
 
   /// A drag: [onStart], any number of [onMove], then [onEnd].
   final VoidCallback onStart;
@@ -121,7 +130,12 @@ class _SeekBarState extends State<SeekBar> {
                     right: 0,
                     child: Align(
                       alignment: Alignment(fraction * 2 - 1, 0),
-                      child: _Preview(position: position, chapter: chapterAt(widget.chapters, position)?.title),
+                      child: _Preview(
+                        position: position,
+                        chapter: chapterAt(widget.chapters, position)?.title,
+                        previews: widget.previews,
+                        shape: widget.shape,
+                      ),
                     ),
                   ),
               ],
@@ -134,22 +148,80 @@ class _SeekBarState extends State<SeekBar> {
 }
 
 class _Preview extends StatelessWidget {
-  const _Preview({required this.position, this.chapter});
+  const _Preview({required this.position, this.chapter, this.previews, this.shape});
 
   final Duration position;
   final String? chapter;
+  final Previews? previews;
+  final double? shape;
+
+  /// The images have 320 x 180 pixels, so they do not gain from more space.
+  static const _space = Size(192, 108);
 
   @override
-  Widget build(BuildContext context) => DecoratedBox(
-    decoration: BoxDecoration(color: Colors.black87, borderRadius: BorderRadius.circular(6)),
-    child: Padding(
+  Widget build(BuildContext context) {
+    final label = Padding(
       padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
       child: Text(
         [formatDuration(position), if (chapter?.isNotEmpty ?? false) chapter!].join('  '),
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
         style: const TextStyle(color: Colors.white, fontFeatures: [FontFeature.tabularFigures()]),
       ),
-    ),
-  );
+    );
+    return DecoratedBox(
+      decoration: BoxDecoration(color: Colors.black87, borderRadius: BorderRadius.circular(6)),
+      child: switch (previews) {
+        null => label,
+        final previews => ListenableBuilder(
+          listenable: previews,
+          builder: (context, _) {
+            final frame = previews.frame(position);
+            if (frame == null) return label;
+            // The server stretches every image to one size.
+            final shape = this.shape ?? 16 / 9;
+            final width = min(_space.width, _space.height * shape);
+            return Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                ClipRRect(
+                  borderRadius: const BorderRadius.vertical(top: Radius.circular(6)),
+                  child: CustomPaint(size: Size(width, width / shape), painter: _FramePainter(frame)),
+                ),
+                ConstrainedBox(
+                  constraints: BoxConstraints(maxWidth: _space.width),
+                  child: label,
+                ),
+              ],
+            );
+          },
+        ),
+      },
+    );
+  }
+}
+
+class _FramePainter extends CustomPainter {
+  _FramePainter(this.frame);
+
+  final PreviewFrame frame;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final image = frame.image;
+    // Half a pixel less, or the edge of the next image would shine through.
+    if (image != null) {
+      canvas.drawImageRect(
+        image,
+        frame.place.deflate(0.5),
+        Offset.zero & size,
+        Paint()..filterQuality = FilterQuality.medium,
+      );
+    }
+  }
+
+  @override
+  bool shouldRepaint(_FramePainter old) => old.frame != frame;
 }
 
 class _BarPainter extends CustomPainter {

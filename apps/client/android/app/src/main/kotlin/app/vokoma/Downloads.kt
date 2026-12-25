@@ -93,7 +93,8 @@ object Downloads {
         if (replace) scheduler.cancel(JOB)
         if (replace) scheduler.cancel(CHECK)
         planCheck(context)
-        if (queue.next() == null && !queue.waitsForServer) return
+        if (queue.next() == null && !queue.waitsForServer &&
+            queue.withoutPreviews(System.currentTimeMillis()).isEmpty()) return
         if (!replace && scheduler.getPendingJob(JOB) != null) return
         submit(context, queue, JobInfo.Builder(JOB, ComponentName(context, DownloadJob::class.java)))
     }

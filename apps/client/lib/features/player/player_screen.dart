@@ -16,6 +16,7 @@ import '../../sync/watch_state.dart';
 import 'hotkeys.dart';
 import 'player_controller.dart';
 import 'player_settings.dart';
+import 'previews.dart';
 import 'stream_gate.dart';
 import 'touch/touch_player.dart';
 import 'tracks.dart';
@@ -36,12 +37,19 @@ class PlayerScreen extends StatefulWidget {
     this.start = Duration.zero,
     this.play = true,
     this.localFile,
+    this.savedPreviews,
+    this.previewFile,
   });
 
   @visibleForTesting
   static PlayerEngine Function() createEngine = MpvEngine.new;
 
   final Uri? localFile;
+
+  /// The server's answer about previews that [localFile] was saved with, and
+  /// the file with their images.
+  final Map<String, dynamic>? savedPreviews;
+  final File? previewFile;
   final Api api;
   final FileEntry file;
   final VoidCallback releasePlayback;
@@ -82,6 +90,13 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     onError: (error) => _showError('Could not save the position: $error'),
   );
   late final _gate = StreamGate(streaming: widget.localFile == null, alwaysAllow: widget.settings.allowMetered);
+  late final _previews = Previews(
+    widget.api,
+    widget.file.fileId,
+    saved: widget.savedPreviews,
+    imageFile: widget.previewFile,
+    mayLoad: () => _blocked == null && _gate.mayLoadExtras,
+  );
   MediaProxy? _proxy;
   final _subscriptions = <StreamSubscription<Object?>>[];
   bool _fullscreen = false;
@@ -109,7 +124,21 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     _subscriptions.addAll([_engine.errorStream.listen(_showError), _engine.stateStream.listen(_onState)]);
+    _subscriptions.add(_engine.playingStream.listen((playing) => _heard |= playing));
+    _previews.addListener(_onPreviews);
+    _controller.loudness = _previews.loudness;
     unawaited(_start());
+  }
+
+  bool _heard = false;
+
+  /// The loudness can arrive minutes after a video was opened for the first
+  /// time. The sound must not change then, unless nothing was played yet.
+  void _onPreviews() {
+    if (_controller.loudness != null || _previews.loudness == null) return;
+    _controller.loudness = _previews.loudness;
+    final audio = selected(_engine.tracks, TrackKind.audio)?.id;
+    if (!_heard && _pending == null && audio != null) unawaited(_controller.selectAudio(audio));
   }
 
   Future<void> _start() async {
@@ -148,6 +177,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     final opening = ++_opening;
     bool outdated() => !mounted || opening != _opening;
     _pending = (position: position, play: play);
+    final previews = _previews.ask();
     try {
       if (widget.localFile == null) {
         // Cached by the server; see "Durations" in the README.
@@ -177,10 +207,17 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
         await _engine.tracksStream.firstWhere((t) => t.isNotEmpty, orElse: () => const []);
       }
       if (outdated()) return;
+      // The gain must be there before the first sound. Usually the answer came
+      // while the file was opened; a slow one is left for the next time.
+      if (_controller.loudness == null) {
+        await Future.any([previews, Future<void>.delayed(const Duration(milliseconds: 500))]);
+        if (outdated()) return;
+      }
+      await _controller.setNight(widget.settings.nightMode);
       if (audio == null) {
         await _controller.applyTracks();
       } else {
-        await _engine.selectTrack(TrackKind.audio, audio);
+        await _controller.selectAudio(audio);
         await _engine.selectTrack(TrackKind.subtitle, subtitle);
       }
       if (outdated()) return;
@@ -317,6 +354,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     if (_fullscreen && Platform.isWindows) unawaited(AppWindow.setFullscreen(false));
     if (Platform.isAndroid) unawaited(SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge));
     if (_host case final host?) unawaited(host.stop());
+    _previews.dispose();
     _recorder.dispose();
     _controller.dispose();
     unawaited(
@@ -397,6 +435,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
                 onPictureInPicture: _pipAvailable ? _enterPip : null,
                 onRotate: (rotation) => unawaited(host.rotate(rotation)),
                 watched: _recorder.ranges,
+                previews: _previews,
                 showControls: !widget.play,
               )
             else

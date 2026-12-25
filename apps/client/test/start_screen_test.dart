@@ -255,6 +255,50 @@ void main() {
     await leave(tester);
   });
 
+  testWidgets('the loudness is known before the sound, or left for the next time', (tester) async {
+    // Beside a local copy, only this allows a request without a network test.
+    SharedPreferences.setMockInitialValues({'player.allowMetered': true});
+    watched('i1');
+    downloads = [download('i1')];
+    final late = Completer<Object?>();
+    answers['/api/files/f-i1/previews'] = () => late.future;
+    await start(tester);
+    final engine = engines.single;
+    engine.tracks = const [MediaTrack(id: '1', kind: TrackKind.audio, isSelected: true)];
+    // Still paused: the late answer may count at once.
+    late.complete({
+      'previewId': 'p',
+      'state': 'ready',
+      'images': null,
+      'loudness': [-20],
+    });
+    await tester.pump(const Duration(seconds: 1));
+    await tester.pump();
+    expect(engine.calls, contains('gain 4.0'));
+    await leave(tester);
+
+    downloads = [
+      {
+        ...download('i1'),
+        'previews': {
+          'previewId': 'p',
+          'state': 'ready',
+          'images': null,
+          'loudness': [-10],
+        },
+      },
+    ];
+    answers.remove('/api/files/f-i1/previews');
+    PlayerScreen.createEngine = () {
+      final engine = FakeEngine(audio: true);
+      engines.add(engine);
+      return engine;
+    };
+    await start(tester, unmetered: null);
+    expect(engines.last.calls.where((c) => c.startsWith('gain')), ['gain -6.0']);
+    await leave(tester);
+  });
+
   testWidgets('a deleted video says so instead of failing', (tester) async {
     answers['/api/sync'] = () => answer([fromServer('i1', gone: true)]);
     await start(tester);

@@ -5,6 +5,7 @@ import 'package:flutter/foundation.dart';
 
 import '../../engine/player_engine.dart';
 import 'hotkeys.dart';
+import 'loudness.dart';
 import 'tracks.dart';
 
 /// Player behaviour on top of a [PlayerEngine]: speed rules, the pacing of
@@ -35,6 +36,13 @@ class PlayerController {
   /// Where a touch seek is going until it has ended, so the seek bar shows the
   /// new place at once.
   final seekTarget = ValueNotifier<Duration?>(null);
+
+  /// Loudness of the audio tracks in the order of the file, or null if unknown.
+  /// The gain belongs to a track and must not change while it plays, so a new
+  /// value counts from the next [applyTracks] or change of the track.
+  List<double?>? loudness;
+  double _gain = 0;
+  bool _night = false;
 
   ({Duration position, SeekMode mode})? _nextSeek;
   Future<void>? _seeking;
@@ -257,8 +265,32 @@ class PlayerController {
     await _select(chooseTracks(engine.tracks, preference: trackPreference));
   }
 
+  /// Selects an audio track and its gain. Around the change the lower gain of
+  /// both applies, so neither is heard with the gain of a quieter one.
+  Future<void> selectAudio(String id) async {
+    final index = engine.tracks.where((t) => t.kind == TrackKind.audio).toList().indexWhere((t) => t.id == id);
+    final known = loudness;
+    final gain = gainFor(known != null && index >= 0 && index < known.length ? known[index] : null);
+    if (gain < _gain) await _setGain(gain);
+    await engine.selectTrack(TrackKind.audio, id);
+    if (gain > _gain) await _setGain(gain);
+  }
+
+  Future<void> _setGain(double gain) {
+    _gain = gain;
+    return engine.setLoudness(gain: gain, night: _night);
+  }
+
+  /// Compresses the sound, for quiet dialogue at a low volume.
+  bool get night => _night;
+  Future<void> setNight(bool night) async {
+    if (night == _night) return;
+    _night = night;
+    await _setGain(_gain);
+  }
+
   Future<void> _select(TrackSelection selection) async {
-    if (selection.audio case final audio?) await engine.selectTrack(TrackKind.audio, audio.id);
+    if (selection.audio case final audio?) await selectAudio(audio.id);
     await engine.selectTrack(TrackKind.subtitle, selection.subtitle?.id);
   }
 
@@ -268,7 +300,7 @@ class PlayerController {
     final language = languageOf(track);
     trackPreference.audioLanguage = language;
     onTracksChosen?.call();
-    await engine.selectTrack(TrackKind.audio, track.id);
+    await selectAudio(track.id);
     if (trackPreference.subtitles.containsKey(language ?? '')) {
       final subtitle = chooseSubtitle(engine.tracks, track, preference: trackPreference);
       await engine.selectTrack(TrackKind.subtitle, subtitle?.id);

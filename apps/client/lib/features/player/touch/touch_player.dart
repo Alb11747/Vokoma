@@ -11,6 +11,7 @@ import '../../../sync/watch_state.dart';
 import '../chapters.dart';
 import '../player_controller.dart';
 import '../player_settings.dart';
+import '../previews.dart';
 import '../touch_gestures.dart';
 import 'player_menu.dart';
 import 'seek_bar.dart';
@@ -27,6 +28,7 @@ class TouchPlayer extends StatefulWidget {
     required this.onPictureInPicture,
     required this.onRotate,
     this.watched,
+    this.previews,
     this.showControls = false,
   });
 
@@ -43,6 +45,9 @@ class TouchPlayer extends StatefulWidget {
 
   /// What was seen of the video, for the seek bar.
   final ValueListenable<List<WatchRange>>? watched;
+
+  /// The images above the seek bar.
+  final Previews? previews;
 
   /// Start with the controls on screen, for a video that opens paused.
   final bool showControls;
@@ -217,6 +222,10 @@ class _TouchPlayerState extends State<TouchPlayer> implements TouchActions {
       onLockRotation: (lock) {
         _rotationLocked = lock;
         widget.onRotate(lock ? ScreenRotation.lock : ScreenRotation.follow);
+      },
+      onNight: (night) {
+        unawaited(_controller.setNight(night));
+        unawaited(widget.settings.setNightMode(night));
       },
     ),
   );
@@ -393,7 +402,10 @@ class _TouchPlayerState extends State<TouchPlayer> implements TouchActions {
               duration: _engine.duration,
               chapters: _engine.chapters,
               watched: widget.watched?.value ?? const [],
+              previews: widget.previews,
+              shape: _engine.videoSize?.aspectRatio,
               onStart: () {
+                widget.previews?.retry();
                 _controller.scrubStart();
                 _hideTimer?.cancel();
               },

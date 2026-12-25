@@ -18,6 +18,7 @@ class PlayerMenu extends StatefulWidget {
     required this.onCrop,
     required this.rotationLocked,
     required this.onLockRotation,
+    required this.onNight,
   });
 
   final PlayerController controller;
@@ -25,6 +26,7 @@ class PlayerMenu extends StatefulWidget {
   final ValueChanged<bool> onCrop;
   final bool rotationLocked;
   final ValueChanged<bool> onLockRotation;
+  final ValueChanged<bool> onNight;
 
   @override
   State<PlayerMenu> createState() => _PlayerMenuState();
@@ -36,6 +38,7 @@ class _PlayerMenuState extends State<PlayerMenu> {
   var _page = _Page.main;
   late var _crop = widget.crop;
   late var _locked = widget.rotationLocked;
+  late var _night = widget.controller.night;
 
   PlayerEngine get _engine => widget.controller.engine;
 
@@ -93,6 +96,15 @@ class _PlayerMenuState extends State<PlayerMenu> {
         title: const Text('Subtitles'),
         subtitle: Text(subtitle == null ? 'Off' : trackLabel(subtitle)),
         onTap: () => _show(_Page.subtitles),
+      ),
+      SwitchListTile(
+        secondary: const Icon(Icons.nightlight_outlined),
+        title: const Text('Night mode'),
+        value: _night,
+        onChanged: (value) {
+          setState(() => _night = value);
+          widget.onNight(value);
+        },
       ),
       SwitchListTile(
         secondary: const Icon(Icons.screen_lock_rotation),

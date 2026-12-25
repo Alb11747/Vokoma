@@ -6,12 +6,19 @@ import java.io.File
 import java.util.UUID
 
 const val GB = 1000000000L
+private const val DAY = 24 * 60 * 60 * 1000L
 
 fun allowed(wifiOnly: Boolean, wifi: Boolean, cellular: Boolean, unmetered: Boolean) =
     !wifiOnly || (wifi && !cellular && unmetered)
 
 // A row with "copy" is a smaller copy that the server makes first. Until it is
 // "ready", its size is an estimate and "server" is the server's last answer.
+//
+// "previews" is the server's answer about the images for the seek bar and the
+// loudness, without the images if they are not saved. The images are beside the
+// video with ".jpgs" added to its name, and "previewBytes" long. Without
+// "previewsDone", the server is asked again: soon while "previewsWait" is set,
+// otherwise after a day. Downloads of older versions get theirs that way, too.
 //
 // Commands and worker checkpoints share one monitor. "Active" is a lease,
 // never durable state. After process death the next job finds queued work.
@@ -29,7 +36,7 @@ class DownloadQueue(
     // any more. It can be out of reach when that happens.
     private val reports = data.optJSONArray("reports") ?: JSONArray().also { data.put("reports", it) }
     private val rows get() = (0 until items.length()).map { items.getJSONObject(it) }
-    private val reserved get() = rows.sumOf { it.getLong("size") }
+    private val reserved get() = rows.sumOf { it.getLong("size") + it.optLong("previewBytes") }
     private val location get() = if (data.optBoolean("sd")) card() else internal
     var active: JSONObject? = null
         private set
@@ -47,7 +54,54 @@ class DownloadQueue(
         if (row.has("copyId")) reports.put(JSONObject().put("copyId", row.getString("copyId")).put("saved", saved))
     }
     /** Something the server must be asked or told, now or later. */
-    val waitsForServer get() = reports.length() > 0 || toPrepare().isNotEmpty()
+    val waitsForServer get() = reports.length() > 0 || toPrepare().isNotEmpty() || rows.any { it.optBoolean("previewsWait") }
+
+    fun withoutPreviews(now: Long) = rows.filter {
+        !it.optBoolean("previewsDone") && it.getString("status") !in listOf("paused", "failed") && availableFile(it) != null &&
+            (it.optBoolean("previewsWait") || now - it.optLong("previewsAskedAt") !in 0 until DAY)
+    }
+
+    /**
+     * Keeps the server's answer about the previews of [row], or null if it has
+     * none. Returns where to save the images, if there are any.
+     */
+    fun previews(row: JSONObject, answer: JSONObject?, now: Long): File? {
+        if (rows.none { it === row }) return null
+        row.put("previewsAskedAt", now)
+        val state = answer?.optString("state")
+        row.put("previewsWait", state == "queued" || state == "running")
+        var destination: File? = null
+        if (state == "failed") row.put("previewsDone", true)
+        if (state == "ready") {
+            val images = answer.optJSONObject("images")
+            // The loudness counts in any case, the images once they are here.
+            row.put("previews", JSONObject(answer.toString()).put("images", JSONObject.NULL))
+            if (images == null) {
+                row.put("previewsDone", true)
+            } else if (reserved - row.optLong("previewBytes") + images.getLong("sizeBytes") <= budget) {
+                row.put("previewBytes", images.getLong("sizeBytes")).put("images", images)
+                destination = availableFile(row)?.let(::imagesOf)
+            }
+        }
+        persist(data.toString())
+        return destination
+    }
+
+    fun previewsSaved(row: JSONObject) {
+        if (rows.none { it === row }) return
+        row.getJSONObject("previews").put("images", row.remove("images"))
+        row.put("previewsDone", true)
+        persist(data.toString())
+    }
+
+    fun previewsInterrupted(row: JSONObject) {
+        row.put("previewsWait", true)
+        persist(data.toString())
+    }
+
+    /** Whether [row] still wants what is loaded to [destination]. */
+    fun wants(row: JSONObject, destination: File) =
+        rows.any { it === row } && availableFile(row)?.let(::imagesOf) == destination
 
     fun claim() = next()?.also { active = it }
     fun release(row: JSONObject) { if (active === row) active = null }
@@ -124,7 +178,8 @@ class DownloadQueue(
     private fun useOriginal(row: JSONObject) {
         val dest = file(row)
         delete(dest)
-        for (key in listOf("copy", "ready", "copyId", "server", "askedAt", "unreachable", "error")) row.remove(key)
+        for (key in listOf("copy", "ready", "copyId", "server", "askedAt", "unreachable", "error",
+            "previews", "previewsDone", "previewsWait", "previewsAskedAt", "previewBytes", "images")) row.remove(key)
         row.put("size", row.getLong("original")).put("status", "queued")
             .put("filename", dest.nameWithoutExtension + "." + extension(row))
     }
@@ -133,10 +188,13 @@ class DownloadQueue(
         else row.getString("name").substringAfterLast('.').takeIf { it.matches(Regex("[A-Za-z0-9]+")) } ?: "media"
 
     private fun delete(dest: File) {
-        for (f in listOf(dest, File("$dest.part"), File("$dest.etag"))) {
+        val files = listOf(dest, imagesOf(dest)).flatMap { listOf(it, File("$it.part"), File("$it.etag")) }
+        for (f in files) {
             if (f.exists() && !f.delete()) throw DownloadError("Could not remove local copy")
         }
     }
+
+    private fun imagesOf(video: File) = File("$video.jpgs")
 
     fun file(row: JSONObject): File = availableFile(row) ?: throw DownloadError("Reinsert the original SD card")
 
@@ -235,6 +293,11 @@ class DownloadQueue(
                 val dest = file(row)
                 if (dest.length() == row.getLong("size")) {
                     copy.put("status", "completed").put("path", dest.path).put("bytes", dest.length())
+                    val images = imagesOf(dest)
+                    if (row.optBoolean("previewsDone") && row.has("previewBytes")) {
+                        if (images.length() == row.getLong("previewBytes")) copy.put("previewPath", images.path)
+                        else copy.getJSONObject("previews").put("images", JSONObject.NULL)
+                    }
                 } else {
                     if (active === row) copy.put("status", "active")
                     if (row.getString("status") == "queued" && unprepared(row)) copy.put("status", "preparing")
