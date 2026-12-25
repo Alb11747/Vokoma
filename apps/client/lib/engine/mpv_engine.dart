@@ -27,11 +27,7 @@ class MpvEngine implements PlayerEngine {
     _subscriptions.addAll([
       _player.stream.playing.listen((_) => _emitState()),
       _player.stream.buffering.listen((_) => _emitState()),
-      _player.stream.completed.listen((completed) {
-        _emitState();
-        // Playing an ended file again reloads it, and that must begin at 0.
-        if (completed) unawaited(_native.setProperty('start', 'none'));
-      }),
+      _player.stream.completed.listen((_) => _emitState()),
       _player.stream.height.listen((_) => _videoSizeController.add(videoSize)),
     ]);
     // media_kit's own track list lacks the forced mark and is emptied when a
@@ -105,10 +101,21 @@ class MpvEngine implements PlayerEngine {
     _demuxerSeekOffset = hrSeekDemuxerOffsetFor(name);
     if (Platform.isAndroid) await _useSystemFont();
     await _native.setProperty('hr-seek-demuxer-offset', _demuxerSeekOffset);
-    await _native.setProperty('start', start > Duration.zero ? _seconds(start) : 'none');
+    if (Platform.isAndroid) {
+      // media_kit turns mpv's disk cache on, and that has no size limit: mpv
+      // copied a whole test file to the phone as fast as the network allowed,
+      // also on mobile data. In memory it reads at most this far ahead, about
+      // a minute of a 1080p60 stream.
+      await _native.setProperty('cache-on-disk', 'no');
+      await _native.setProperty('demuxer-max-bytes', '${64 * 1024 * 1024}');
+    }
     // media_kit passes httpHeaders to mpv's `http-header-fields` option.
     await _player.open(
-      Media(uri.scheme == 'file' ? uri.toFilePath() : uri.toString(), httpHeaders: httpHeaders),
+      Media(
+        uri.scheme == 'file' ? uri.toFilePath() : uri.toString(),
+        httpHeaders: httpHeaders,
+        start: start > Duration.zero ? start : null,
+      ),
       play: play,
     );
     _opened = true;
@@ -127,25 +134,45 @@ class MpvEngine implements PlayerEngine {
     await _native.setProperty('sub-font', 'Roboto');
   }
 
+  /// Leaves the end of the file. Only media_kit's own seek clears its
+  /// "completed" flag. While that is set, playing would reload the file, and
+  /// a seek of ours would be undone by it.
+  Future<bool> _seekFromEnd(Duration position) async {
+    if (!_player.state.completed) return false;
+    await _player.seek(position < Duration.zero ? Duration.zero : position);
+    return true;
+  }
+
   @override
-  Future<void> play() => _player.play();
+  Future<void> play() async {
+    await _seekFromEnd(Duration.zero);
+    await _player.play();
+  }
 
   @override
   Future<void> pause() => _player.pause();
 
   @override
-  Future<void> playOrPause() => _player.playOrPause();
+  Future<void> playOrPause() async {
+    await _seekFromEnd(Duration.zero);
+    await _player.playOrPause();
+  }
 
   @override
-  Future<void> seekTo(Duration position, {SeekMode mode = SeekMode.exact}) async =>
-      _native.command(seekCommand(position, relative: false, mode: await _resolve(mode)));
+  Future<void> seekTo(Duration position, {SeekMode mode = SeekMode.exact}) async {
+    if (await _seekFromEnd(position)) return;
+    await _native.command(seekCommand(position, relative: false, mode: await _resolve(mode)));
+  }
 
   @override
-  Future<void> seekBy(Duration offset, {SeekMode mode = SeekMode.exact}) async =>
-      _native.command(seekCommand(offset, relative: true, mode: await _resolve(mode)));
+  Future<void> seekBy(Duration offset, {SeekMode mode = SeekMode.exact}) async {
+    if (await _seekFromEnd(position + offset)) return;
+    await _native.command(seekCommand(offset, relative: true, mode: await _resolve(mode)));
+  }
 
   @override
   Future<void> seekAndSettle(Duration position, {SeekMode mode = SeekMode.responsive}) async {
+    if (await _seekFromEnd(position)) return;
     await _untilShown(
       FrameCommand.seek,
       seekCommand(position, relative: false, mode: await _resolve(mode)),

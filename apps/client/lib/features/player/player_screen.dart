@@ -151,6 +151,9 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     final playing = _controller.suspend();
     _opening++;
     _pending = null;
+    // An open menu would hide the question.
+    final route = ModalRoute.of(context);
+    if (route != null && route.isActive) Navigator.of(context).popUntil((r) => r == route);
     final proxy = _proxy;
     _proxy = null;
     if (proxy != null) unawaited(proxy.close());

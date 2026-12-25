@@ -75,7 +75,9 @@ seeks and back steps land on the right frame; see `hrSeekDemuxerOffsetFor` in
 
 **Subtitles on Android.** libass finds no system fonts there, so subtitles without embedded fonts were invisible. The engine links the system's Roboto into a folder of its own for libass. Roboto has no Japanese characters, so Japanese text needs embedded fonts.
 
-**Metered networks.** `PlayerHost.kt` reports the default network with the same test as Wi-Fi-only downloads (`allowed` in `DownloadQueue.kt`), so Ethernet also counts as metered. When streaming is not allowed, the player closes the media proxy, because a paused mpv keeps reading ahead, and opens the file again at the same place once it is allowed.
+**Metered networks.** `PlayerHost.kt` reports the default network with the same test as Wi-Fi-only downloads (`allowed` in `DownloadQueue.kt`), so Ethernet also counts as metered. When streaming is not allowed, the player closes the media proxy, because a paused mpv keeps reading ahead, and opens the file again at the same place once it is allowed. On Android the read-ahead is 64 MB in memory. media_kit's default is a disk cache without a limit, which copied a whole 312 MB test file within about two minutes. Windows still uses that default.
+
+**Emulator.** On an emulator without the needed OpenGL support mpv shows no picture (`eglCreateContext` errors in logcat), and a file opened a second time stops at once, because media_kit makes mpv treat a missing video output as fatal. To test such flows there, pass `vo: 'null'` to `VideoControllerConfiguration` in a local build.
 
 **libmpv.** On Windows, `windows/libmpv.cmake` downloads the official mpv
 0.42.0 libmpv release (hash-checked) and installs it over media_kit's bundled
