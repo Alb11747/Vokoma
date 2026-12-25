@@ -9,6 +9,7 @@ import android.content.IntentFilter
 import android.os.Handler
 import android.os.Looper
 import android.content.pm.PackageInstaller
+import android.content.res.Configuration
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
@@ -24,6 +25,7 @@ class MainActivity : FlutterActivity() {
     private var callbackToken: String? = null
     private var pending: MethodChannel.Result? = null
     private var receiverRegistered = false
+    private var player: PlayerHost? = null
     private val handler = Handler(Looper.getMainLooper())
     private val installTimeout = Runnable {
         pending?.error("timeout", "Android installer did not report a result. Check the system installer before retrying.", null)
@@ -43,6 +45,7 @@ class MainActivity : FlutterActivity() {
                 requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 42)
             }
         }
+        player = PlayerHost(this, engine)
         if (!receiverRegistered) {
             val filter = IntentFilter("app.vokoma.INSTALL_RESULT")
             if (Build.VERSION.SDK_INT >= 33) registerReceiver(installResult, filter, Context.RECEIVER_NOT_EXPORTED)
@@ -149,7 +152,18 @@ class MainActivity : FlutterActivity() {
         }
     }
 
+    override fun onUserLeaveHint() {
+        super.onUserLeaveHint()
+        player?.onUserLeaveHint()
+    }
+
+    override fun onPictureInPictureModeChanged(inPictureInPicture: Boolean, config: Configuration) {
+        super.onPictureInPictureModeChanged(inPictureInPicture, config)
+        player?.onPictureInPictureChanged(inPictureInPicture)
+    }
+
     override fun onDestroy() {
+        player?.stop()
         handler.removeCallbacks(installTimeout)
         pending?.error("destroyed", "The installer activity was destroyed; check the system installer before retrying.", null)
         pending = null

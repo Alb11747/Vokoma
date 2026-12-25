@@ -1,53 +1,10 @@
-import 'dart:async';
-
 import 'package:flutter_test/flutter_test.dart';
 import 'package:vokoma/engine/player_engine.dart';
 import 'package:vokoma/features/player/hotkeys.dart';
 import 'package:vokoma/features/player/player_controller.dart';
+import 'package:vokoma/features/player/tracks.dart';
 
-/// Records calls; steps complete only when the test releases them.
-class FakeEngine implements PlayerEngine {
-  final calls = <String>[];
-  final pendingSteps = <Completer<bool>>[];
-  @override
-  double speed = 1.0;
-  @override
-  bool muted = false;
-
-  void finishStep() => pendingSteps.removeAt(0).complete(true);
-
-  @override
-  Future<bool> stepBackward() => _step('back');
-  @override
-  Future<bool> stepForward() => _step('forward');
-  Future<bool> _step(String name) {
-    calls.add(name);
-    final c = Completer<bool>();
-    pendingSteps.add(c);
-    return c.future;
-  }
-
-  @override
-  Future<void> setSpeed(double value) async {
-    calls.add('speed $value');
-    speed = value;
-  }
-
-  @override
-  Future<void> setMuted(bool value) async {
-    calls.add('mute $value');
-    muted = value;
-  }
-
-  @override
-  Future<void> seekBy(Duration offset, {SeekMode mode = SeekMode.exact}) async =>
-      calls.add('seekBy ${offset.inSeconds} ${mode.name}');
-  @override
-  Future<void> playOrPause() async => calls.add('playOrPause');
-
-  @override
-  dynamic noSuchMethod(Invocation invocation) => throw UnimplementedError('${invocation.memberName}');
-}
+import 'fake_engine.dart';
 
 Future<void> settle() => Future<void>.delayed(Duration.zero);
 
@@ -142,5 +99,139 @@ void main() {
     expect(engine.calls, ['forward', 'forward']);
     engine.finishStep();
     await c.stepsIdle;
+  });
+
+  group('touch seeks', () {
+    setUp(() {
+      engine.duration = const Duration(minutes: 20);
+      engine.position = const Duration(minutes: 1);
+    });
+
+    test('only the newest position waits while a seek runs', () async {
+      c.scrubStart();
+      for (final s in [100, 200, 300, 400]) {
+        c.scrubTo(Duration(seconds: s));
+      }
+      expect(engine.calls, ['settle 100 keyframe']);
+      expect(c.position, const Duration(seconds: 400), reason: 'the bar follows the finger');
+      engine.finishSeek();
+      await settle();
+      expect(engine.calls, ['settle 100 keyframe', 'settle 400 keyframe']);
+      c.scrubEnd(const Duration(seconds: 401));
+      engine.finishSeek();
+      await settle();
+      expect(engine.calls.last, 'settle 401 responsive');
+      engine.finishSeek();
+      await c.seeksIdle;
+      expect(c.seekTarget.value, isNull);
+    });
+
+    test('scrubbing rests playback and plays on only if it was playing', () {
+      engine.playing = true;
+      c.scrubStart();
+      expect(engine.playing, isFalse);
+      c.scrubEnd(Duration.zero);
+      expect(engine.playing, isTrue);
+      engine.playing = false;
+      c.scrubStart();
+      c.scrubEnd(Duration.zero);
+      expect(engine.playing, isFalse);
+    });
+
+    test('double-taps count from the position at the first one', () async {
+      const ten = Duration(seconds: 10);
+      expect(c.tapSeek(ten, first: true), ten);
+      engine.position = const Duration(seconds: 68); // a keyframe short of the target
+      engine.finishSeek();
+      await settle();
+      expect(c.tapSeek(ten, first: false), ten * 2);
+      expect(c.tapSeek(ten, first: false), ten * 3);
+      expect(engine.calls, ['settle 70 responsive', 'settle 80 responsive']);
+      engine.finishSeek();
+      await settle();
+      expect(engine.calls.last, 'settle 90 responsive');
+      expect(c.tapSeek(-ten, first: true), -ten);
+      engine.finishSeek();
+      await settle();
+      expect(engine.calls.last, 'settle 80 responsive', reason: 'turning around starts from the target');
+    });
+
+    test('targets stay inside the file', () async {
+      c.touchSeek(const Duration(seconds: -5));
+      engine.finishSeek();
+      await settle();
+      c.touchSeek(const Duration(hours: 1));
+      expect(engine.calls, ['settle 0 responsive', 'settle 1200 responsive']);
+      engine.finishSeek();
+      await settle();
+      engine.duration = Duration.zero;
+      c.touchSeek(const Duration(seconds: 30));
+      expect(engine.calls.last, 'settle 30 responsive', reason: 'the length is not known yet');
+    });
+  });
+
+  test('holding returns to the earlier speed and to pause', () {
+    engine
+      ..playing = true
+      ..speed = 1.3;
+    c.holdStart(2);
+    expect(engine.speed, 2);
+    c.holdEnd();
+    expect((engine.speed, engine.playing), (1.3, true));
+    engine.playing = false;
+    c.holdStart(2);
+    expect(engine.playing, isTrue);
+    c.holdEnd();
+    expect((engine.speed, engine.playing), (1.3, false));
+  });
+
+  test('suspending ends a hold or a scrub and tells whether it was playing', () {
+    engine.playing = true;
+    c.holdStart(2);
+    expect(c.suspend(), isTrue);
+    expect((engine.speed, engine.playing), (1.0, false));
+    engine.playing = true;
+    c.scrubStart();
+    expect(c.suspend(), isTrue);
+    expect(engine.playing, isFalse);
+    expect(c.suspend(), isFalse);
+  });
+
+  group('tracks', () {
+    MediaTrack track(TrackKind kind, String id, String lang, [String? title]) =>
+        MediaTrack(id: id, kind: kind, language: lang, title: title);
+    MediaTrack subtitle(String title) => engine.tracks.firstWhere((t) => t.title == title);
+    (String?, String?) playing() =>
+        (selected(engine.tracks, TrackKind.audio)?.id, selected(engine.tracks, TrackKind.subtitle)?.id);
+
+    setUp(() {
+      engine.tracks = [
+        track(TrackKind.audio, '1', 'jpn'),
+        track(TrackKind.audio, '2', 'eng'),
+        track(TrackKind.subtitle, '1', 'eng', 'Full'),
+        track(TrackKind.subtitle, '2', 'eng', 'Signs & Songs'),
+      ];
+    });
+
+    test('switching uses the subtitles chosen for that language', () async {
+      await c.applyTracks();
+      expect(playing(), ('2', '2'));
+      await c.switchAudioLanguage();
+      expect(playing(), ('1', '2'), reason: 'nothing chosen yet, so the default');
+      await c.pickSubtitle(subtitle('Full'));
+      await c.switchAudioLanguage();
+      expect(playing(), ('2', '2'));
+      await c.switchAudioLanguage();
+      expect(playing(), ('1', '1'));
+    });
+
+    test('the next file of the folder starts with the changed tracks', () async {
+      await c.applyTracks();
+      await c.pickAudio(engine.tracks.first);
+      await c.pickSubtitle(null);
+      final next = PlayerController(engine, tracks: c.trackPreference);
+      await next.applyTracks();
+      expect(playing(), ('1', null));
+    });
   });
 }

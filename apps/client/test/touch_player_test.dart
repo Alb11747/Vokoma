@@ -1,0 +1,153 @@
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+import 'package:vokoma/engine/player_engine.dart';
+import 'package:vokoma/features/player/player_controller.dart';
+import 'package:vokoma/features/player/player_settings.dart';
+import 'package:vokoma/features/player/touch/seek_bar.dart';
+import 'package:vokoma/features/player/touch/touch_player.dart';
+import 'package:vokoma/platform/player_host.dart';
+
+import 'fake_engine.dart';
+
+void main() {
+  late FakeEngine engine;
+  late PlayerSettings settings;
+  final rotations = <ScreenRotation>[];
+
+  setUp(() async {
+    SharedPreferences.setMockInitialValues({});
+    PlayerSettings.reset();
+    settings = await PlayerSettings.load();
+    rotations.clear();
+    engine = FakeEngine()
+      ..playing = true
+      ..duration = const Duration(minutes: 20);
+  });
+
+  Future<void> show(WidgetTester tester, {bool pip = false}) => tester.pumpWidget(
+    MaterialApp(
+      home: Scaffold(
+        body: TouchPlayer(
+          controller: PlayerController(engine),
+          settings: settings,
+          title: 'Episode 1',
+          inPictureInPicture: pip,
+          onPictureInPicture: () {},
+          onRotate: rotations.add,
+        ),
+      ),
+    ),
+  );
+
+  final play = find.byTooltip('Play'), pause = find.byTooltip('Pause');
+
+  // Outside the centre, where the play button is; the screen is 800 x 600.
+  Future<void> tap(WidgetTester tester) async {
+    await tester.tapAt(const Offset(700, 300));
+    await tester.pump(const Duration(milliseconds: 150));
+  }
+
+  testWidgets('a tap shows the controls and they hide after 4 s of playback', (tester) async {
+    await show(tester);
+    expect(pause, findsNothing);
+    await tap(tester);
+    expect(pause, findsOneWidget);
+    await tester.pump(const Duration(seconds: 3));
+    expect(pause, findsOneWidget);
+    await tester.pump(const Duration(seconds: 1));
+    await tester.pump(const Duration(milliseconds: 150));
+    expect(pause, findsNothing);
+  });
+
+  testWidgets('paused controls stay and offer frame steps', (tester) async {
+    await show(tester);
+    await tap(tester);
+    expect(find.byTooltip('Next frame'), findsNothing);
+    await tester.tap(pause);
+    await tester.pump(const Duration(seconds: 10));
+    expect(play, findsOneWidget);
+    await tester.tap(find.byTooltip('Next frame'));
+    expect(engine.calls, ['playOrPause', 'forward']);
+    engine.finishStep();
+  });
+
+  testWidgets('a double-tap jumps by the setting and leaves the controls hidden', (tester) async {
+    await settings.setDoubleTapSeek(15);
+    await show(tester);
+    await tester.tapAt(const Offset(700, 300));
+    await tester.pump(const Duration(milliseconds: 100));
+    await tester.tapAt(const Offset(700, 300));
+    await tester.pump(const Duration(milliseconds: 150));
+    expect(engine.calls, ['settle 15 responsive']);
+    expect(find.text('+15 s'), findsOneWidget);
+    expect(pause, findsNothing);
+    engine.finishSeek();
+    await tester.pump(const Duration(seconds: 1));
+    expect(find.text('+15 s'), findsNothing);
+  });
+
+  testWidgets('dragging the bar seeks, and playback goes on after it', (tester) async {
+    await show(tester);
+    await tap(tester);
+    final bar = tester.getRect(find.byType(SeekBar));
+    final finger = await tester.startGesture(bar.centerLeft);
+    await finger.moveTo(bar.center);
+    await tester.pump();
+    expect(engine.playing, isFalse);
+    expect(engine.calls.first, endsWith('keyframe'));
+    expect(find.text('10:00'), findsOneWidget, reason: 'the preview above the finger');
+    await finger.up();
+    expect(engine.playing, isTrue);
+    for (; engine.pendingSeeks.isNotEmpty; await tester.pump()) {
+      engine.finishSeek();
+    }
+    expect(engine.calls.last, 'settle 600 responsive');
+    await tester.pump(const Duration(seconds: 5));
+  });
+
+  testWidgets('the skip button shows for a moment, then with the controls', (tester) async {
+    engine.chapters = const [
+      Chapter(start: Duration.zero, title: 'OP'),
+      Chapter(start: Duration(seconds: 90), title: 'Part A'),
+    ];
+    await show(tester);
+    final skip = find.text('Skip opening');
+    expect(skip, findsOneWidget);
+    await tester.pump(const Duration(seconds: 9));
+    expect(skip, findsNothing);
+    await tap(tester);
+    await tester.tap(skip);
+    expect(engine.calls, ['settle 90 exact']);
+    await tester.pump();
+    expect(skip, findsNothing);
+    engine.finishSeek();
+    await tester.pump(const Duration(seconds: 5));
+  });
+
+  testWidgets('the menu crops, locks rotation and changes the speed', (tester) async {
+    await show(tester);
+    await tap(tester);
+    await tester.tap(find.byTooltip('More'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Crop to fill'));
+    await tester.tap(find.text('Lock rotation'));
+    await tester.pumpAndSettle();
+    expect(find.text('video cover', skipOffstage: false), findsOneWidget);
+    expect(rotations, [ScreenRotation.lock]);
+    await tester.tap(find.text('Speed'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('1.5×'));
+    await tester.pumpAndSettle();
+    expect(engine.speed, 1.5);
+  });
+
+  testWidgets('picture-in-picture shows only the picture', (tester) async {
+    await show(tester);
+    await tap(tester);
+    await show(tester, pip: true);
+    await tester.pump(const Duration(milliseconds: 150));
+    expect(find.byType(IconButton), findsNothing);
+    expect(find.text('video contain'), findsOneWidget);
+  });
+}

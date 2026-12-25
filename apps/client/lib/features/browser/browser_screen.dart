@@ -12,6 +12,7 @@ import '../benchmark/benchmark_section.dart';
 import '../benchmark/results.dart';
 import '../downloads/downloads.dart';
 import '../downloads/downloads_screen.dart';
+import '../player/player_settings.dart';
 
 /// Roots, then folders inside a root. Folders first, as the server sorts.
 class BrowserScreen extends StatefulWidget {
@@ -147,7 +148,17 @@ class _BrowserScreenState extends State<BrowserScreen> {
             IconButton(tooltip: 'About / updates', icon: const Icon(Icons.system_update), onPressed: _openAbout),
             IconButton(icon: const Icon(Icons.refresh), tooltip: 'Reload', onPressed: _reload),
             PopupMenuButton<void>(
-              itemBuilder: (_) => [PopupMenuItem(onTap: _signOut, child: const Text('Sign out'))],
+              itemBuilder: (_) => [
+                // Windows has no touch controls and no metered-network test.
+                if (_downloads != null)
+                  PopupMenuItem(
+                    onTap: () =>
+                        Navigator.of(context)
+                            .push(MaterialPageRoute<void>(builder: (_) => const PlayerSettingsScreen())),
+                    child: const Text('Player settings'),
+                  ),
+                PopupMenuItem(onTap: _signOut, child: const Text('Sign out')),
+              ],
             ),
           ],
         ),
