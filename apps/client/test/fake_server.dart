@@ -163,6 +163,9 @@ class FakeServer {
     }
     res.contentLength = end - start + 1;
     if (request.method == 'HEAD') return res.close();
+    // The socket is closed after the body. Unannounced, the proxy could reuse
+    // the closing connection, which failed a later request now and then.
+    res.persistentConnection = false;
     // Write the body on the raw socket: in testing, HttpResponse.flush() never
     // reported a client that had hung up, and the hang-up test must see it.
     final socket = await res.detachSocket();
