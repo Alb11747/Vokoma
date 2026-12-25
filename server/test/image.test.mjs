@@ -65,12 +65,17 @@ test("runtime image probes supported media and reports its stamped version", () 
       import {buildApp} from './dist/app.js';
       import {openDatabase} from './dist/db.js';
       import {probe} from './dist/media/probe.js';
+      import {works} from './dist/media/ffmpeg.js';
+      import {configSchema} from './dist/config.js';
       assert.notEqual(process.getuid(), 0);
       execFileSync('ffprobe',['-version']);
+      // Started like a real copy, but in software: there is no graphics chip here.
+      assert.equal(await works({device:null,init:[],input:[],output:['-c:v','libx265','-x265-params','log-level=error']}), null);
+      assert.match(execFileSync('ffmpeg',['-v','error','-encoders']).toString(), /hevc_qsv/);
       await mkdir('/tmp/media');
       const app = await buildApp({listen:{host:'127.0.0.1',port:3000},trustProxy:false,
         dataDirectory:'/tmp/data', account:{username:'fixture',passwordHash:'fixture'},
-        tokenSecret:'fixture-secret-at-least-thirty-two-characters',roots:[]});
+        tokenSecret:'fixture-secret-at-least-thirty-two-characters',copies:configSchema.shape.copies.parse(undefined),roots:[]});
       try {
         const response = await app.inject('/api/server');
         assert.equal(response.statusCode,200);

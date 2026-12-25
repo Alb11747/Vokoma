@@ -10,6 +10,7 @@ import { concurrencyLimit } from "../concurrency.js";
 import { HttpError } from "../errors.js";
 import { isMedia, type Items } from "./items.js";
 import type { Metadata } from "../schemas.js";
+import { smallerCopyBytes } from "../media/copies.js";
 const collator = new Intl.Collator("en", {
   numeric: true,
   sensitivity: "base",
@@ -34,6 +35,7 @@ type Entry =
       itemId: string;
       sizeBytes: number;
       durationMs?: number;
+      smallerCopyBytes?: number;
     };
 export class Files {
   private find;
@@ -41,6 +43,8 @@ export class Files {
   private save;
   private inFolder;
   private setMissing;
+  /** Set once the server knows that it can make smaller copies. */
+  offersCopies = false;
   private openLimit = concurrencyLimit(8);
   constructor(
     private config: Config,
@@ -134,6 +138,7 @@ export class Files {
         );
       throw error;
     }
+    const { kind } = this.config.roots.find((r) => r.id === rootId)!;
     const entries: Entry[] = [];
     const files: { name: string; path: string; size: number; mtime: string }[] =
       [];
@@ -200,6 +205,9 @@ export class Files {
         if (!unchanged || old.missing) changed.add(itemId);
         const cached =
           unchanged && old.probe ? (JSON.parse(old.probe) as Metadata) : null;
+        const copy = this.offersCopies
+          ? smallerCopyBytes(kind, file.size, cached)
+          : null;
         entries.push({
           name: file.name,
           type: "file",
@@ -207,6 +215,7 @@ export class Files {
           itemId,
           sizeBytes: file.size,
           ...(cached?.durationMs != null && { durationMs: cached.durationMs }),
+          ...(copy !== null && { smallerCopyBytes: copy }),
         });
       }
       this.publishMissing(
@@ -314,6 +323,11 @@ export class Files {
         if (!(err instanceof HttpError))
           this.log.warn({ err, rootId }, "Could not read a folder again");
       }
+  }
+  /** The kind of library that a known file is in. */
+  kindOf(id: string) {
+    const row = this.find.get(id) as FileRow | undefined;
+    return this.config.roots.find((r) => r.id === row?.root_id)?.kind;
   }
   async get(id: string) {
     const row = this.find.get(id) as FileRow | undefined;

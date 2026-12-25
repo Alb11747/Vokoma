@@ -15,7 +15,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import argon2 from "argon2";
 import { buildApp } from "../src/app.js";
-import type { Config } from "../src/config.js";
+import { configSchema, type Config } from "../src/config.js";
 import { migrations, openDatabase } from "../src/db.js";
 import { Files } from "../src/library/files.js";
 import { Items } from "../src/library/items.js";
@@ -47,6 +47,7 @@ beforeEach(async (t) => {
     account: { username: "placeholder", passwordHash },
     tokenSecret: "test-secret-only-for-generated-fixtures",
     watched: { ignoreStartMinutes: 15, ignoreEndMinutes: 5 },
+    copies: configSchema.shape.copies.parse(undefined),
     roots: [
       { id: "streams", name: "Streams", kind: "stream", path: streams },
       { id: "anime", name: "Anime", kind: "anime", path: anime },

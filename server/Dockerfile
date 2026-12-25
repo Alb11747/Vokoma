@@ -7,22 +7,27 @@ COPY server/tsconfig.json ./
 COPY server/src ./src
 RUN pnpm build && pnpm prune --prod
 
-# Keep Debian's probe and exact shared-library closure, without the ffmpeg
-# executable or unrelated package files. Both stages use the same libc/base.
-FROM node:24-bookworm-slim AS probe
-RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg \
-    && mkdir -p /probe/usr/bin \
-    && cp /usr/bin/ffprobe /probe/usr/bin/ \
-    && for library in $(ldd /usr/bin/ffprobe | awk '/=> \// {print $3}'); do \
-         case "$library" in /lib/*) destination="/probe/usr$library" ;; *) destination="/probe$library" ;; esac; \
-         mkdir -p "$(dirname "$destination")" && cp -L "$library" "$destination" || exit 1; \
+# ffmpeg with Intel's encoder, for smaller copies (Debian's cannot use the
+# graphics chip). Only the programs, the two libraries they load at run time and
+# the exact shared libraries of all four are kept. Both stages use the same base.
+FROM node:24-bookworm-slim AS ffmpeg
+ADD --checksum=sha256:75558a2282c6f6f3ce88dd10e87c4b4d3af4736a1a1c812a57c1c57f849b58f6 \
+    https://github.com/jellyfin/jellyfin-ffmpeg/releases/download/v8.1.3-2/jellyfin-ffmpeg8_8.1.3-2-bookworm_amd64.deb /tmp/ffmpeg.deb
+RUN apt-get update && apt-get install -y --no-install-recommends /tmp/ffmpeg.deb \
+    && cd /usr/lib/jellyfin-ffmpeg \
+    && set -- ffmpeg ffprobe lib/dri/iHD_drv_video.so lib/libmfx-gen.so.1.2 \
+    && for file in $(for f in "$@"; do echo "$PWD/$f"; ldd "$f" | awk '/=> \// {print $3}'; done | sort -u); do \
+         case "$file" in /lib/*) destination="/kept/usr$file" ;; *) destination="/kept$file" ;; esac; \
+         mkdir -p "$(dirname "$destination")" && cp -L "$file" "$destination" || exit 1; \
        done \
-    && find /usr/share/doc -name copyright -exec cp --parents '{}' /probe \;
+    && mkdir -p /kept/usr/bin \
+    && ln -s ../lib/jellyfin-ffmpeg/ffmpeg ../lib/jellyfin-ffmpeg/ffprobe /kept/usr/bin/ \
+    && find /usr/share/doc -name 'copyright*' -exec cp --parents '{}' /kept \;
 
 FROM node:24-bookworm-slim
 # Links the published image to this repository so the release workflow may push it.
 LABEL org.opencontainers.image.source="https://github.com/Alb11747/Vokoma"
-COPY --from=probe /probe/ /
+COPY --from=ffmpeg /kept/ /
 WORKDIR /app/server
 COPY --from=build /app/server/package.json ./
 COPY --from=build /app/server/node_modules ./node_modules

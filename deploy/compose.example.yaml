@@ -12,6 +12,11 @@ services:
       - ./config:/config:ro
       - ./data:/data
       - ./example-media:/media:ro
+    # For smaller copies of streams: Intel graphics, and the group that may use it
+    # on the host (`stat -c %g /dev/dri/renderD128`). Without these two entries the
+    # server offers no copies. If the device does not exist, the container does not start.
+    # devices: ["/dev/dri/renderD128:/dev/dri/renderD128"]
+    # group_add: ["109"]
     environment:
       VOKOMA_HOST: 0.0.0.0
       VOKOMA_CONFIG: /config/config.json

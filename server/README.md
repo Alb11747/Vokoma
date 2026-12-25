@@ -83,17 +83,18 @@ are logged in full in the server log.
 
 Build from the repository root with
 `docker build -f server/Dockerfile -t vokoma:local .`.
-The runtime image includes Debian's ffprobe and its linked libraries; ffmpeg is
-only needed on the host for generated test fixtures.
-The slim image carries ffprobe's libraries without Debian package records.
-Image vulnerability scanners that rely on those records will not see these libraries.
+The runtime image includes Jellyfin's ffmpeg and ffprobe with Intel's driver, pinned
+in the Dockerfile, and their linked libraries. It is built for amd64 only. ffmpeg on the
+host is only needed for generated test fixtures.
+The slim image carries these libraries without Debian package records.
+Image vulnerability scanners that rely on those records will not see them.
 M0 runs one container (`api`). Copy
 `deploy/compose.example.yaml` and replace its example mounts/config; create the
 writable data directory first. `docker compose -f deploy/compose.example.yaml up
 --build` starts it. Media mounts are read
 only and only the API port is published, on loopback for a reverse proxy.
 
-No scanning jobs, series/broadcast model, recorder behavior, encoding jobs, web
+No scanning jobs, series/broadcast model, recorder behavior, web
 player or nginx deployment are included.
 
 ## Sync
@@ -122,6 +123,27 @@ State belongs to an item: all files in one folder whose names differ only in the
 The server decides what is watched: 80% of anime, movies and TV; for streams no gap above 60 s and less than 3 minutes (at most 20%) missed in total. Skimmed parts count. The first 15 and last 5 minutes of a stream are ignored, set by `watched.ignoreStartMinutes` and `watched.ignoreEndMinutes` in the configuration. A recording shorter than three times both together (60 minutes) is judged whole. A changed setting applies after a restart, also to earlier watching.
 
 Watched ranges are stored with the newest time of every moment and joined only for the answer. Joining them earlier would make the result of "mark unwatched" depend on the order in which devices connect.
+
+## Smaller copies
+
+A phone can ask for a smaller HEVC copy of a stream recording to download. `POST /api/files/{id}/copy` asks for one, `GET /api/copies/{id}` tells how far it is, and `/api/copies/{id}/content` serves it. `POST /api/copies/{id}/saved` and `DELETE /api/copies/{id}` tell the server that the device has it or does not want it any more. The app offers a copy only where a file list or a file's metadata has `smallerCopyBytes`.
+
+Copies need an Intel graphics chip that encodes HEVC, access to its device, and an ffmpeg with QuickSync, which the image contains. At its start the server tries the encoder on a few generated pictures. If that fails, it logs the reason, offers no copies and otherwise works as usual. A new device or driver is noticed after a restart.
+
+One copy is made at a time, at the lowest CPU priority. At 1080p60 it takes about half as long as the recording. Stopping the server throws away an unfinished copy; it starts over at the next start. `nice` and `setpriv` must be on PATH; `setpriv` makes the kernel end ffmpeg if the server dies.
+
+Settings, all optional, under `copies` in the configuration:
+
+| Setting                  | Default               | Meaning                                                                     |
+| ------------------------ | --------------------- | --------------------------------------------------------------------------- |
+| `device`                 | `/dev/dri/renderD128` | The graphics device                                                         |
+| `quality`                | 32                    | Fixed quality of the encoder. Lower is better and larger; 30 adds about 30% |
+| `maxTotalGB`             | 60                    | Space for all copies. Further ones wait until others are deleted            |
+| `minFreeGB`              | 100                   | No copy is started with less space free on the drive of the data directory  |
+| `keepHoursAfterDownload` | 24                    | How long a copy stays after every device that asked for it has saved it     |
+| `keepDays`               | 7                     | How long a copy stays that was not saved                                    |
+
+Copies are in `copies/` in the data directory. Leave them out of backups.
 
 ## Published images and manual updates
 

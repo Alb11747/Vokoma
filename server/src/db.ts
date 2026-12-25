@@ -50,10 +50,18 @@ function addItems(db: DatabaseSync) {
     link.run(id, file.id);
   }
 }
+/**
+ * Long work on a file, at most one of a kind for each. A copy is kept for as
+ * long as a device that asked for it still needs it.
+ */
+const jobSchema = `
+  CREATE TABLE job (id TEXT PRIMARY KEY, kind TEXT NOT NULL, file_id TEXT NOT NULL REFERENCES media_file(id), state TEXT NOT NULL CHECK(state IN ('queued','running','ready','failed')), created_at INTEGER NOT NULL, finished_at INTEGER, error TEXT, source TEXT, size INTEGER, UNIQUE(kind,file_id));
+  CREATE TABLE copy_request (job_id TEXT NOT NULL REFERENCES job(id) ON DELETE CASCADE, device_id TEXT NOT NULL REFERENCES device(id), requested_at INTEGER NOT NULL, saved_at INTEGER, PRIMARY KEY(job_id,device_id)) WITHOUT ROWID;`;
 // Array position + 1 is the version. Never edit an applied migration; append one.
 export const migrations: readonly ((db: DatabaseSync) => void)[] = [
   (db) => db.exec(schema),
   addItems,
+  (db) => db.exec(jobSchema),
 ];
 
 export function openDatabase(path: string, steps = migrations) {

@@ -289,7 +289,7 @@ test("version 2 keeps devices and files, and gives every file its item", (t) => 
   db.close();
 
   db = openDatabase(path);
-  assert.equal(version(db), 2);
+  assert.equal(version(db), migrations.length);
   assert.deepEqual(db.prepare("SELECT * FROM device").all(), devices);
   assert.equal(
     db.prepare("SELECT attempts FROM login_limit").get()!.attempts,
@@ -327,5 +327,43 @@ test("version 2 keeps devices and files, and gives every file its item", (t) => 
   db.close();
   const backup = new DatabaseSync(`${path}.bak`);
   assert.equal(version(backup), 1);
+  backup.close();
+});
+
+test("version 3 adds jobs and keeps what users did", (t) => {
+  const { path } = fixture(t);
+  let db = openDatabase(path, migrations.slice(0, 2));
+  db.exec(`
+    INSERT INTO device(id,name,platform,refresh_hash,refresh_expires) VALUES ('d','Phone','android','hash',99);
+    INSERT INTO item(id,root_id,folder,name,kind,seq,published) VALUES ('i','one','','Part 1','stream',5,'{}');
+    INSERT INTO item_state(item_id,position_ms,position_at,position_device) VALUES ('i',1000,2,'d');
+    INSERT INTO watch_range VALUES ('i','played',0,1000,2);
+    INSERT INTO track_pref VALUES ('one','','{}',2,'d',6);
+    INSERT INTO media_file(id,root_id,path,size,mtime,item_id) VALUES ('f','one','Part 1.ts',7,'8','i');`);
+  const tables = ["device", "item", "item_state", "watch_range", "track_pref"];
+  const content = () =>
+    [...tables, "media_file", "sync_counter"].map((table) =>
+      db.prepare(`SELECT * FROM ${table}`).all(),
+    );
+  const before = content();
+  db.close();
+
+  db = openDatabase(path);
+  assert.equal(version(db), 3);
+  assert.deepEqual(content(), before);
+  db.exec(`
+    INSERT INTO job(id,kind,file_id,state,created_at) VALUES ('j','copy','f','queued',1);
+    INSERT INTO job(id,kind,file_id,state,created_at) VALUES ('k','other','f','queued',1);
+    INSERT INTO copy_request(job_id,device_id,requested_at) VALUES ('j','d',1);`);
+  assert.throws(() =>
+    db.exec(
+      "INSERT INTO job(id,kind,file_id,state,created_at) VALUES ('l','copy','f','queued',1)",
+    ),
+  );
+  db.exec("DELETE FROM job WHERE id='j'");
+  assert.deepEqual(db.prepare("SELECT * FROM copy_request").all(), []);
+  db.close();
+  const backup = new DatabaseSync(`${path}.bak`);
+  assert.equal(version(backup), 2);
   backup.close();
 });

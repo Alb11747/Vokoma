@@ -83,20 +83,21 @@ Each part is one pull request with an independent review, and ends in a nightly 
 
 ## Part 3: smaller copies for downloads
 
-A 6-hour stream is about 17 GB, and the default phone budget is 20 GB.
+Recent recordings have about 8.4 Mbit/s, so a 6-hour stream is about 23 GB. The default phone budget is 20 GB.
 
-- The download button offers "Original" and "Smaller copy" for streams. Smaller is the default for streams, and the choice is remembered.
-- The server makes an HEVC copy with the Intel graphics chip and copies the audio. The first task is a measurement on three real recordings, one of them a fast game with small text: speed, size, and a sample on the phone's hardware decoder. Aim for about 6 GB for 6 hours. That leaves only about 2 Mbit/s for the picture, so compare 1080p60 with 720p60 at a fixed quality and use what looks better. If neither is good at 6 GB, take more.
-- Resume and chat use the same time line as the original. The job checks that the first picture is at the same moment and that the end differs by less than 0.5 s, both measured from the first picture, because `.ts` files start at an arbitrary time. It also checks that the copy decodes without errors. If a recording has breaks in its time stamps and fails, the app says so and offers the original.
-- Jobs are kept in a `job` table and survive a restart. One copy is made at a time inside the existing server process. The measurement also checks that recording is not disturbed; if it is, reading is slowed down.
-- The download queue on the phone gains a "preparing" state. It asks the server for progress in the background and starts the transfer when the copy is ready, since the exact size is known only then. The phone reports a finished transfer to the server.
-- Copies are on the system drive in the data folder, never on the media disk. The defaults are a limit of 60 GB and no new job with less than 100 GB free there (277 GB were free on 2026-12-24). Both are server settings. A copy is deleted 24 hours after the phone reports it complete, or after 7 days.
+- For streams, the download button offers "Original" and "Smaller copy". Smaller is the default, and the choice is remembered, also for automatic downloads. Only H.264 files are offered as smaller copies: the others in the library are AV1 or HEVC and small already. The format comes from the content, because some `.ts` files are really MP4.
+- The server makes an HEVC copy with the Intel graphics chip at a fixed quality and copies the sound. Size and frame rate stay as they are. For 6 hours this gives 4 to 7 GB and takes about 3 hours. The measurements are in ARCHITECTURE.md, section 8.
+- Resume and chat use the same time line as the original. ffmpeg must be told to keep breaks in the time stamps (`-copyts -start_at_zero`); by default it silently removes them. About 2% of the recordings have large ones.
+- A finished copy is checked: ffmpeg's exit code, the number of pictures, and the first and last picture, which must be within 0.5 s of the original. Both are measured from the start of the file, because `.ts` files start at an arbitrary time. A full decode would take another half hour for 6 hours and is not done. If a copy cannot be made, the app says so and offers the original.
+- Jobs are kept in a `job` table and survive a restart. An interrupted copy starts over. One copy is made at a time inside the existing server process, at the lowest CPU priority. Reading is not slowed down: encoding did not make other reads from the media disk slower.
+- The download queue on the phone has a "preparing" state. A periodic background job asks the server every 15 minutes, the shortest interval that Android allows, and starts the transfer when the copy is ready. Until then the budget counts an estimate, 30% of the original. The phone reports a finished transfer to the server.
+- Copies are on the system drive in the data folder, never on the media disk. The defaults are a limit of 60 GB and no new job with less than 100 GB free there. A copy is deleted 24 hours after the phone reports it complete, or after 7 days. All of these are server settings.
 - Originals are only read.
-- This part also adds ffmpeg and the Intel driver to the server image, which has only `ffprobe` today, and gives the container access to the graphics device.
+- The server image contains ffmpeg with the Intel driver, and the container needs access to the graphics device. Without it the server works as before and offers no copies.
 
 ## Part 4: thumbnails and loudness
 
-- One pass over a file produces both the preview images and the loudness of every audio track, so a 17 GB recording is read from the media disk once. Sizes and intervals are in ARCHITECTURE.md, section 8. Measure one pass against separate seeks per image on a real 17 GB `.ts` before choosing.
+- One pass over a file produces both the preview images and the loudness of every audio track, so a 23 GB recording is read from the media disk once. Sizes and intervals are in ARCHITECTURE.md, section 8. Measure one pass against separate seeks per image on a real 23 GB `.ts` before choosing.
 - It runs when an item is first opened or downloaded. It uses the `job` table from part 3 but has its own place beside the copies, so previews do not wait for a long copy. Playback never waits for it.
 - Images are capped at 10 GB, and the longest unused go first. Downloads store them and the loudness beside the video, count them in the budget and delete them with it, so both work offline.
 - The app applies a fixed gain towards −16 LUFS with a limiter. "Night mode" is a setting, off by default.
@@ -123,3 +124,4 @@ On the real phone, with a nightly build:
 - Lock-screen and headset controls (media session). Revisit after the user has used picture-in-picture.
 - Benchmark of HEVC 10-bit anime on the phone. The November run covered only streams.
 - The cause of inexact back steps on the phone. Revisit if stepping still fails after part 1.
+- Making smaller copies in parts of about 10 minutes, so that an interrupted job loses little. Do this if restarts of the server turn out to waste much work. The parts hold only the picture, and the sound of the original is added when they are joined. Two traps: with only the picture mapped, `-start_at_zero` counts from the first picture and loses its offset to the sound (up to 0.1 s), and `-ss` and `-t` must come before `-i`, because after it they count from zero with `-copyts`.
