@@ -17,7 +17,12 @@ class WatchRecorder {
     _controller.onSeek = _onSeek;
     _subscriptions = [
       engine.positionStream.listen((position) {
-        if (_recording) _tracker.position(position, playing: engine.playing, speed: engine.speed);
+        if (!_recording) return;
+        _tracker.position(position, playing: engine.playing, speed: engine.speed);
+        // The position still moves a little after a pause, and with frame
+        // steps. Saved only when the app is left, maybe hours later, it would
+        // count as newer than what another device did in between.
+        if (!engine.playing && _touched) _saveSoon();
       }),
       engine.seekingStream.listen((seeking) => _tracker.seeking = seeking),
       engine.playingStream.listen(_onPlaying),
@@ -100,16 +105,20 @@ class WatchRecorder {
     scrubbing ? _tracker.scrub() : _tracker.jump(from, to);
     // While the finger moves nothing is saved: the user may still go back.
     if (!scrubbing) save(at: to);
-    _settle?.cancel();
-    _settle = Timer(settleTime, _settled);
+    _saveSoon();
   }
 
-  void _settled() {
-    if (_controller.seekTarget.value != null) {
-      _settle = Timer(settleTime, _settled);
-    } else {
-      saveAndSend();
-    }
+  /// Saves and sends once nothing has moved for [settleTime].
+  void _saveSoon() {
+    _settle?.cancel();
+    _settle = Timer(settleTime, () {
+      if (_controller.seekTarget.value != null) {
+        _saveSoon();
+      } else if (_recording) {
+        save();
+        if (_sync.store.hasUnsent) unawaited(_sync.sync());
+      }
+    });
   }
 
   void save({Duration? at}) {

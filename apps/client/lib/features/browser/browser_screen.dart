@@ -1,8 +1,11 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:http/http.dart' as http;
 
 import '../../api/api.dart';
 import '../../updates/update_screen.dart';
@@ -178,6 +181,11 @@ class _BrowserScreenState extends State<BrowserScreen> {
     });
   }
 
+  void _retry() {
+    _reload();
+    unawaited(widget.sync.sync());
+  }
+
   Future<Listing> _loadFolder(MediaRoot root, String path) async {
     final listing = await widget.api.entries(root.id, path: path);
     final moved = _store.learn(
@@ -291,7 +299,7 @@ class _BrowserScreenState extends State<BrowserScreen> {
                 onPressed: () => _showDownloads(downloads),
               ),
             IconButton(tooltip: 'About / updates', icon: const Icon(Icons.system_update), onPressed: _openAbout),
-            IconButton(icon: const Icon(Icons.refresh), tooltip: 'Reload', onPressed: _reload),
+            IconButton(icon: const Icon(Icons.refresh), tooltip: 'Reload', onPressed: _retry),
             PopupMenuButton<void>(
               itemBuilder: (_) => [
                 PopupMenuItem(
@@ -316,7 +324,7 @@ class _BrowserScreenState extends State<BrowserScreen> {
   Widget _loaded(Widget Function(Object data) builder) => FutureBuilder<Object>(
     future: _load,
     builder: (context, snapshot) {
-      if (snapshot.hasError) return _ErrorView(error: snapshot.error!, onRetry: _reload);
+      if (snapshot.hasError) return _ErrorView(error: snapshot.error!, onRetry: _retry);
       final data = snapshot.data;
       if (snapshot.connectionState != ConnectionState.done || data == null) {
         return const Padding(
@@ -518,6 +526,12 @@ class _ErrorView extends StatelessWidget {
   final Object error;
   final VoidCallback onRetry;
 
+  // On Android the token comes from Kotlin, with its own kind of error.
+  static String _describe(Object error) => switch (error) {
+    PlatformException() || SocketException() || http.ClientException() => 'Cannot reach the server.',
+    _ => '$error',
+  };
+
   @override
   Widget build(BuildContext context) => Center(
     child: Padding(
@@ -525,7 +539,7 @@ class _ErrorView extends StatelessWidget {
       child: Column(
         mainAxisSize: MainAxisSize.min,
         children: [
-          Text('$error', textAlign: TextAlign.center),
+          Text(_describe(error), textAlign: TextAlign.center),
           const SizedBox(height: 16),
           OutlinedButton(onPressed: onRetry, child: const Text('Try again')),
         ],
