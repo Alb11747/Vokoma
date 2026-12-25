@@ -104,9 +104,10 @@ class _VokomaAppState extends State<VokomaApp> with WidgetsBindingObserver {
         unawaited(
           showDialog<void>(
             context: context,
-            builder: (_) => AlertDialog(
+            builder: (dialog) => AlertDialog(
               title: const Text('Watch history cannot be saved on this device'),
               content: Text('It is kept only until the app closes, or on the server while connected.\n\n$error'),
+              actions: [TextButton(onPressed: () => Navigator.pop(dialog), child: const Text('OK'))],
             ),
           ),
         );

@@ -12,7 +12,9 @@ import 'tracks.dart';
 /// (fullscreen, leaving) belong to the screen.
 class PlayerController {
   PlayerController(this.engine, {TrackPreference? tracks, this.onTracksChosen})
-    : trackPreference = tracks ?? TrackPreference();
+    : trackPreference = tracks ?? TrackPreference() {
+    _positions = engine.positionStream.listen((_) => _openedAt = null);
+  }
 
   static const minSpeed = 0.25;
   static const maxSpeed = 4.0;
@@ -34,6 +36,12 @@ class PlayerController {
   ({Duration position, SeekMode mode})? _nextSeek;
   Future<void>? _seeking;
   bool _disposed = false;
+  late final StreamSubscription<Duration> _positions;
+
+  /// Where the file was opened, until the engine reports a position of its
+  /// own. On a slow connection that can take long after the tracks are known,
+  /// and the engine says 0 until then.
+  Duration? _openedAt;
 
   Duration _tapBase = Duration.zero;
   Duration _tapTotal = Duration.zero;
@@ -58,7 +66,9 @@ class PlayerController {
         await engine.playOrPause();
         return null;
       case SeekBy(:final offset):
-        onSeek?.call(position, _inside(position + offset), scrubbing: false);
+        final target = _inside(position + offset);
+        onSeek?.call(position, target, scrubbing: false);
+        if (_openedAt != null) _openedAt = target;
         await engine.seekBy(offset);
         return null;
       case StepFrame(:final forward):
@@ -122,10 +132,14 @@ class PlayerController {
     _disposed = true;
     _steps.clear();
     _nextSeek = null;
+    unawaited(_positions.cancel());
     seekTarget.dispose();
   }
 
-  Duration get position => seekTarget.value ?? engine.position;
+  Duration get position => seekTarget.value ?? _openedAt ?? engine.position;
+
+  /// Call right after the engine opened a file at [start].
+  void opened(Duration start) => _openedAt = start;
 
   bool get scrubbing => _scrubResumes != null;
 
@@ -146,6 +160,7 @@ class PlayerController {
     if (_disposed) return;
     final target = _inside(position);
     onSeek?.call(this.position, target, scrubbing: scrubbing);
+    if (_openedAt != null) _openedAt = target;
     _nextSeek = (position: target, mode: mode);
     seekTarget.value = target;
     _seeking ??= _drainSeeks();

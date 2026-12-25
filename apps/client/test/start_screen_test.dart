@@ -14,6 +14,7 @@ import 'package:vokoma/features/downloads/downloads.dart';
 import 'package:vokoma/features/player/player_screen.dart';
 import 'package:vokoma/features/player/player_settings.dart';
 import 'package:vokoma/main.dart';
+import 'package:vokoma/platform/player_host.dart';
 import 'package:vokoma/sync/sync_client.dart';
 import 'package:vokoma/sync/watch_state.dart';
 import 'package:vokoma/sync/watch_store.dart';
@@ -25,6 +26,8 @@ const place = MediaPlace('r1', 'Season 1', kind: 'anime');
 FileEntry fileOf(String id) => FileEntry('Episode $id.mkv', fileId: 'f-$id', sizeBytes: 100, itemId: id);
 
 void main() {
+  var reportsStart = true;
+
   /// Rows of the download queue.
   var downloads = <Json>[];
   var folders = <String, Object?>{};
@@ -41,12 +44,15 @@ void main() {
     PlayerSettings.reset();
     downloads = [];
     folders = {};
+    reportsStart = true;
     answers.clear();
     requested.clear();
     engines.clear();
     store = WatchStore.inMemory();
     PlayerScreen.createEngine = () {
-      final engine = FakeEngine()..duration = const Duration(minutes: 24);
+      final engine = FakeEngine()
+        ..duration = const Duration(minutes: 24)
+        ..reportsStart = reportsStart;
       engines.add(engine);
       return engine;
     };
@@ -184,6 +190,24 @@ void main() {
     await leave(tester);
   });
 
+  testWidgets('the start screen shows the new place after Back', (tester) async {
+    watched('i1');
+    downloads = [download('i1')];
+    await start(tester, unmetered: null);
+    engines.single
+      ..position = const Duration(minutes: 9)
+      ..positions.add(const Duration(minutes: 9));
+    await engines.single.play();
+    await tester.pump();
+    engines.single
+      ..position = const Duration(minutes: 9, seconds: 1)
+      ..positions.add(const Duration(minutes: 9, seconds: 1));
+    tester.state<NavigatorState>(find.byType(Navigator)).pop();
+    await tester.pumpAndSettle();
+    expect(find.text('9:01 / 24:00'), findsOneWidget);
+    await leave(tester);
+  });
+
   testWidgets('a slow server is waited for at most 2 s', (tester) async {
     watched('i1');
     downloads = [download('i1')];
@@ -256,7 +280,9 @@ void main() {
     await tester.tap(find.text('Episode i1.mkv'));
     await tester.pumpAndSettle();
     expect(engines.single.calls.first, 'open Episode i1.mkv 0');
-    engines.single.position = const Duration(minutes: 3);
+    engines.single
+      ..position = const Duration(minutes: 3)
+      ..positions.add(const Duration(minutes: 3));
     await engines.single.pause();
     await leave(tester);
     expect(store.unsent().changes, isEmpty, reason: 'nothing to tell the server yet');
@@ -290,6 +316,80 @@ void main() {
     await tester.pump();
     expect(find.byType(ConnectionLostPanel), findsNothing);
     await leave(tester);
+  });
+
+  group('a slow connection, where the engine knows the tracks before the position,', () {
+    // The media proxy opens a real socket.
+    Future<void> io(WidgetTester tester) async {
+      for (var i = 0; i < 5; i++) {
+        await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 20)));
+        await tester.pump(const Duration(milliseconds: 100));
+      }
+    }
+
+    Future<FakeEngine> stream(WidgetTester tester) async {
+      reportsStart = false;
+      watched('i1');
+      await start(tester, open: false);
+      await tester.tap(find.text('Episode i1'));
+      await io(tester);
+      expect(engines.single.calls.first, 'open Episode i1.mkv 300');
+      expect((engines.single.playing, engines.single.position), (true, Duration.zero));
+      return engines.single;
+    }
+
+    int saved() => store.item('i1')!.position!.ms;
+
+    testWidgets('keeps the place on Back', (tester) async {
+      await stream(tester);
+      tester.state<NavigatorState>(find.byType(Navigator)).pop();
+      await tester.pumpAndSettle();
+      await io(tester);
+      expect(saved(), 300000);
+      expect(find.text('5:00 / 24:00'), findsOneWidget);
+      await leave(tester);
+    });
+
+    testWidgets('keeps the place on pause and at the regular save', (tester) async {
+      final engine = await stream(tester);
+      await tester.pump(const Duration(seconds: 6));
+      expect(saved(), 300000);
+      await engine.pause();
+      expect(saved(), 300000);
+      await leave(tester);
+      await io(tester);
+    });
+
+    testWidgets('keeps the place when the network becomes metered', (tester) async {
+      final engine = await stream(tester);
+      (tester.state(player) as PlayerHostEvents).onNetwork(false);
+      await tester.pump();
+      expect(find.text('Stream on mobile data?'), findsOneWidget);
+      expect(saved(), 300000);
+      await tester.tap(find.text('Stream this time'));
+      await io(tester);
+      expect(engine.calls.where((c) => c.startsWith('open')), hasLength(2));
+      expect(engine.calls.lastWhere((c) => c.startsWith('open')), 'open Episode i1.mkv 300');
+      await leave(tester);
+      await io(tester);
+    });
+
+    testWidgets('and breaks off, goes on at the place', (tester) async {
+      final engine = await stream(tester);
+      engine
+        ..position = const Duration(minutes: 7)
+        ..positions.add(const Duration(minutes: 7))
+        ..ended = true
+        ..states.add(EngineState.ended);
+      await tester.pump();
+      expect(find.byType(ConnectionLostPanel), findsOneWidget);
+      expect(saved(), 420000);
+      await tester.tap(find.descendant(of: find.byType(ConnectionLostPanel), matching: find.text('Try again')));
+      await io(tester);
+      expect(engine.calls.lastWhere((c) => c.startsWith('open')), 'open Episode i1.mkv 420');
+      await leave(tester);
+      await io(tester);
+    });
   });
 
   testWidgets('file lists show progress and the watched mark, and the menu changes it', (tester) async {

@@ -77,6 +77,9 @@ class FakeEngine implements PlayerEngine {
   final errors = StreamController<String>.broadcast(sync: true);
   bool disposed = false;
 
+  /// False for a slow connection: the tracks are known, the position is not.
+  bool reportsStart = true;
+
   /// Opens at once, as an engine that has read the file.
   @override
   Future<void> open(
@@ -88,7 +91,7 @@ class FakeEngine implements PlayerEngine {
   }) async {
     calls.add('open $fileName ${start.inSeconds}');
     ended = false;
-    position = start;
+    position = reportsStart ? start : Duration.zero;
     tracks = const [MediaTrack(id: '1', kind: TrackKind.video)];
   }
 

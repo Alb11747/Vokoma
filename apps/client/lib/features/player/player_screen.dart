@@ -139,7 +139,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
   /// on would then start at the beginning and lose the place.
   void _onState(EngineState state) {
     if (state != EngineState.ended || widget.localFile != null || _pending != null) return;
-    if (_engine.duration - _engine.position > const Duration(seconds: 10)) _block(lost: true);
+    if (_engine.duration - _controller.position > const Duration(seconds: 10)) _block(lost: true);
   }
 
   /// Opens the file paused, chooses its tracks, then plays, so nothing is
@@ -159,6 +159,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
         headers = proxy.playerHeaders;
       }
       await _engine.open(uri, httpHeaders: headers, fileName: widget.file.name, play: false, start: position);
+      _controller.opened(position);
       // Never completes for a file that cannot be opened. The engine reports
       // that error, and the wait ends with the engine.
       if (_engine.tracks.isEmpty) {

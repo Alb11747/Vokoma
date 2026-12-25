@@ -1,5 +1,7 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math';
 
 import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart';
@@ -45,7 +47,13 @@ class WatchStore extends ChangeNotifier {
     // the player can still write its last position.
     return _open[path] ??= () {
       folder.createSync(recursive: true);
-      return WatchStore._(sqlite3.open(path));
+      final db = sqlite3.open(path);
+      try {
+        return WatchStore._(db);
+      } catch (_) {
+        db.close();
+        rethrow;
+      }
     }();
   }
 
@@ -91,8 +99,25 @@ CREATE TABLE known_file(
 
   final Database _db;
 
+  @visibleForTesting
+  Database get database => _db;
+
   /// Overridable clock for tests.
   int Function() now = () => DateTime.now().millisecondsSinceEpoch;
+
+  bool _notifying = false;
+
+  /// A moment later, because the player saves for the last time while Flutter
+  /// removes it, and no widget can be rebuilt then.
+  @override
+  void notifyListeners() {
+    if (_notifying) return;
+    _notifying = true;
+    scheduleMicrotask(() {
+      _notifying = false;
+      super.notifyListeners();
+    });
+  }
 
   T _transaction<T>(T Function() body) {
     _db.execute('BEGIN IMMEDIATE');
@@ -150,18 +175,26 @@ CREATE TABLE known_file(
   /// Keeps the items of [files] for good if they matter: those in [wanted],
   /// and those with state from before their item was known. The server forgets
   /// a file when an archive replaces it, a download does not.
-  void learn(MediaPlace place, Iterable<FileEntry> files, {Set<String> wanted = const {}}) {
+  ///
+  /// Returns whether changes can be sent now that could not before.
+  bool learn(MediaPlace place, Iterable<FileEntry> files, {Set<String> wanted = const {}}) {
     var changed = false;
+    var moved = false;
     _transaction(() {
       for (final file in files) {
         if (file.itemId case final itemId?) {
-          changed = _adopt(file.fileId, itemId, place, wanted: wanted.contains(file.fileId)) || changed;
+          final isWanted = wanted.contains(file.fileId);
+          final adopted = _adopt(file.fileId, itemId, place, wanted: isWanted);
+          moved |= adopted;
+          changed |= adopted || isWanted;
         }
       }
     });
     if (changed) notifyListeners();
+    return moved;
   }
 
+  /// Returns whether there was state to move.
   bool _adopt(String fileId, String itemId, MediaPlace place, {bool wanted = false}) {
     final old = provisionalId(fileId);
     final hasState = _db.select('SELECT 1 FROM item WHERE id=?', [old]).isNotEmpty;
@@ -186,7 +219,7 @@ CREATE TABLE known_file(
         ..execute('DELETE FROM item WHERE id=?', [old])
         ..execute('UPDATE change SET item_id=? WHERE item_id=?', [itemId, old]);
     }
-    return true;
+    return hasState;
   }
 
   // Reading
@@ -194,14 +227,29 @@ CREATE TABLE known_file(
   /// The item with this device's unsent changes on top.
   WatchItem? item(String itemId) {
     final row = _db.select('SELECT * FROM item WHERE id=?', [resolve(itemId)]).firstOrNull;
-    return row == null ? null : _merged(row, ranges: true);
+    if (row == null) return null;
+    final changes = _db.select('SELECT type,at,body FROM change WHERE item_id=? ORDER BY id', [row['id']]);
+    return applyChanges(_item(row, ranges: true), changes.map(_change), clockOffset: clockOffset);
   }
 
   /// The items of a folder that have any state, without their ranges.
   Map<String, WatchItem> folder(String rootId, String folder) => {
-    for (final row in _db.select('SELECT * FROM item WHERE root_id=? AND folder=?', [rootId, folder]))
-      row['id'] as String: _merged(row),
+    for (final item in _withoutRanges(_db.select('SELECT * FROM item WHERE root_id=? AND folder=?', [rootId, folder])))
+      item.itemId: item,
   };
+
+  /// Reads the unsent changes once for all [rows]: lists are read again at
+  /// every save.
+  List<WatchItem> _withoutRanges(Iterable<Row> rows) {
+    final changes = <String, List<Change>>{};
+    for (final row in _db.select(
+      "SELECT item_id,type,at,body FROM change WHERE type NOT IN('range','trackPref') ORDER BY id",
+    )) {
+      (changes[row['item_id'] as String] ??= []).add(_change(row));
+    }
+    final offset = clockOffset;
+    return [for (final row in rows) applyChanges(_item(row), changes[row['id']] ?? const [], clockOffset: offset)];
+  }
 
   /// What was played most recently on any device, newest first, without ranges.
   List<WatchItem> recent() {
@@ -212,14 +260,14 @@ SELECT * FROM item WHERE id IN (
   SELECT id FROM (SELECT id FROM item WHERE position_at IS NOT NULL AND kind='stream' ORDER BY position_at DESC LIMIT 50)
   UNION SELECT id FROM (SELECT id FROM item WHERE position_at IS NOT NULL AND kind<>'stream' ORDER BY position_at DESC LIMIT 50)
   UNION SELECT item_id FROM change WHERE type='position')''');
-    return [for (final row in rows) _merged(row)].where((i) => i.position != null).toList()
+    return _withoutRanges(rows).where((i) => i.position != null).toList()
       ..sort((a, b) => b.position!.at.compareTo(a.position!.at));
   }
 
-  WatchItem _merged(Row row, {bool ranges = false}) {
+  static WatchItem _item(Row row, {bool ranges = false}) {
     final fileId = row['file_id'] as String?, rootId = row['root_id'] as String?;
     final id = row['id'] as String;
-    final item = WatchItem(
+    return WatchItem(
       itemId: id,
       name: row['name'] as String,
       place: rootId == null ? null : MediaPlace(rootId, row['folder'] as String, kind: row['kind'] as String?),
@@ -243,11 +291,6 @@ SELECT * FROM item WHERE id IN (
                 WatchRange.fromJson(r as Map<String, dynamic>),
             ],
     );
-    final changes = _db.select(
-      'SELECT type,at,body FROM change WHERE item_id=? ${ranges ? '' : "AND type<>'range'"} ORDER BY id',
-      [id],
-    );
-    return applyChanges(item, changes.map(_change), clockOffset: clockOffset);
   }
 
   static Change _change(Row row) {
@@ -317,6 +360,7 @@ SELECT * FROM item WHERE id IN (
   }
 
   /// Saves where the user is and what was seen since the last call, together.
+  /// The engine can report times just below 0, which the server refuses.
   void saveProgress(
     String itemId, {
     required Duration position,
@@ -328,7 +372,7 @@ SELECT * FROM item WHERE id IN (
       // A new number each time: the old one may be on its way to the server.
       _db.execute("DELETE FROM change WHERE item_id=? AND type='position'", [id]);
       _add('position', id, {
-        'positionMs': position.inMilliseconds,
+        'positionMs': max(0, position.inMilliseconds),
         'durationMs': duration > Duration.zero ? duration.inMilliseconds : null,
       });
       for (final range in seen) {
@@ -340,11 +384,15 @@ SELECT * FROM item WHERE id IN (
   }
 
   void _addRange(String id, RangeKind kind, int startMs, int endMs) {
+    startMs = max(0, startMs);
     if (endMs <= startMs) return;
-    final last = _db.select("SELECT id,at,body FROM change WHERE item_id=? AND type='range' ORDER BY id DESC LIMIT 1", [
-      id,
-    ]).firstOrNull;
-    if (last != null) {
+    final last = _db.select(
+      "SELECT id,type,at,body FROM change WHERE item_id=? AND type IN('range','markUnwatched') ORDER BY id DESC LIMIT 1",
+      [id],
+    ).firstOrNull;
+    // Joined to a range from before "mark unwatched", the new time would
+    // bring that one back.
+    if (last != null && last['type'] == 'range') {
       final body = jsonDecode(last['body'] as String) as Map<String, dynamic>;
       if (body['kind'] == kind.name &&
           body['endMs'] == startMs &&
@@ -370,18 +418,17 @@ SELECT * FROM item WHERE id IN (
 
   // Exchange with the server
 
-  bool get hasUnsent => unsent(maxCount: 1).ids.isNotEmpty;
+  // Provisional ids mean nothing to the server.
+  static const _sendable = "(item_id IS NULL OR item_id NOT LIKE 'file:%')";
+
+  bool get hasUnsent => _db.select('SELECT 1 FROM change WHERE $_sendable LIMIT 1').isNotEmpty;
 
   /// The oldest unsent changes, within the limits of one request.
   ChangeBatch unsent({int maxCount = 10000, int maxBytes = 900 * 1024}) {
     final ids = <int>[];
     final changes = <Map<String, Object?>>[];
     var bytes = 0;
-    // Provisional ids mean nothing to the server.
-    for (final row in _db.select(
-      "SELECT * FROM change WHERE item_id IS NULL OR item_id NOT LIKE 'file:%' ORDER BY id LIMIT ?",
-      [maxCount + 1],
-    )) {
+    for (final row in _db.select('SELECT * FROM change WHERE $_sendable ORDER BY id LIMIT ?', [maxCount + 1])) {
       final change = {
         'type': row['type'],
         'at': row['at'],
@@ -400,8 +447,10 @@ SELECT * FROM item WHERE id IN (
 
   /// Stores one answer to a request that carried the changes [sent]. Those are
   /// finished, also the ones the server ignored. Changes made meanwhile have
-  /// other numbers and stay.
-  void apply(Map<String, dynamic> answer, {required List<int> sent, required int clockOffset}) {
+  /// other numbers and stay. Returns whether an item in the answer made older
+  /// changes ready to send.
+  bool apply(Map<String, dynamic> answer, {required List<int> sent, required int clockOffset}) {
+    var moved = false;
     _transaction(() {
       final delete = _db.prepare('DELETE FROM change WHERE id=?');
       try {
@@ -414,7 +463,7 @@ SELECT * FROM item WHERE id IN (
       for (final json in answer['items'] as List) {
         final item = WatchItem.fromJson(json as Map<String, dynamic>);
         final file = item.file;
-        if (file != null) _adopt(file.fileId, item.itemId, item.place!);
+        if (file != null) moved |= _adopt(file.fileId, item.itemId, item.place!);
         _db.execute('INSERT OR REPLACE INTO item VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)', [
           item.itemId,
           item.name,
@@ -445,5 +494,6 @@ SELECT * FROM item WHERE id IN (
       _setMeta('clockOffset', clockOffset);
     });
     notifyListeners();
+    return moved;
   }
 }

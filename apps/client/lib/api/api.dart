@@ -161,7 +161,7 @@ class Api {
     try {
       final token = await accessToken().timeout(timeout);
       var response = await send(token);
-      if (response.statusCode == 401) response = await send(await accessTokenAfterRejection(token));
+      if (response.statusCode == 401) response = await send(await accessTokenAfterRejection(token).timeout(timeout));
       return _decode(response);
     } finally {
       timer.cancel();
