@@ -61,6 +61,16 @@ class WatchStore extends ChangeNotifier {
   factory WatchStore.inMemory() => WatchStore._(sqlite3.openInMemory());
 
   static final _open = <String, WatchStore>{};
+
+  /// Windows cannot delete a file that is open.
+  @visibleForTesting
+  static void closeAll() {
+    for (final store in _open.values) {
+      store._db.close();
+    }
+    _open.clear();
+  }
+
   static const _version = 1;
 
   /// `item`: as the server sent it, or a stand-in for one it has not sent yet.
