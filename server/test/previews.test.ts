@@ -241,10 +241,18 @@ test("other videos have an image every 5 s", async () => {
   const hevc = await phone.until("hevc.mkv");
   assert.equal(hevc.images!.count, 6);
   matches(await phone.times(hevc), 5);
-  // ffmpeg cannot decode the keyframes of this one alone.
   const open = await phone.until("open.mkv");
-  assert.equal(open.images, null);
-  assert.equal(open.loudness!.length, 1);
+  assert.equal(open.images!.count, 16);
+  matches(await phone.times(open), 5);
+  await app.close();
+
+  // In recordings only keyframes are decoded, which does not work for this one.
+  config.roots[0]!.kind = "stream";
+  await rm(config.dataDirectory, { recursive: true });
+  await start();
+  const other = await (await device()).until("open.mkv");
+  assert.equal(other.images, null);
+  assert.equal(other.loudness!.length, 1);
 });
 
 test("every audio track has its loudness", async () => {

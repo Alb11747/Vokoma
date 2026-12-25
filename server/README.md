@@ -145,6 +145,21 @@ Settings, all optional, under `copies` in the configuration:
 
 Copies are in `copies/` in the data directory. Leave them out of backups.
 
+## Previews and loudness
+
+`POST /api/files/{id}/previews` returns images for the seek bar and the loudness of the audio tracks, or how far the server is with them. The first request puts the file into a queue. `/api/previews/{id}/content` holds the images: JPEG sheets one after the other, of which the app loads single ones with a Range header. The exact shape is in `contracts/openapi.json`.
+
+ffmpeg reads the whole file once, at the lowest CPU and disk priority, and decodes the sound and only a few pictures per interval. A 6-hour recording takes about 6 to 10 minutes. One file is read at a time, beside a smaller copy if one is being made. No graphics chip is needed. `ionice` must be on PATH, like `nice` and `setpriv`. A file that changed in the last 5 minutes waits, because it may still be recorded. A file that fails is tried again after a week or when it has changed. If ffmpeg hangs so that it cannot be ended, no more previews are made until a restart; everything else goes on.
+
+Settings, both optional, under `previews` in the configuration:
+
+| Setting      | Default | Meaning                                                                             |
+| ------------ | ------- | ----------------------------------------------------------------------------------- |
+| `maxTotalGB` | 10      | Space for all images, about 20 MB for 6 hours. The longest unused are deleted first |
+| `minFreeGB`  | 20      | No previews are made with less space free on the drive of the data directory        |
+
+Images are in `previews/` in the data directory. They are made again when they are missing, so leave them out of backups.
+
 ## Published images and manual updates
 
 The release workflow publishes `ghcr.io/alb11747/vokoma-server:nightly`, immutable

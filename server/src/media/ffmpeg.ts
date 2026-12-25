@@ -282,6 +282,16 @@ export const sheet = { width: 320, height: 180, columns: 5, rows: 5 };
 const maxSheets = 1000;
 
 /**
+ * What the decoder may leave out. Recordings and AV1 have regular keyframes,
+ * which are enough. Other H.264 and HEVC often has open groups of pictures, and
+ * from their keyframes alone ffmpeg gets the order wrong and loses some. There
+ * only pictures are left out that no others need, which costs about the same,
+ * because such files are mostly made of them.
+ */
+export const neededPictures = (codec: string, stream: boolean) =>
+  !stream && ["h264", "hevc"].includes(codec) ? "bidir" : "nokey";
+
+/**
  * Arguments that read file descriptor 3 once and write preview images to
  * `target`, one every `interval` seconds, and the loudness of the audio tracks
  * to the log. One pass costs less than a seek for every image, and measuring
@@ -289,6 +299,8 @@ const maxSheets = 1000;
  */
 export const previewArguments = (
   videoIndex: number | null,
+  /** `nokey` or `bidir`, see `neededPictures`. */
+  skip: string,
   audioIndexes: number[],
   interval: number,
   target: string,
@@ -296,11 +308,11 @@ export const previewArguments = (
   ...["-hide_banner", "-nostdin", "-y", "-loglevel", "verbose", "-nostats"],
   // The time line of the app and of smaller copies; see `copyArguments`.
   ...["-copyts", "-start_at_zero"],
-  // Decode keyframes only. A recording that changes its picture size must not
-  // start the filters again, which would count the images from 0.
+  // A recording that changes its picture size must not start the filters
+  // again, which would count the images from 0.
   ...(videoIndex === null
     ? []
-    : ["-skip_frame:v", "nokey", "-reinit_filter:v", "0"]),
+    : ["-skip_frame:v", skip, "-reinit_filter:v", "0"]),
   ...["-threads", "1"],
   ...["-format_whitelist", "matroska,webm,mov,avi,mpegts"],
   ...["-protocol_whitelist", "file,pipe", "-i", "/proc/self/fd/3"],
@@ -308,7 +320,7 @@ export const previewArguments = (
     ? []
     : [
         ...["-map", `0:${videoIndex}`, "-vf"],
-        // Image n is the last keyframe before the middle of its interval. A
+        // Image n is the last picture before the middle of its interval. A
         // break in the time stamps repeats the image before it. Every picture
         // is stretched to one size; the app knows the real shape.
         [
@@ -325,11 +337,11 @@ export const previewArguments = (
   ]),
 ];
 
-/** Decoded keyframes and images made of them, from ffmpeg's log. */
+/** Decoded pictures and images made of them, from ffmpeg's log. */
 export function imageCount(log: string) {
   // A trial run without pictures is reported first.
   const last = [...log.matchAll(/(\d+) frames in, (\d+) frames out/g)].at(-1);
-  return { keyframes: Number(last?.[1] ?? 0), images: Number(last?.[2] ?? 0) };
+  return { pictures: Number(last?.[1] ?? 0), images: Number(last?.[2] ?? 0) };
 }
 
 /** Integrated loudness of an audio track in LUFS, null for silence. */
