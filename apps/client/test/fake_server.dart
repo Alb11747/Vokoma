@@ -4,6 +4,7 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:vokoma/api/token_store.dart';
+import 'package:vokoma/sync/watch_state.dart';
 
 /// A small in-process stand-in for the M0 server API (docs/milestones/M0.md),
 /// enough to exercise the client: login, rotating refresh tokens, listings
@@ -37,6 +38,36 @@ class FakeServer {
 
   /// Every request: method, full URI, Authorization and Accept-Encoding.
   final requests = <({String method, Uri uri, String? auth, String? acceptEncoding})>[];
+
+  /// Every sync request that arrived, with its body.
+  final syncRequests = <Map<String, dynamic>>[];
+
+  /// Answers sync requests with this status instead, like an older server
+  /// (404) or a broken one.
+  int? syncError;
+
+  /// Runs after a sync request was used and before it is answered.
+  Future<void> Function()? beforeSyncAnswer;
+
+  /// The server's clock.
+  int Function() clock = () => DateTime.now().millisecondsSinceEpoch;
+
+  int syncPageSize = 200;
+
+  /// State by item, with the change number. Like the real server, an item is
+  /// sent complete, and only once it has state.
+  final items = <String, ({int seq, WatchItem item})>{};
+  final trackPrefs = <({int seq, Map<String, Object?> pref})>[];
+  int _seq = 0;
+
+  void put(WatchItem item) => items[item.itemId] = (seq: ++_seq, item: item);
+
+  static WatchItem newItem(String id, {String kind = 'anime'}) => WatchItem(
+    itemId: id,
+    name: 'Video $id',
+    place: MediaPlace('r1', 'Season 1', kind: kind),
+    durationMs: 1440000,
+  );
 
   /// Bodies of benchmark uploads received.
   final benchmarkUploads = <Map<String, dynamic>>[];
@@ -133,10 +164,26 @@ class FakeServer {
         'path': folder,
         'entries': [
           {'name': 'Season 1', 'type': 'folder'},
-          {'name': 'a.mkv', 'type': 'file', 'fileId': 'f1', 'sizeBytes': content.length, 'durationMs': 1440000},
-          {'name': 'b.ts', 'type': 'file', 'fileId': 'f2', 'sizeBytes': 10},
+          {
+            'name': 'a.mkv',
+            'type': 'file',
+            'fileId': 'f1',
+            'itemId': 'i1',
+            'sizeBytes': content.length,
+            'durationMs': 1440000,
+          },
+          {'name': 'b.ts', 'type': 'file', 'fileId': 'f2', 'itemId': 'i2', 'sizeBytes': 10},
         ],
       });
+    }
+
+    if (path == '/api/sync' && request.method == 'POST') {
+      final body = await _body(request);
+      syncRequests.add(body);
+      if (syncError case final status?) return _error(res, status, 'fake');
+      final answer = _sync(body);
+      await beforeSyncAnswer?.call();
+      return _json(res, 200, answer);
     }
 
     if (path == '/api/files/f1/content') return _content(request);
@@ -148,6 +195,75 @@ class FakeServer {
 
     return _error(res, 404, 'not_found');
   }
+
+  Map<String, Object?> _sync(Map<String, dynamic> body) {
+    final offset = clock() - (body['deviceTime'] as int);
+    final ignored = <Map<String, Object?>>[];
+    for (final (index, change) in (body['changes'] as List).cast<Map<String, dynamic>>().indexed) {
+      final at = change['at'] as int;
+      if (change['type'] == 'trackPref') {
+        trackPrefs.add((
+          seq: ++_seq,
+          pref: {'rootId': change['rootId'], 'folder': change['folder'], 'at': at + offset, 'choice': change['choice']},
+        ));
+        continue;
+      }
+      final id = change['itemId'] as String;
+      if (id.startsWith('unknown')) {
+        ignored.add({'index': index, 'reason': 'unknown_item'});
+        continue;
+      }
+      final Change parsed = switch (change['type']) {
+        'position' => PositionChange(at, change['positionMs'] as int, change['durationMs'] as int?),
+        'range' => RangeChange(
+          at,
+          RangeKind.values.byName(change['kind'] as String),
+          change['startMs'] as int,
+          change['endMs'] as int,
+        ),
+        'markWatched' => MarkChange(at, watched: true),
+        'markUnwatched' => MarkChange(at, watched: false),
+        final type => throw StateError('$type'),
+      };
+      put(applyChanges(items[id]?.item ?? newItem(id), [parsed], clockOffset: offset));
+    }
+    final since = body['since'] as int;
+    final rows = [
+      for (final i in items.values)
+        if (i.seq > since) (seq: i.seq, item: i.item, pref: null),
+      for (final p in trackPrefs)
+        if (p.seq > since) (seq: p.seq, item: null, pref: p.pref),
+    ]..sort((a, b) => a.seq.compareTo(b.seq));
+    final page = rows.take(syncPageSize).toList();
+    return {
+      'serverTime': clock(),
+      'cursor': page.isEmpty ? since : page.last.seq,
+      'more': rows.length > page.length,
+      'items': [
+        for (final row in page)
+          if (row.item case final item?) itemJson(item),
+      ],
+      'trackPrefs': [for (final row in page) ?row.pref],
+      'ignored': ignored,
+    };
+  }
+
+  static Map<String, Object?> itemJson(WatchItem item) => {
+    'itemId': item.itemId,
+    'name': item.name,
+    'rootId': item.place!.rootId,
+    'folder': item.place!.folder,
+    'kind': item.place!.kind,
+    'file': item.file == null
+        ? null
+        : {'fileId': item.file!.fileId, 'name': item.file!.name, 'sizeBytes': item.file!.sizeBytes},
+    'durationMs': item.durationMs,
+    'position': item.position == null ? null : {'positionMs': item.position!.ms, 'at': item.position!.at},
+    'watched': item.watched,
+    'markedWatchedAt': item.markedWatchedAt,
+    'markedUnwatchedAt': item.markedUnwatchedAt,
+    'ranges': [for (final r in item.ranges) r.toJson()],
+  };
 
   Future<void> _content(HttpRequest request) async {
     final res = request.response;

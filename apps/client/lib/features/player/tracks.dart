@@ -25,10 +25,32 @@ class SubtitleChoice {
 
 /// The user's own choices for one folder. Empty until a track is changed.
 class TrackPreference {
+  TrackPreference();
+
+  /// The form the server stores (`trackPref` in contracts/openapi.json).
+  factory TrackPreference.fromJson(Map<String, dynamic> json) {
+    final result = TrackPreference()..audioLanguage = json['audioLanguage'] as String?;
+    (json['subtitles'] as Map<String, dynamic>).forEach((audio, choice) {
+      result.subtitles[audio] = SubtitleChoice(
+        SubtitleKind.values.byName(choice['kind'] as String),
+        language: choice['language'] as String?,
+      );
+    });
+    return result;
+  }
+
   String? audioLanguage;
 
-  /// The subtitle choice for each audio language.
+  /// The subtitle choice for each audio language; '' is an unknown one.
   final subtitles = <String, SubtitleChoice>{};
+
+  Map<String, Object?> toJson() => {
+    'audioLanguage': audioLanguage,
+    'subtitles': {
+      for (final MapEntry(key: audio, value: choice) in subtitles.entries)
+        audio: {'kind': choice.kind.name, 'language': choice.language},
+    },
+  };
 }
 
 /// Remembered choices by folder. For now they live as long as the app runs;
