@@ -149,6 +149,14 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     bool outdated() => !mounted || opening != _opening;
     _pending = (position: position, play: play);
     try {
+      if (widget.localFile == null) {
+        // Cached by the server; see "Durations" in the README.
+        unawaited(
+          widget.api
+              .readMetadata(widget.file.fileId)
+              .catchError((Object error) => debugPrint('Could not read the metadata: ${error.runtimeType}')),
+        );
+      }
       var uri = widget.localFile;
       var headers = const <String, String>{};
       if (uri == null) {

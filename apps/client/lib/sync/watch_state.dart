@@ -118,10 +118,11 @@ class WatchItem {
 
   /// Whether the video was left at its very end: in the last 2%, at most a
   /// minute. It then starts from the beginning and is nothing to continue.
+  /// A position far beyond the end means that the duration is wrong.
   bool get finished {
     final position = this.position, duration = durationMs;
     if (position == null || duration == null) return false;
-    return duration - position.ms <= min(60000, duration * 0.02);
+    return (duration - position.ms).abs() <= min(60000, duration * 0.02);
   }
 
   /// Whether to offer going on with it.
