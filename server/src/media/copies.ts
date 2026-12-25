@@ -1,5 +1,4 @@
 import { randomUUID } from "node:crypto";
-import type { ChildProcess } from "node:child_process";
 import type { FastifyBaseLogger } from "fastify";
 import {
   access,
@@ -23,8 +22,10 @@ import {
   difference,
   edges,
   intelEncoder,
+  patience,
   pictures,
   spawnFfmpeg,
+  squeezed,
   works,
   type Encoder,
 } from "./ffmpeg.js";
@@ -71,7 +72,8 @@ type Job = {
 };
 type Running = {
   id: string;
-  child?: ChildProcess;
+  /** Ends ffmpeg. */
+  kill?: () => void;
   startedAt: number;
   progress: number;
   /** The job was deleted or the server stops: the result is not wanted. */
@@ -201,10 +203,14 @@ export class Copies {
     const { metadata, handle, source } = await this.read(fileId);
     await handle.close();
     const kind = this.files.kindOf(fileId);
-    if (
-      !this.files.offersCopies ||
-      smallerCopyBytes(kind, metadata.sizeBytes, metadata) === null
-    )
+    // Not the same as a file that cannot be copied: this can change.
+    if (!this.files.offersCopies)
+      throw new HttpError(
+        503,
+        "copies_unavailable",
+        "The server cannot make smaller copies now",
+      );
+    if (smallerCopyBytes(kind, metadata.sizeBytes, metadata) === null)
       throw new HttpError(
         409,
         "copy_not_offered",
@@ -245,11 +251,13 @@ export class Copies {
         : 0,
       waitingFor: !waits
         ? null
-        : this.recording.has(id)
-          ? "recording"
-          : this.running
-            ? null
-            : this.waiting,
+        : !this.files.offersCopies
+          ? "encoder"
+          : this.recording.has(id)
+            ? "recording"
+            : this.running
+              ? null
+              : this.waiting,
       progress: running?.progress ?? null,
       // The first seconds say little about the speed.
       remainingSeconds:
@@ -277,7 +285,15 @@ export class Copies {
   async content(deviceId: string, id: string): Promise<FileHandle> {
     if (this.find(deviceId, id).state !== "ready")
       throw new HttpError(404, "not_found", "Copy not ready");
-    return open(this.file(id));
+    try {
+      return await open(this.file(id));
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      // Someone made space by hand. The device asks for a new copy after a 404.
+      this.log.warn({ copyId: id }, "The file of a smaller copy is gone");
+      await this.delete(id);
+      throw new HttpError(404, "not_found", "Copy not found");
+    }
   }
 
   private file(id: string, extension = "mkv") {
@@ -292,7 +308,7 @@ export class Copies {
   private stop() {
     if (!this.running) return;
     this.running.dropped = true;
-    this.running.child?.kill("SIGKILL");
+    this.running.kill?.();
   }
   /** Deletes what nobody needs any more. */
   async sweep() {
@@ -355,7 +371,7 @@ export class Copies {
         continue;
       }
       this.waiting =
-        disk.bavail * disk.bsize < minFreeGB * GB
+        disk.bavail * disk.bsize - size < minFreeGB * GB
           ? "disk"
           : used + size > maxTotalGB * GB
             ? "copies"
@@ -390,7 +406,11 @@ export class Copies {
     this.statements.start.run(job.id);
     const part = this.file(job.id, "part");
     try {
-      const { size, source } = await this.encode(job, running, part);
+      const { size, source, missing, backward } = await this.encode(
+        job,
+        running,
+        part,
+      );
       if (running.dropped) return await rm(part, { force: true });
       await rename(part, this.file(job.id));
       this.statements.finish.run(
@@ -402,7 +422,13 @@ export class Copies {
         job.id,
       );
       this.log.info(
-        { copyId: job.id, size, ms: Date.now() - running.startedAt },
+        {
+          copyId: job.id,
+          size,
+          missingPictures: missing,
+          misplacedPackets: backward,
+          ms: Date.now() - running.startedAt,
+        },
         "Made a smaller copy",
       );
       // Withdrawn during the rename.
@@ -419,25 +445,31 @@ export class Copies {
     try {
       const { video } = metadata;
       if (!video) throw new Error("No video");
-      if (running.dropped) return { size: 0, source };
+      const nothing = { size: 0, source, missing: 0, backward: 0 };
+      if (running.dropped) return nothing;
       const child = spawnFfmpeg(
-        copyArguments(this.encoder, video.index, part),
+        copyArguments(this.encoder, video.index, part, metadata.sizeBytes),
         handle,
       );
-      running.child = child;
       let report = "";
+      let line = "";
+      let backward = 0;
       child.stderr!.setEncoding("utf8").on("data", (text: string) => {
         report = (report + text).slice(-64 * 1024);
+        // The report is only the end of the log; this counts all of it.
+        const lines = (line + text).split("\n");
+        line = lines.pop()!;
+        for (const one of lines) if (squeezed.test(one)) backward++;
       });
       // A dead disk or graphics chip would otherwise block the queue forever.
       let moved = Date.now();
       let frames = "";
       let stuck = false;
       const watch = setInterval(() => {
-        if (Date.now() - moved < 10 * minute) return;
+        if (stuck || Date.now() - moved < patience.stalled) return;
         stuck = true;
-        child.kill("SIGKILL");
-      }, minute);
+        running.kill!();
+      }, patience.stalled / 10);
       child.stdout!.setEncoding("utf8").on("data", (text: string) => {
         const written = /frame=\s*(\d+)/.exec(text)?.[1];
         if (written && written !== frames) {
@@ -448,11 +480,28 @@ export class Copies {
         if (done > 0 && metadata.durationMs)
           running.progress = Math.min(done / metadata.durationMs, 0.999);
       });
+      let grace: NodeJS.Timeout | undefined;
       const code = await new Promise<number | null>((resolve, reject) => {
         child.on("error", reject);
         child.on("close", resolve);
-      }).finally(() => clearInterval(watch));
-      if (running.dropped) return { size: 0, source };
+        running.kill = () => {
+          child.kill("SIGKILL");
+          // A process that hangs in the driver of the chip cannot be ended.
+          // Another one beside it would hang too.
+          grace ??= setTimeout(() => {
+            this.files.offersCopies = false;
+            this.log.error(
+              { copyId: job.id },
+              "ffmpeg cannot be ended. No more smaller copies until a restart",
+            );
+            reject(new Error("ffmpeg cannot be ended"));
+          }, patience.killed);
+        };
+      }).finally(() => {
+        clearInterval(watch);
+        clearTimeout(grace);
+      });
+      if (running.dropped) return nothing;
       if (code !== 0) {
         // ffmpeg knows neither the name nor the path of the original.
         this.log.error({ code, stuck, report: report.slice(-3000) }, "ffmpeg");
@@ -460,10 +509,12 @@ export class Copies {
       }
       const copy = await open(part, "r+");
       try {
+        const counted = pictures(report);
         const wrong = difference(
           await edges(handle, video.index),
           await edges(copy, 0),
-          pictures(report),
+          counted,
+          backward,
         );
         if (wrong) {
           this.log.error({ wrong, copyId: job.id }, "Copy differs");
@@ -476,7 +527,9 @@ export class Copies {
         await now.handle.close();
         if (now.source !== source)
           throw new CopyError("The recording changed while the copy was made.");
-        return { size: (await copy.stat()).size, source };
+        const { size } = await copy.stat();
+        const missing = counted!.original - counted!.copy;
+        return { size, source, missing, backward };
       } finally {
         await copy.close();
       }

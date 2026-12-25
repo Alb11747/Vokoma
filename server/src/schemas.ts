@@ -66,10 +66,10 @@ export const copySchema = z.object({
   state: z.enum(["queued", "running", "ready", "failed"]),
   ahead: z.number().int().describe("Copies made before this one starts."),
   waitingFor: z
-    .enum(["recording", "copies", "disk"])
+    .enum(["recording", "copies", "disk", "encoder"])
     .nullable()
     .describe(
-      "Why a queued copy cannot start: the recording is still being written, the space for copies is used up, or the server's disk is too full.",
+      "Why a queued copy cannot start: the recording is still being written, the space for copies is used up, the server's disk is too full, or the server cannot encode now.",
     ),
   progress: z.number().nullable().describe("From 0 to 1 while running."),
   remainingSeconds: z.number().int().nullable(),

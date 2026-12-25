@@ -145,6 +145,7 @@ void main() {
     expect(text({...running, 'remainingSeconds': 9000}), endsWith('about 2.5 h left'));
     expect(text({...running, 'remainingSeconds': null}), 'Preparing on the server');
     expect(text({'state': 'queued', 'ahead': 2, 'waitingFor': null}), 'Waiting for 2 other copies on the server');
+    expect(text({'state': 'queued', 'ahead': 0, 'waitingFor': 'encoder'}), contains('cannot make smaller copies'));
     expect(text({'state': 'queued', 'ahead': 0, 'waitingFor': 'disk'}), contains('space on its disk'));
   });
 

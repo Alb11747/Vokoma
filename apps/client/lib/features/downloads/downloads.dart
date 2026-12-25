@@ -58,6 +58,7 @@ String describePreparation(Json row, {required bool wifiOnly, DateTime? now}) {
     {'state': 'running'} => 'Preparing on the server',
     {'waitingFor': 'recording'} => 'The server waits until the recording is finished',
     {'waitingFor': 'copies'} => 'The server waits for space; other copies must be downloaded first',
+    {'waitingFor': 'encoder'} => 'The server cannot make smaller copies now. It is asked again.',
     {'waitingFor': 'disk'} => 'The server waits for space on its disk',
     {'state': 'queued', 'ahead': final int ahead} when ahead > 0 =>
       ahead == 1 ? 'Waiting for another copy on the server' : 'Waiting for $ahead other copies on the server',

@@ -2518,7 +2518,7 @@
     },
     "/api/files/{fileId}/copy": {
       "post": {
-        "description": "Asks for a smaller copy for this device, or joins one that is being made. Asking again is safe. 409 `copy_not_offered` if none can be made of this file.",
+        "description": "Asks for a smaller copy for this device, or joins one that is being made. Asking again is safe. 409 `copy_not_offered` if none can be made of this file, 503 `copies_unavailable` if the server cannot make any now.",
         "parameters": [
           {
             "schema": {
@@ -2557,12 +2557,13 @@
                     },
                     "waitingFor": {
                       "nullable": true,
-                      "description": "Why a queued copy cannot start: the recording is still being written, the space for copies is used up, or the server's disk is too full.",
+                      "description": "Why a queued copy cannot start: the recording is still being written, the space for copies is used up, the server's disk is too full, or the server cannot encode now.",
                       "type": "string",
                       "enum": [
                         "recording",
                         "copies",
-                        "disk"
+                        "disk",
+                        "encoder"
                       ]
                     },
                     "progress": {
@@ -2857,6 +2858,38 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Default Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "object",
+                      "properties": {
+                        "code": {
+                          "type": "string"
+                        },
+                        "message": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "code",
+                        "message"
+                      ],
+                      "additionalProperties": false
+                    }
+                  },
+                  "required": [
+                    "error"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
           }
         }
       }
@@ -2902,12 +2935,13 @@
                     },
                     "waitingFor": {
                       "nullable": true,
-                      "description": "Why a queued copy cannot start: the recording is still being written, the space for copies is used up, or the server's disk is too full.",
+                      "description": "Why a queued copy cannot start: the recording is still being written, the space for copies is used up, the server's disk is too full, or the server cannot encode now.",
                       "type": "string",
                       "enum": [
                         "recording",
                         "copies",
-                        "disk"
+                        "disk",
+                        "encoder"
                       ]
                     },
                     "progress": {

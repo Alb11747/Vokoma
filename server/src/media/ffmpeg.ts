@@ -36,11 +36,22 @@ export function intelEncoder({ device, quality }: Config["copies"]): Encoder {
   return { device, init, input, output };
 }
 
-/** Arguments that copy file descriptor 3 to `target`. */
+/** How long to wait, in milliseconds. Changed only by tests. */
+export const patience = {
+  /** For the encoder to prove that it works. */
+  trial: 20_000,
+  /** For the next picture. */
+  stalled: 10 * 60_000,
+  /** For ffmpeg to end after it was killed. */
+  killed: 10_000,
+};
+
+/** Arguments that copy file descriptor 3 to `target`, at most `limit` bytes. */
 export const copyArguments = (
   encoder: Encoder,
   videoIndex: number,
   target: string,
+  limit: number,
 ) => [
   ...["-hide_banner", "-nostdin", "-y"],
   // Reports the numbers of pictures at the end, which `pictures` reads.
@@ -55,10 +66,13 @@ export const copyArguments = (
   // The sound must be in the same run: with the picture alone, time would
   // start at the first picture instead of the start of the file.
   ...["-map", `0:${videoIndex}`, "-map", "0:a?", "-c:a", "copy"],
-  // Exact times of the pictures, not rounded to the frame rate.
+  // Exact times of the pictures, not rounded to the frame rate. Newer versions
+  // of ffmpeg than the one pinned in the Dockerfile want `demux` for `-1`.
   ...["-fps_mode", "passthrough", "-enc_time_base", "-1"],
   ...encoder.output,
-  ...["-f", "matroska", target],
+  // A copy larger than its original is no use, and must not fill the disk. One
+  // that was cut off has the wrong end, so it does not pass the check.
+  ...["-fs", String(limit), "-f", "matroska", target],
 ];
 
 /**
@@ -81,17 +95,32 @@ export async function works(encoder: Encoder): Promise<string | null> {
     ...["-f", "lavfi", "-i", "color=size=640x360:rate=30:duration=0.2"],
     ...["-vf", "format=nv12", ...encoder.output, "-f", "null", "-"],
   ]);
-  const timer = setTimeout(() => child.kill("SIGKILL"), 20_000);
+  let timer: NodeJS.Timeout | undefined;
   let text = "";
   child.stdout!.resume();
   child.stderr!.on("data", (chunk) => (text += chunk));
-  return new Promise((resolve) => {
+  return new Promise<string | null>((resolve) => {
+    // A process that hangs in the driver of the chip cannot be killed, and the
+    // server must start without it.
+    timer = setTimeout(() => {
+      child.kill("SIGKILL");
+      resolve("The encoder did not answer");
+    }, patience.trial);
     child.on("error", (error) => resolve(error.message));
     child.on("close", (code) =>
       resolve(code === 0 ? null : text.slice(-2000) || `Exit code ${code}`),
     );
-  }).finally(() => clearTimeout(timer)) as Promise<string | null>;
+  }).finally(() => clearTimeout(timer));
 }
+
+/**
+ * What ffmpeg logs for every packet whose time is before that of the last one.
+ * Matroska cannot store that, so a part of the recording is squeezed into
+ * nothing, while the number of pictures and both ends stay right.
+ */
+export const squeezed = /Non-monoton(ic|ous) DTS/;
+/** About a second of picture and sound, for damaged places in a recording. */
+const allowedSqueezed = 100;
 
 /** Pictures in the original and in the copy, from ffmpeg's closing report. */
 export function pictures(log: string) {
@@ -172,7 +201,11 @@ export function difference(
   original: Edges,
   copy: Edges,
   counted: ReturnType<typeof pictures>,
+  /** Lines that match `squeezed`. */
+  backward: number,
 ): string | null {
+  if (backward > allowedSqueezed)
+    return `The time stamps jump back; ${backward} packets lost their place`;
   if (!counted) return "ffmpeg did not report the number of pictures";
   // Damaged places in a recording hold packets that give no picture.
   const allowed = 60 + counted.original / 1000;

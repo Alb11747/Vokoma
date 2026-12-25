@@ -54,7 +54,7 @@ class DownloadJob : JobService() {
                 val asked = mutableSetOf<JSONObject>()
                 while (running === params) {
                     // Ask once in each run; CopyCheck starts the next one.
-                    talk(params, queue, copies, asked)
+                    copies.talk(queue, asked, Downloads) { guard(params, queue, it) }
                     val row = synchronized(Downloads) {
                         if (!Downloads.isCurrent(queue)) null else queue.claim()
                     } ?: break
@@ -142,20 +142,6 @@ class DownloadJob : JobService() {
     private fun connect(params: JobParameters, queue: DownloadQueue, url: URL): HttpURLConnection {
         guard(params, queue) { if (!eligible(params, queue)) throw Stopped() }
         return (network(params) ?: throw Stopped()).openConnection(url) as HttpURLConnection
-    }
-
-    private fun talk(params: JobParameters, queue: DownloadQueue, copies: Copies, asked: MutableSet<JSONObject>) {
-        while (true) {
-            val report = synchronized(Downloads) { queue.report() } ?: break
-            if (!copies.tell(report)) break
-            guard(params, queue) { queue.reported(report) }
-        }
-        for (row in synchronized(Downloads) { queue.toPrepare() }) {
-            if (asked.none { it === row }) {
-                asked.add(row)
-                copies.ask(row, queue) { guard(params, queue, it) }
-            }
-        }
     }
 
     private fun download(params: JobParameters, queue: DownloadQueue, row: JSONObject, server: String, device: String) {

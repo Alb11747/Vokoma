@@ -316,9 +316,14 @@ export async function buildApp(
       preHandler: secured,
       schema: {
         description:
-          "Asks for a smaller copy for this device, or joins one that is being made. Asking again is safe. 409 `copy_not_offered` if none can be made of this file.",
+          "Asks for a smaller copy for this device, or joins one that is being made. Asking again is safe. 409 `copy_not_offered` if none can be made of this file, 503 `copies_unavailable` if the server cannot make any now.",
         params: z.object({ fileId: z.string() }),
-        response: { 200: copySchema, ...errors, 409: errorSchema },
+        response: {
+          200: copySchema,
+          ...errors,
+          409: errorSchema,
+          503: errorSchema,
+        },
       },
     },
     async (req) => copies.request(req.deviceId, req.params.fileId),
@@ -436,6 +441,10 @@ export async function buildApp(
     async (req) => sync.run(req.deviceId, req.receivedAt, req.body),
   );
   await app.ready();
-  if (!options.contractOnly) await copies.start();
+  if (!options.contractOnly)
+    // Everything else must work without them.
+    await copies
+      .start()
+      .catch((err) => app.log.error({ err }, "Smaller copies are not offered"));
   return app;
 }

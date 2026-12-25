@@ -87,13 +87,15 @@ Recent recordings have about 8.4 Mbit/s, so a 6-hour stream is about 23 GB. The 
 
 - For streams, the download button offers "Original" and "Smaller copy". Smaller is the default, and the choice is remembered, also for automatic downloads. Only H.264 files are offered as smaller copies: the others in the library are AV1 or HEVC and small already. The format comes from the content, because some `.ts` files are really MP4.
 - The server makes an HEVC copy with the Intel graphics chip at a fixed quality and copies the sound. Size and frame rate stay as they are. For 6 hours this gives 4 to 7 GB and takes about 3 hours. The measurements are in ARCHITECTURE.md, section 8.
-- Resume and chat use the same time line as the original. ffmpeg must be told to keep breaks in the time stamps (`-copyts -start_at_zero`); by default it silently removes them. About 2% of the recordings have large ones.
-- A finished copy is checked: ffmpeg's exit code, the number of pictures, and the first and last picture, which must be within 0.5 s of the original. Both are measured from the start of the file, because `.ts` files start at an arbitrary time. A full decode would take another half hour for 6 hours and is not done. If a copy cannot be made, the app says so and offers the original.
+- Resume and chat use the same time line as the original. ffmpeg must be told to keep breaks in the time stamps (`-copyts -start_at_zero`); by default it silently removes them. About 2% of the recordings have large ones. Time stamps that jump back cannot be kept in Matroska, so such a copy is refused. No recording with them was found.
+- A finished copy is checked: ffmpeg's exit code, the number of pictures, and the first and last picture, which must be within 0.5 s of the original. Both are measured from the start of the file, because `.ts` files start at an arbitrary time. A full decode would take another half hour for 6 hours and is not done. If a copy cannot be made, the app says so and offers the original. It never switches to the original by itself, because that is much larger.
 - Jobs are kept in a `job` table and survive a restart. An interrupted copy starts over. One copy is made at a time inside the existing server process, at the lowest CPU priority. Reading is not slowed down: encoding did not make other reads from the media disk slower.
 - The download queue on the phone has a "preparing" state. A periodic background job asks the server every 15 minutes, the shortest interval that Android allows, and starts the transfer when the copy is ready. Until then the budget counts an estimate, 30% of the original. The phone reports a finished transfer to the server.
 - Copies are on the system drive in the data folder, never on the media disk. The defaults are a limit of 60 GB and no new job with less than 100 GB free there. A copy is deleted 24 hours after the phone reports it complete, or after 7 days. All of these are server settings.
 - Originals are only read.
 - The server image contains ffmpeg with the Intel driver, and the container needs access to the graphics device. Without it the server works as before and offers no copies.
+- Known limit: the phone's check for finished copies can wait while its main download job is pending, for example during Android's delay after dropped connections.
+- Known limit: if the media disk is not mounted when the server looks for work, all queued copies fail and must be retried by hand.
 
 ## Part 4: thumbnails and loudness
 

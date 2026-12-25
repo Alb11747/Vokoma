@@ -8,6 +8,23 @@ import java.net.URL
 class Copies(private val server: String, private val connect: Connect, private val authorize: (String?) -> String) {
     private class Answer(val status: Int, val body: JSONObject?)
 
+    /** Reports what is waiting, then asks about every copy that is not in [asked]. [lock] guards [queue]. */
+    fun talk(queue: DownloadQueue, asked: MutableSet<JSONObject>, lock: Any, locked: (() -> Unit) -> Unit) {
+        while (true) {
+            val report = synchronized(lock) { queue.report() } ?: break
+            // Ask for nothing before the server knows this. A cancellation that
+            // arrives late would delete a new request for the same copy.
+            if (!tell(report)) return
+            locked { queue.reported(report) }
+        }
+        for (row in synchronized(lock) { queue.toPrepare() }) {
+            if (asked.none { it === row }) {
+                asked.add(row)
+                ask(row, queue, locked)
+            }
+        }
+    }
+
     /** Asks about [row] and passes the answer to [queue]. Throws only for a lost session or network. */
     fun ask(row: JSONObject, queue: DownloadQueue, locked: (() -> Unit) -> Unit) {
         val copyId = row.optString("copyId")
@@ -22,7 +39,8 @@ class Copies(private val server: String, private val connect: Connect, private v
         locked {
             when {
                 answer?.status == 200 -> queue.answered(row, answer.body!!, System.currentTimeMillis())
-                code == "copy_not_offered" -> queue.refused(row, null)
+                code == "copies_unavailable" -> queue.unavailable(row, System.currentTimeMillis())
+                code == "copy_not_offered" -> queue.refused(row, "No smaller copy can be made of this recording.")
                 answer?.status == 404 -> queue.refused(row, "This recording is no longer on the server.")
                 answer?.status == 422 -> queue.refused(row, "The server cannot read this recording.")
                 else -> queue.answered(row, null, System.currentTimeMillis())
