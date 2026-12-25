@@ -153,6 +153,11 @@ class Downloads extends ChangeNotifier {
     return all[file.fileId] ?? all[file.itemId];
   }
 
+  /// For a smaller copy or for preview images.
+  static bool _waitsForServer(Json row) =>
+      row['status'] == 'preparing' ||
+      row['previewsDone'] != true && ['queued', 'active', 'completed'].contains(row['status']);
+
   Future<void> start() async {
     await command('start');
     if (_disposed) return;
@@ -160,7 +165,7 @@ class Downloads extends ChangeNotifier {
       final visible = WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed;
       // Someone may be looking, so ask the server more often than the
       // background job does, which 'ask' wakes.
-      if (visible && ++_ticks % 30 == 0 && rows.any((e) => e['status'] == 'preparing')) {
+      if (visible && ++_ticks % 30 == 0 && rows.any(_waitsForServer)) {
         unawaited(command('ask'));
       } else if (rows.any((e) => ['queued', 'active', 'preparing'].contains(e['status']))) {
         unawaited(command('snapshot'));
