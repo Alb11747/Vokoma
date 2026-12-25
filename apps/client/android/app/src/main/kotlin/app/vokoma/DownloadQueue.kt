@@ -10,6 +10,9 @@ const val GB = 1000000000L
 fun allowed(wifiOnly: Boolean, wifi: Boolean, cellular: Boolean, unmetered: Boolean) =
     !wifiOnly || (wifi && !cellular && unmetered)
 
+// A row with "copy" is a smaller copy that the server makes first. Until it is
+// "ready", its size is an estimate and "server" is the server's last answer.
+//
 // Commands and worker checkpoints share one monitor. "Active" is a lease,
 // never durable state. After process death the next job finds queued work.
 class DownloadQueue(
@@ -22,20 +25,115 @@ class DownloadQueue(
     val wifi get() = data.optBoolean("wifi", true)
     private val budget get() = data.optLong("budget", 20) * GB
     private val items = data.optJSONArray("items") ?: JSONArray().also { data.put("items", it) }
+    // What the server has yet to hear about copies: saved here, or not wanted
+    // any more. It can be out of reach when that happens.
+    private val reports = data.optJSONArray("reports") ?: JSONArray().also { data.put("reports", it) }
     private val rows get() = (0 until items.length()).map { items.getJSONObject(it) }
     private val reserved get() = rows.sumOf { it.getLong("size") }
     private val location get() = if (data.optBoolean("sd")) card() else internal
     var active: JSONObject? = null
         private set
 
-    fun next() = rows.firstOrNull { it.getString("status") == "queued" }
+    fun next() = rows.firstOrNull { it.getString("status") == "queued" && !unprepared(it) }
+    private fun unprepared(row: JSONObject) = row.optBoolean("copy") && !row.optBoolean("ready")
+    fun toPrepare() = rows.filter { it.getString("status") == "queued" && unprepared(it) }
+    fun report(): JSONObject? = reports.optJSONObject(0)
+    fun reported(report: JSONObject) {
+        if (reports.optJSONObject(0) !== report) return
+        reports.remove(0)
+        persist(data.toString())
+    }
+    private fun tell(row: JSONObject, saved: Boolean) {
+        if (row.has("copyId")) reports.put(JSONObject().put("copyId", row.getString("copyId")).put("saved", saved))
+    }
+    /** Something the server must be asked or told, now or later. */
+    val waitsForServer get() = reports.length() > 0 || toPrepare().isNotEmpty()
+
     fun claim() = next()?.also { active = it }
     fun release(row: JSONObject) { if (active === row) active = null }
     fun finish(row: JSONObject, error: String? = null) {
         if (active !== row || !isCurrent(this)) return
         active = null
         row.put("status", if (error == null) "completed" else "failed").put("error", error)
+        if (error == null) tell(row, saved = true)
         persist(data.toString())
+    }
+
+    /** The server's answer about the copy of [row], or null if it could not be asked. */
+    fun answered(row: JSONObject, answer: JSONObject?, now: Long) {
+        if (!isCurrent(this)) return
+        // Cancelled, paused or exchanged for the original in the meantime.
+        if (rows.none { it === row } || row.getString("status") != "queued" || !unprepared(row)) {
+            if (answer != null && row.optString("copyId") != answer.getString("copyId")) {
+                tell(JSONObject().put("copyId", answer.getString("copyId")), saved = false)
+                persist(data.toString())
+            }
+            return
+        }
+        if (answer == null) {
+            row.put("unreachable", true)
+        } else {
+            row.remove("unreachable")
+            row.put("copyId", answer.getString("copyId")).put("server", answer).put("askedAt", now)
+            when (answer.getString("state")) {
+                "ready" -> {
+                    val size = answer.getLong("sizeBytes")
+                    val others = reserved - row.getLong("size")
+                    row.put("size", size)
+                    if (others + size > budget) {
+                        fail(row, "The smaller copy is ready, but does not fit your budget. Raise the budget, then retry.")
+                    } else {
+                        row.put("ready", true)
+                    }
+                }
+                "failed" -> {
+                    // A retry must ask for a new copy.
+                    row.remove("copyId")
+                    fail(row, answer.optString("error"))
+                }
+            }
+        }
+        persist(data.toString())
+    }
+
+    /** The server does not know the copy (any more). */
+    fun forgotten(row: JSONObject) {
+        row.remove("copyId")
+        row.remove("server")
+        row.put("ready", false)
+        persist(data.toString())
+    }
+
+    /** The server refused to make a copy, with an [error] or because there is no use in one. */
+    fun refused(row: JSONObject, error: String?) {
+        if (rows.none { it === row } || !unprepared(row)) return
+        try {
+            if (error != null) throw DownloadError(error)
+            if (!fitsAsOriginal(row)) throw DownloadError("No smaller copy can be made of this file, and the original does not fit your budget.")
+            useOriginal(row)
+        } catch (e: DownloadError) {
+            fail(row, e.message!!)
+        }
+        persist(data.toString())
+    }
+
+    private fun fail(row: JSONObject, error: String) = row.put("status", "failed").put("error", error)
+    private fun fitsAsOriginal(row: JSONObject) = reserved - row.getLong("size") + row.getLong("original") <= budget
+    private fun useOriginal(row: JSONObject) {
+        val dest = file(row)
+        delete(dest)
+        for (key in listOf("copy", "ready", "copyId", "server", "askedAt", "unreachable", "error")) row.remove(key)
+        row.put("size", row.getLong("original")).put("status", "queued")
+            .put("filename", dest.nameWithoutExtension + "." + extension(row))
+    }
+
+    private fun extension(row: JSONObject) = if (row.optBoolean("copy")) "mkv"
+        else row.getString("name").substringAfterLast('.').takeIf { it.matches(Regex("[A-Za-z0-9]+")) } ?: "media"
+
+    private fun delete(dest: File) {
+        for (f in listOf(dest, File("$dest.part"), File("$dest.etag"))) {
+            if (f.exists() && !f.delete()) throw DownloadError("Could not remove local copy")
+        }
     }
 
     fun file(row: JSONObject): File = availableFile(row) ?: throw DownloadError("Reinsert the original SD card")
@@ -49,7 +147,7 @@ class DownloadQueue(
     fun command(args: JSONObject): String {
         var skipped = 0
         when (args.getString("action")) {
-            "start", "snapshot" -> return snapshot()
+            "start", "ask", "snapshot" -> return snapshot()
             "wifi" -> {
                 data.put("wifi", args.getBoolean("value"))
                 active = null
@@ -66,6 +164,8 @@ class DownloadQueue(
             "count" -> data.put("count", args.getInt("value").coerceIn(1, 100))
             "folders" -> data.put("folders", args.getJSONObject("value"))
             "enqueue" -> {
+                // Also the choice for automatic downloads from now on.
+                if (args.has("smaller")) data.put("smaller", args.getBoolean("smaller"))
                 val dir = location ?: throw DownloadError("Insert SD card or select internal storage")
                 val files = args.getJSONArray("files")
                 val ids = rows.map { it.getString("id") }.toMutableSet()
@@ -73,14 +173,17 @@ class DownloadQueue(
                 for (i in 0 until files.length()) {
                     val row = files.getJSONObject(i)
                     if (!ids.add(row.getString("id"))) continue
+                    // Only what the server says it can make has an estimated size.
+                    if (data.optBoolean("smaller", true) && !row.isNull("copySize")) {
+                        row.put("copy", true).put("original", row.getLong("size")).put("size", row.getLong("copySize"))
+                    }
                     val size = row.getLong("size")
                     if (size !in 1..remaining) {
                         skipped++
                         continue
                     }
                     remaining -= size
-                    val ext = row.getString("name").substringAfterLast('.').takeIf { it.matches(Regex("[A-Za-z0-9]+")) } ?: "media"
-                    items.put(row.put("filename", "${UUID.randomUUID()}.$ext")
+                    items.put(row.put("filename", "${UUID.randomUUID()}.${extension(row)}")
                         .put("directory", dir.path).put("sd", data.optBoolean("sd")).put("status", "queued"))
                 }
             }
@@ -92,17 +195,24 @@ class DownloadQueue(
                     "remove" -> {
                         // An absent volume can only be forgotten. Never try
                         // to delete the same path on a replacement card.
-                        availableFile(row)?.let { dest ->
-                            for (f in listOf(dest, File("$dest.part"), File("$dest.etag"))) {
-                                if (f.exists() && !f.delete()) throw DownloadError("Could not remove local copy")
-                            }
-                        }
+                        availableFile(row)?.let(::delete)
                         items.remove(index)
+                        // A saved copy was reported when it was complete.
+                        if (row.getString("status") != "completed") tell(row, saved = false)
+                    }
+                    "original" -> {
+                        if (row.getString("status") == "completed" || !row.optBoolean("copy")) throw DownloadError("Already saved")
+                        if (!fitsAsOriginal(row)) throw DownloadError("The original does not fit your budget")
+                        val copy = JSONObject(row.toString())
+                        useOriginal(row)
+                        tell(copy, saved = false)
                     }
                     "pause", "resume" -> {
                         if (row.getString("status") != "completed") {
                             row.put("status", if (args.getString("action") == "pause") "paused" else "queued")
                             row.remove("error")
+                            // It can have been deleted on the server since.
+                            if (row.optBoolean("copy")) row.put("ready", false)
                         }
                     }
                     else -> throw DownloadError("Unknown download action")
@@ -125,6 +235,7 @@ class DownloadQueue(
                     copy.put("status", "completed").put("path", dest.path).put("bytes", dest.length())
                 } else {
                     if (active === row) copy.put("status", "active")
+                    if (row.getString("status") == "queued" && unprepared(row)) copy.put("status", "preparing")
                     if (row.getString("status") == "completed") copy.put("status", "missing")
                     copy.put("bytes", File("$dest.part").length())
                 }

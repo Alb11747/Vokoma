@@ -127,4 +127,135 @@ void main() {
     expect(actions, containsAllInOrder(['start', 'snapshot', 'pause', 'resume', 'remove']));
     await tester.pumpWidget(const SizedBox.shrink());
   });
+
+  test('the state of a smaller copy says what it waits for', () {
+    final asked = DateTime(2026, 1, 1, 12);
+    String text(Json? server, {int minutes = 0, bool wifi = true, bool unreachable = false}) => describePreparation(
+      {'server': server, if (server != null) 'askedAt': asked.millisecondsSinceEpoch, 'unreachable': unreachable},
+      wifiOnly: wifi,
+      now: asked.add(Duration(minutes: minutes)),
+    );
+    expect(text(null), 'Waiting for Wi-Fi to ask the server');
+    expect(text(null, wifi: false, unreachable: true), 'Waiting to ask the server\nThe server could not be reached');
+    final running = {'state': 'running', 'ahead': 0, 'waitingFor': null, 'remainingSeconds': 7100};
+    expect(text(running), 'Preparing on the server, about 2 h left');
+    // Counts on since the server was asked.
+    expect(text(running, minutes: 75), 'Preparing on the server, about 45 min left\nLast asked 1 h ago');
+    expect(text(running, minutes: 300), startsWith('Preparing on the server, almost done\n'));
+    expect(text({...running, 'remainingSeconds': 9000}), endsWith('about 2.5 h left'));
+    expect(text({...running, 'remainingSeconds': null}), 'Preparing on the server');
+    expect(text({'state': 'queued', 'ahead': 2, 'waitingFor': null}), 'Waiting for 2 other copies on the server');
+    expect(text({'state': 'queued', 'ahead': 0, 'waitingFor': 'disk'}), contains('space on its disk'));
+  });
+
+  group('choosing a version', () {
+    final actions = <Json>[];
+    Json state = {};
+
+    /// Opens a folder with one stream, whose details give [offered].
+    Future<void> openFolder(WidgetTester tester, {required int? listed, int? offered}) async {
+      final store = MemoryTokenStore()
+        ..session = StoredSession(server: Uri.https('media.example'), refreshToken: 'r', deviceId: 'd');
+      http.Response json(Object body) =>
+          http.Response(jsonEncode(body), 200, headers: {'content-type': 'application/json'});
+      final api = (await Api.restore(
+        store,
+        client: MockClient(
+          (request) async => switch (request.url.path) {
+            '/api/auth/refresh' => json({
+              'accessToken': 'a',
+              'expiresInSeconds': 900,
+              'refreshToken': 'r',
+              'deviceId': 'd',
+            }),
+            '/api/roots' => json({
+              'roots': [
+                {'id': 's', 'name': 'Streams', 'kind': 'stream'},
+              ],
+            }),
+            '/api/roots/s/entries' => json({
+              'path': '',
+              'entries': [
+                {
+                  'name': 'Stream.ts',
+                  'type': 'file',
+                  'fileId': 'f',
+                  'itemId': 'i',
+                  'sizeBytes': 23000000000,
+                  'smallerCopyBytes': ?listed,
+                },
+              ],
+            }),
+            '/api/files/f' => json({'fileId': 'f', 'smallerCopyBytes': offered}),
+            _ => http.Response('{}', 404),
+          },
+        ),
+      ))!;
+      addTearDown(api.close);
+      actions.clear();
+      state = {'items': <Json>[], 'skipped': 0};
+      final messenger = tester.binding.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(SecureTokenStore.channel, (call) async {
+        actions.add(jsonDecode(call.arguments as String) as Json);
+        return jsonEncode(state);
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(SecureTokenStore.channel, null));
+      await tester.pumpWidget(
+        MaterialApp(
+          home: BrowserScreen(api: api, sync: SyncClient(api, WatchStore.inMemory()), onSignedOut: (_) {}),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Streams'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byTooltip('Download'));
+      await tester.pumpAndSettle();
+    }
+
+    Json queued() => actions.singleWhere((a) => a['action'] == 'enqueue');
+
+    testWidgets('an older server offers only the original', (tester) async {
+      await openFolder(tester, listed: null);
+      expect(find.textContaining('Smaller copy'), findsNothing);
+      expect(queued().containsKey('smaller'), isFalse);
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+
+    testWidgets('a file that turns out to be small already has no choice', (tester) async {
+      await openFolder(tester, listed: 7000000000);
+      expect(find.textContaining('Smaller copy'), findsNothing);
+      expect((queued()['files'] as List).single['copySize'], isNull);
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+
+    testWidgets('the choice is sent, and a copy in preparation can be exchanged', (tester) async {
+      await openFolder(tester, listed: 6900000000, offered: 6800000000);
+      expect(actions.where((a) => a['action'] == 'enqueue'), isEmpty);
+      expect(find.text('Original · 23.0 GB'), findsOneWidget);
+      state = {
+        'skipped': 0,
+        'items': [
+          {
+            'id': 'f',
+            'name': 'Stream.ts',
+            'size': 6800000000,
+            'original': 23000000000,
+            'copy': true,
+            'bytes': 0,
+            'status': 'preparing',
+          },
+        ],
+      };
+      await tester.tap(find.text('Smaller copy · about 6.8 GB'));
+      await tester.pumpAndSettle();
+      expect(queued()['smaller'], isTrue);
+      expect((queued()['files'] as List).single['copySize'], 6800000000);
+      expect(find.textContaining('Waiting for Wi-Fi'), findsOneWidget);
+      expect(find.byTooltip('Pause'), findsNothing);
+      await tester.tap(find.text('Download the original instead (23.0 GB)'));
+      await tester.pump();
+      expect(actions.last['action'], 'original');
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+  });
 }

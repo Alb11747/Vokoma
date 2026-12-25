@@ -126,6 +126,9 @@ class DownloadsScreen extends StatelessWidget {
     final itemId = downloads.itemIdOf(row) ?? WatchStore.provisionalId(file.fileId);
     final watch = sync.store.item(itemId);
     final busy = status == 'queued' || status == 'active';
+    final preparing = status == 'preparing';
+    final copy = row['copy'] == true;
+    final progress = preparing ? (row['server']?['progress'] as num?)?.toDouble() : bytes / file.sizeBytes;
     void action(String command) => downloads.command(command, {'id': file.fileId});
     return ListTile(
       onTap: done ? () => playFile(context, api, file, downloads, sync: sync, requireLocal: true) : null,
@@ -134,11 +137,20 @@ class DownloadsScreen extends StatelessWidget {
       subtitle: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Text('$status · ${row['sd'] == true ? 'SD card' : 'Internal'}'),
+          Text([status, row['sd'] == true ? 'SD card' : 'Internal', if (copy) 'Smaller copy'].join(' · ')),
           if (row['error'] != null) Text(row['error']),
-          Text('${formatSize(bytes)} / ${formatSize(file.sizeBytes)}'),
+          if (preparing) ...[
+            Text(describePreparation(row, wifiOnly: downloads.wifi)),
+            Text('About ${formatSize(file.sizeBytes)}, original ${formatSize(row['original'])}'),
+          ] else
+            Text('${formatSize(bytes)} / ${formatSize(file.sizeBytes)}'),
           if (done && watch != null) WatchProgress(watch),
-          if (!done) LinearProgressIndicator(value: (bytes / file.sizeBytes).clamp(0, 1)),
+          if (!done) LinearProgressIndicator(value: (progress ?? 0).clamp(0, 1)),
+          if (copy && (preparing || status == 'failed'))
+            TextButton(
+              onPressed: () => action('original'),
+              child: Text('Download the original instead (${formatSize(row['original'])})'),
+            ),
         ],
       ),
       trailing: Row(

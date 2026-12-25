@@ -138,6 +138,11 @@ class Api {
   /// on uses the duration it found itself, not the one a player reports.
   Future<void> readMetadata(String fileId) async => _getJson(['files', fileId]);
 
+  /// The same, for the estimated size of a smaller copy. Null if the server
+  /// cannot make one of this file.
+  Future<int?> smallerCopyBytes(String fileId) async =>
+      ((await _getJson(['files', fileId]))['smallerCopyBytes'] as num?)?.toInt();
+
   /// `POST /api/diagnostics/benchmark`: stores the engine benchmark results
   /// file ([content], JSON Lines) on the server. Returns the server's file name.
   Future<String> uploadBenchmark({required String content, required String device, required String appVersion}) async {
@@ -418,6 +423,7 @@ sealed class Entry {
       sizeBytes: (json['sizeBytes'] as num).toInt(),
       itemId: json['itemId'] as String?,
       duration: json['durationMs'] == null ? null : Duration(milliseconds: (json['durationMs'] as num).round()),
+      smallerCopyBytes: (json['smallerCopyBytes'] as num?)?.toInt(),
     ),
     final type => throw FormatException('Unknown entry type: $type'),
   };
@@ -430,7 +436,14 @@ class FolderEntry extends Entry {
 }
 
 class FileEntry extends Entry {
-  const FileEntry(super.name, {required this.fileId, required this.sizeBytes, this.duration, this.itemId});
+  const FileEntry(
+    super.name, {
+    required this.fileId,
+    required this.sizeBytes,
+    this.duration,
+    this.itemId,
+    this.smallerCopyBytes,
+  });
 
   final String fileId;
 
@@ -439,4 +452,9 @@ class FileEntry extends Entry {
   final String? itemId;
   final int sizeBytes;
   final Duration? duration;
+
+  /// Estimated size of the smaller copy that the server can make for a
+  /// download. Null if it cannot, or if it is an older server. Until the server
+  /// has read the file, this is only likely; [Api.smallerCopyBytes] is certain.
+  final int? smallerCopyBytes;
 }

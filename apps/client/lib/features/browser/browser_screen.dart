@@ -173,6 +173,36 @@ class _BrowserScreenState extends State<BrowserScreen> {
     );
   }
 
+  /// Queues [files], after asking which version if the server offers one.
+  Future<void> _download(Downloads downloads, List<Json> files) async {
+    bool? smaller;
+    if (files.length == 1 && files.single['copySize'] != null) {
+      // The list only knows that a copy is likely.
+      try {
+        final size = await widget.api.smallerCopyBytes(files.single['id']);
+        files = [
+          {...files.single, 'copySize': size},
+        ];
+      } catch (error) {
+        debugPrint('Could not ask about a smaller copy: ${error.runtimeType}');
+        if (!mounted) return;
+        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Cannot reach the server.')));
+        return;
+      }
+      if (!mounted) return;
+    }
+    if (files.any((f) => f['copySize'] != null)) {
+      smaller = await showModalBottomSheet<bool>(
+        context: context,
+        showDragHandle: true,
+        builder: (_) => _VersionSheet(files: files, smaller: downloads.smaller),
+      );
+      if (smaller == null || !mounted) return;
+    }
+    unawaited(downloads.enqueue(files, smaller: smaller));
+    _showDownloads(downloads);
+  }
+
   void _reload() {
     final root = _root;
     _shown = null;
@@ -405,8 +435,7 @@ class _BrowserScreenState extends State<BrowserScreen> {
                   icon: const Icon(Icons.download),
                   label: Text('All (${files.length})'),
                   onPressed: () {
-                    unawaited(downloads.enqueue(files));
-                    _showDownloads(downloads);
+                    unawaited(_download(downloads, files));
                   },
                 ),
                 Expanded(
@@ -483,11 +512,55 @@ class _BrowserScreenState extends State<BrowserScreen> {
                     : Icons.downloading,
               ),
               onPressed: () {
-                if (copy == null) unawaited(downloads.enqueue([describeFile(file, place)]));
-                _showDownloads(downloads);
+                if (copy == null) {
+                  unawaited(_download(downloads, [describeFile(file, place)]));
+                } else {
+                  _showDownloads(downloads);
+                }
               },
             ),
       onTap: () => playFile(context, widget.api, file, downloads, sync: widget.sync, place: place, listing: files),
+    );
+  }
+}
+
+/// Pops with true for smaller copies and false for originals.
+class _VersionSheet extends StatelessWidget {
+  const _VersionSheet({required this.files, required this.smaller});
+
+  final List<Json> files;
+
+  /// The choice of last time.
+  final bool smaller;
+
+  @override
+  Widget build(BuildContext context) {
+    final original = files.fold<int>(0, (sum, f) => sum + (f['size'] as int));
+    final copies = files.fold<int>(0, (sum, f) => sum + ((f['copySize'] ?? f['size']) as int));
+    Widget option(bool value, String title, String text) => ListTile(
+      leading: Icon(value == smaller ? Icons.radio_button_checked : Icons.radio_button_off),
+      title: Text(title),
+      subtitle: Text(text),
+      onTap: () => Navigator.pop(context, value),
+    );
+    return SafeArea(
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          option(
+            true,
+            files.length == 1
+                ? 'Smaller copy · about ${formatSize(copies)}'
+                : 'Smaller copies · about ${formatSize(copies)}',
+            'The server prepares it first, which takes about half as long as the video.',
+          ),
+          option(
+            false,
+            files.length == 1 ? 'Original · ${formatSize(original)}' : 'Originals · ${formatSize(original)}',
+            'Starts at once.',
+          ),
+        ],
+      ),
     );
   }
 }

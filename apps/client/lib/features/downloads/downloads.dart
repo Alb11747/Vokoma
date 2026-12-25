@@ -25,6 +25,7 @@ Json describeFile(FileEntry file, MediaPlace place) => {
   'rootId': place.rootId,
   'folder': place.folder,
   'kind': ?place.kind,
+  'copySize': ?file.smallerCopyBytes,
 };
 
 FileEntry asFile(Json row) => FileEntry(row['name'], fileId: row['id'], sizeBytes: row['size'], itemId: row['itemId']);
@@ -45,6 +46,45 @@ List<Json> nextFiles(List<Json> folder, String? after, int count, Set<String> ex
       .toList();
 }
 
+/// What a smaller copy is waiting for, as far as this device knows.
+String describePreparation(Json row, {required bool wifiOnly, DateTime? now}) {
+  final server = row['server'] as Json?;
+  final asked = row['askedAt'] == null ? null : DateTime.fromMillisecondsSinceEpoch(row['askedAt']);
+  final age = asked == null ? Duration.zero : (now ?? DateTime.now()).difference(asked);
+  final what = switch (server) {
+    null => wifiOnly ? 'Waiting for Wi-Fi to ask the server' : 'Waiting to ask the server',
+    {'state': 'running', 'remainingSeconds': final int seconds} =>
+      'Preparing on the server, ${_about(Duration(seconds: seconds) - age)}',
+    {'state': 'running'} => 'Preparing on the server',
+    {'waitingFor': 'recording'} => 'The server waits until the recording is finished',
+    {'waitingFor': 'copies'} => 'The server waits for space; other copies must be downloaded first',
+    {'waitingFor': 'disk'} => 'The server waits for space on its disk',
+    {'state': 'queued', 'ahead': final int ahead} when ahead > 0 =>
+      ahead == 1 ? 'Waiting for another copy on the server' : 'Waiting for $ahead other copies on the server',
+    {'state': 'ready'} => 'Ready on the server',
+    _ => 'Waiting on the server',
+  };
+  return [
+    what,
+    if (row['unreachable'] == true) 'The server could not be reached',
+    if (asked != null && age >= const Duration(minutes: 2)) 'Last asked ${_ago(age)}',
+  ].join('\n');
+}
+
+String _about(Duration left) {
+  if (left < const Duration(minutes: 2)) return 'almost done';
+  // In steps that match how well this can be known.
+  if (left < const Duration(minutes: 55)) return 'about ${(left.inMinutes / 5).ceil() * 5} min left';
+  final halves = (left.inMinutes / 30).round();
+  return 'about ${halves ~/ 2}${halves.isOdd ? '.5' : ''} h left';
+}
+
+String _ago(Duration age) => age < const Duration(hours: 1)
+    ? '${age.inMinutes} min ago'
+    : age < const Duration(days: 1)
+    ? '${age.inHours} h ago'
+    : '${age.inDays} d ago';
+
 Uri? playbackFile(Json? row) {
   if (row == null || row['status'] != 'completed') return null;
   return Uri.file(row['path']);
@@ -58,11 +98,16 @@ class Downloads extends ChangeNotifier {
   Json state = {};
   bool _disposed = false;
   Timer? _timer;
+  int _ticks = 0;
   String? error;
   List<Json> get rows => (state['items'] as List? ?? []).cast<Json>();
   Json get folders => state['folders'] ?? <String, dynamic>{};
   int get count => state['count'] ?? 3;
   bool get wifi => state['wifi'] ?? true;
+
+  /// Whether smaller copies were chosen last, which also counts for automatic
+  /// downloads.
+  bool get smaller => state['smaller'] ?? true;
 
   /// Null for a download of an older version until [WatchStore.learn] has seen
   /// its folder.
@@ -107,7 +152,14 @@ class Downloads extends ChangeNotifier {
     await command('start');
     if (_disposed) return;
     _timer = Timer.periodic(const Duration(seconds: 1), (_) {
-      if (rows.any((e) => ['queued', 'active'].contains(e['status']))) unawaited(command('snapshot'));
+      final visible = WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed;
+      // Someone may be looking, so ask the server more often than the
+      // background job does, which 'ask' wakes.
+      if (visible && ++_ticks % 30 == 0 && rows.any((e) => e['status'] == 'preparing')) {
+        unawaited(command('ask'));
+      } else if (rows.any((e) => ['queued', 'active', 'preparing'].contains(e['status']))) {
+        unawaited(command('snapshot'));
+      }
     });
   }
 
@@ -119,15 +171,18 @@ class Downloads extends ChangeNotifier {
       );
       state = jsonDecode(raw!) as Json;
       final skipped = state['skipped'] as int;
-      if (action != 'snapshot') error = skipped == 0 ? null : '$skipped skipped because they exceed your budget.';
+      if (!['snapshot', 'ask'].contains(action)) {
+        error = skipped == 0 ? null : '$skipped skipped because they exceed your budget.';
+      }
     } on PlatformException catch (e) {
       error = e.message ?? 'Downloads unavailable';
     }
     if (!_disposed) notifyListeners();
   }
 
-  Future<void> enqueue(Iterable<Json> files) async {
-    if (files.isNotEmpty) await command('enqueue', {'files': files.toList()});
+  /// [smaller] is remembered for the next downloads; null uses the last choice.
+  Future<void> enqueue(Iterable<Json> files, {bool? smaller}) async {
+    if (files.isNotEmpty) await command('enqueue', {'files': files.toList(), 'smaller': ?smaller});
   }
 
   Future<void> toggle(String key, List<Json> files) async {
@@ -198,7 +253,9 @@ Future<void> playFile(
         unawaited(downloads.prefetch(folderKey(place), after: file.fileId, listing: listing));
       }
       // The saved file can be another one than the server has now.
-      if (local != null) file = asFile({...row!, 'itemId': downloads.itemIdOf(row)});
+      if (local != null) {
+        file = asFile({...row!, 'itemId': downloads.itemIdOf(row), 'size': row['original'] ?? row['size']});
+      }
     }
     final known = store.itemOfFile(file.fileId);
     place ??= known?.place;

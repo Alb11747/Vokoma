@@ -92,6 +92,160 @@ class DownloadsTest {
         assertEquals(0, JSONObject(saved).getJSONArray("items").length())
     }
 
+    private fun answer(state: String, id: String = "c", size: Long? = null, error: String? = null) = JSONObject()
+        .put("copyId", id).put("state", state).put("sizeBytes", size ?: JSONObject.NULL).put("error", error ?: JSONObject.NULL)
+
+    @Test fun smallerCopies() {
+        var saved = "{}"
+        fun restore() = DownloadQueue(JSONObject(saved), temp.root, { null }, { true }) { saved = it }
+        var queue = restore()
+        fun command(action: String, id: String = "a") =
+            JSONObject(queue.command(JSONObject().put("id", id).put("action", action)))
+        fun row() = command("snapshot").getJSONArray("items").getJSONObject(0)
+        fun enqueue(vararg ids: String, smaller: Boolean = true) {
+            val files = JSONArray()
+            for (id in ids) files.put(JSONObject().put("id", id).put("name", "stream.ts").put("size", 23 * GB).put("copySize", 7 * GB))
+            queue.command(JSONObject().put("action", "enqueue").put("files", files).put("smaller", smaller))
+        }
+        // The budget of 20 GB holds the estimate, not the original.
+        enqueue("a", "b")
+        assertEquals("preparing", row().getString("status"))
+        assertEquals(6 * GB, command("snapshot").getLong("remaining"))
+        assertNull(queue.next())
+        assertTrue(queue.waitsForServer)
+
+        queue.answered(queue.toPrepare()[0], answer("running"), 5)
+        queue = restore()
+        assertEquals("running", row().getJSONObject("server").getString("state"))
+        queue.answered(queue.toPrepare()[0], null, 6)
+        assertTrue(row().getBoolean("unreachable"))
+        assertEquals(5, row().getLong("askedAt"))
+
+        // Larger than estimated, and too large for the budget.
+        queue.answered(queue.toPrepare()[0], answer("ready", size = 14 * GB), 7)
+        assertEquals("failed", row().getString("status"))
+        command("remove", "b")
+        command("resume")
+        assertEquals("preparing", row().getString("status"))
+        queue.answered(queue.toPrepare()[0], answer("ready", size = 3), 8)
+        val copy = queue.claim()!!
+        assertEquals("mkv", queue.file(copy).extension)
+        queue.file(copy).writeText("abc")
+        queue.finish(copy)
+        queue = restore()
+        assertEquals("completed", row().getString("status"))
+        val report = queue.report()!!
+        assertEquals("c", report.getString("copyId"))
+        assertTrue(report.getBoolean("saved"))
+        queue.reported(report)
+        assertFalse(queue.waitsForServer)
+        command("remove")
+        assertNull(queue.report())
+
+        // Cancelled while the first question was on its way.
+        enqueue("a")
+        val cancelled = queue.toPrepare()[0]
+        command("remove")
+        assertNull(queue.report())
+        queue.answered(cancelled, answer("queued", "late"), 9)
+        assertEquals("late", queue.report()!!.getString("copyId"))
+        assertFalse(queue.report()!!.getBoolean("saved"))
+        queue.reported(queue.report()!!)
+
+        // A failure keeps the reason, and a retry asks for a new copy.
+        enqueue("a")
+        queue.answered(queue.toPrepare()[0], answer("failed", error = "reason"), 10)
+        assertEquals("reason", row().getString("error"))
+        command("resume")
+        assertFalse(queue.toPrepare()[0].has("copyId"))
+
+        // The original instead, which must fit.
+        assertThrows(DownloadError::class.java) { command("original") }
+        queue.command(JSONObject().put("action", "budget").put("value", 30))
+        queue.answered(queue.toPrepare()[0], answer("running", "d"), 11)
+        command("original")
+        assertEquals("d", queue.report()!!.getString("copyId"))
+        assertEquals("ts", queue.file(queue.next()!!).extension)
+        assertEquals(7 * GB, command("snapshot").getLong("remaining"))
+        queue.reported(queue.report()!!)
+        command("remove")
+
+        // The choice is remembered.
+        val unsuitable = JSONObject().put("id", "u").put("name", "u.ts").put("size", 9).put("copySize", JSONObject.NULL)
+        queue.command(JSONObject().put("action", "enqueue").put("files", JSONArray().put(unsuitable)))
+        assertEquals("queued", row().getString("status"))
+        command("remove", "u")
+        enqueue("a", smaller = false)
+        assertEquals("queued", row().getString("status"))
+        command("remove")
+        queue = restore()
+        val files = JSONArray().put(JSONObject().put("id", "z").put("name", "z.ts").put("size", 9).put("copySize", 3))
+        queue.command(JSONObject().put("action", "enqueue").put("files", files))
+        assertEquals(9, row().getLong("size"))
+    }
+
+    @Test fun askingForCopies() {
+        val server = MockWebServer()
+        server.start(InetAddress.getByName("127.0.0.1"), 0)
+        try {
+            val queue = DownloadQueue(JSONObject(), temp.root, { null }, { true }) {}
+            val files = JSONArray().put(JSONObject().put("id", "f").put("name", "s.ts").put("size", 9).put("copySize", 3))
+            queue.command(JSONObject().put("action", "enqueue").put("files", files))
+            val row = queue.toPrepare().single()
+            val copies = Copies(server.url("/base/").toString(), { it.openConnection() as HttpURLConnection },
+                { if (it == null) "old" else "new" })
+            fun ask() = copies.ask(row, queue) { it() }
+            fun expect(line: String) = assertEquals(line, server.takeRequest().requestLine.removeSuffix(" HTTP/1.1"))
+
+            server.enqueue(MockResponse().setResponseCode(401))
+            server.enqueue(MockResponse().setBody(answer("queued").toString()))
+            ask()
+            assertEquals("Bearer old", server.takeRequest().getHeader("Authorization"))
+            assertEquals("Bearer new", server.takeRequest().getHeader("Authorization"))
+            assertEquals("c", row.getString("copyId"))
+
+            server.enqueue(MockResponse().setBody(answer("running").toString()))
+            ask()
+            expect("GET /base/api/copies/c")
+            for (status in listOf(500, 429)) {
+                server.enqueue(MockResponse().setResponseCode(status).setBody("<html>"))
+                ask()
+                expect("GET /base/api/copies/c")
+                assertTrue(row.getBoolean("unreachable"))
+                assertEquals("queued", row.getString("status"))
+            }
+            // The server forgot this device's copy, for example after a new login.
+            server.enqueue(MockResponse().setResponseCode(404))
+            server.enqueue(MockResponse().setBody(answer("queued", "n").toString()))
+            ask()
+            expect("GET /base/api/copies/c")
+            expect("POST /base/api/files/f/copy")
+            assertEquals("n", row.getString("copyId"))
+            assertFalse(row.has("unreachable"))
+
+            queue.forgotten(row)
+            server.enqueue(MockResponse().setResponseCode(409).setBody("""{"error":{"code":"copy_not_offered"}}"""))
+            ask()
+            expect("POST /base/api/files/f/copy")
+            assertFalse(row.has("copy"))
+            assertEquals(9, queue.next()!!.getLong("size"))
+
+            fun tell(saved: Boolean) = copies.tell(JSONObject().put("copyId", "n").put("saved", saved))
+            server.enqueue(MockResponse().setResponseCode(204))
+            assertTrue(tell(true))
+            expect("POST /base/api/copies/n/saved")
+            server.enqueue(MockResponse().setResponseCode(404))
+            assertTrue(tell(false))
+            expect("DELETE /base/api/copies/n")
+            server.enqueue(MockResponse().setResponseCode(503))
+            assertFalse(tell(false))
+        } finally {
+            server.shutdown()
+        }
+        val gone = Copies("http://127.0.0.1:1", { it.openConnection() as HttpURLConnection }, { "t" })
+        assertFalse(gone.tell(JSONObject().put("copyId", "n").put("saved", true)))
+    }
+
     @Test fun transientHttpFailuresKeepPartials() {
         val server = MockWebServer()
         server.start(InetAddress.getByName("127.0.0.1"), 0)
@@ -109,7 +263,7 @@ class DownloadsTest {
                 assertFalse(dest.exists())
             }
             server.enqueue(MockResponse().setResponseCode(404))
-            assertThrows(DownloadError::class.java) { run() }
+            assertThrows(Gone::class.java) { run() }
         } finally {
             server.shutdown()
         }
