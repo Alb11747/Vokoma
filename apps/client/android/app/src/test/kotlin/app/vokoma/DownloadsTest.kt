@@ -243,7 +243,8 @@ class DownloadsTest {
             ask()
             expect("POST /base/api/files/f/copy")
             queue.command(JSONObject().put("action", "remove").put("id", "f"))
-            queue.command(JSONObject().put("action", "enqueue").put("files", files))
+            val again = JSONArray().put(JSONObject().put("id", "f").put("name", "s.ts").put("size", 9).put("copySize", 3))
+            queue.command(JSONObject().put("action", "enqueue").put("files", again))
             fun talk() = copies.talk(queue, mutableSetOf(), this) { it() }
             server.enqueue(MockResponse().setResponseCode(503))
             talk()
