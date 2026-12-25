@@ -361,6 +361,11 @@ SELECT * FROM item WHERE id IN (
 
   /// Saves where the user is and what was seen since the last call, together.
   /// The engine can report times just below 0, which the server refuses.
+  ///
+  /// [duration] is not trusted when it is shorter than the known one or than
+  /// [position]. When the end of a `.ts` cannot be read, the engine takes a
+  /// few seconds for a recording of hours, and the server would call that
+  /// recording watched.
   void saveProgress(
     String itemId, {
     required Duration position,
@@ -369,11 +374,13 @@ SELECT * FROM item WHERE id IN (
   }) {
     final id = resolve(itemId);
     _transaction(() {
+      final known = _db.select('SELECT duration FROM item WHERE id=?', [id]).firstOrNull?['duration'] as int? ?? 0;
+      final durationMs = max(known, duration.inMilliseconds);
       // A new number each time: the old one may be on its way to the server.
       _db.execute("DELETE FROM change WHERE item_id=? AND type='position'", [id]);
       _add('position', id, {
         'positionMs': max(0, position.inMilliseconds),
-        'durationMs': duration > Duration.zero ? duration.inMilliseconds : null,
+        'durationMs': durationMs > 0 && durationMs >= position.inMilliseconds ? durationMs : null,
       });
       for (final range in seen) {
         _addRange(id, range.kind, range.startMs, range.endMs);

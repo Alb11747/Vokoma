@@ -105,6 +105,8 @@ void main() {
     // A clip of 20 s keeps all but its last moment.
     expect(resume(20000, 19000), const Duration(seconds: 19));
     expect(resume(20000, 19980), Duration.zero);
+    // The duration must be wrong.
+    expect(resume(21000, 30 * minute), const Duration(minutes: 30));
     expect(item(duration: null, position: (ms: 7000, at: 1)).resumeAt, const Duration(seconds: 7));
   });
 

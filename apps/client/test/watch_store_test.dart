@@ -95,6 +95,31 @@ void main() {
     expect(store.item('i1')!.ranges, const [WatchRange(5000, 9000, RangeKind.played, 1020)]);
   });
 
+  test('a duration that must be wrong is not passed on', () {
+    int? sent(int positionMs, int durationMs) {
+      store.saveProgress(
+        'i1',
+        position: Duration(milliseconds: positionMs),
+        duration: Duration(milliseconds: durationMs),
+      );
+      return store.unsent().changes.single['durationMs'] as int?;
+    }
+
+    store.remember('i1', file, place);
+    expect(sent(1000, 0), isNull);
+    expect(sent(30000, 21000), isNull);
+    expect(sent(1000, 21000), 21000);
+    store.apply(
+      answer(
+        items: [const WatchItem(itemId: 'i1', name: 'Episode 1', place: place, durationMs: 4200000)],
+      ),
+      sent: const [],
+      clockOffset: 0,
+    );
+    expect(sent(1000, 21000), 4200000);
+    expect(sent(1000, 4200500), 4200500);
+  });
+
   test('times below 0 are saved as 0', () {
     progress('i1', -20, seen: [(-20, 400), (-30, -10)]);
     final changes = store.unsent().changes;

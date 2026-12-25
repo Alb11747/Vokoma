@@ -134,6 +134,10 @@ class Api {
     return Listing.fromJson(json);
   }
 
+  /// `GET /api/files/{fileId}`. The server reads the file for it and from then
+  /// on uses the duration it found itself, not the one a player reports.
+  Future<void> readMetadata(String fileId) => _getJson(['files', fileId]);
+
   /// `POST /api/diagnostics/benchmark`: stores the engine benchmark results
   /// file ([content], JSON Lines) on the server. Returns the server's file name.
   Future<String> uploadBenchmark({required String content, required String device, required String appVersion}) async {
