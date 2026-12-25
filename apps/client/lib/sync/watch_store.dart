@@ -365,7 +365,8 @@ SELECT * FROM item WHERE id IN (
   /// [duration] is not trusted when it is shorter than the known one or than
   /// [position]. When the end of a `.ts` cannot be read, the engine takes a
   /// few seconds for a recording of hours, and the server would call that
-  /// recording watched.
+  /// recording watched. At the end the position may be a little past the
+  /// duration, though: without one the server never calls a video watched.
   void saveProgress(
     String itemId, {
     required Duration position,
@@ -380,7 +381,7 @@ SELECT * FROM item WHERE id IN (
       _db.execute("DELETE FROM change WHERE item_id=? AND type='position'", [id]);
       _add('position', id, {
         'positionMs': max(0, position.inMilliseconds),
-        'durationMs': durationMs > 0 && durationMs >= position.inMilliseconds ? durationMs : null,
+        'durationMs': durationMs > 0 && durationMs + 5000 >= position.inMilliseconds ? durationMs : null,
       });
       for (final range in seen) {
         _addRange(id, range.kind, range.startMs, range.endMs);

@@ -86,7 +86,7 @@ Until the engine reports a position of its own, the place the file was opened at
 
 Positions count from the start of the file as mpv reports it, which is 0 also for a `.ts` whose time stamps start elsewhere. A video left in its last 2%, at most a minute, starts from the beginning and is not offered in "Continue".
 
-**Durations.** When the end of a `.ts` cannot be read on a bad connection, mpv reports a duration of seconds for a recording of hours. The app never sends one that is shorter than the known duration or the position, and each time it streams a video it lets the server read the file, once per file. The server then uses its own value.
+**Durations.** When the end of a `.ts` cannot be read on a bad connection, mpv reports a duration of seconds for a recording of hours. The app never sends one that is shorter than the known duration, or more than 5 s shorter than the position, and each time it streams a video it lets the server read the file, once per file. The server then uses its own value.
 
 **Start of the app.** The start screen comes from the local database first. The app then opens the last video, paused, once the first sync has finished or 2 s have passed. It does so only if the video is saved on the device, or the network is unmetered and the server was not found unreachable, and if the user has touched nothing. It also waits until a pending update was installed or ruled out, because an open player would prevent the installation.
 

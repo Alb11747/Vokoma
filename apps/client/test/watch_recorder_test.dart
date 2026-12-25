@@ -65,8 +65,10 @@ void main() {
   test('until the engine reports a position, the place it was opened at counts', () {
     withVideo((async, video) {
       video.controller.opened(const Duration(minutes: 10));
-      video.engine.position = Duration.zero;
-      video.engine.play();
+      video.engine
+        ..position = Duration.zero
+        ..play()
+        ..positions.add(Duration.zero);
       async.elapse(const Duration(seconds: 12));
       expect(video.item!.position!.ms, 600000);
       expect(video.item!.ranges, isEmpty);

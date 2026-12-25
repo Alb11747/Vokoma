@@ -109,6 +109,7 @@ void main() {
     expect(sent(1000, 0), isNull);
     expect(sent(30000, 21000), isNull);
     expect(sent(1000, 21000), 21000);
+    expect(sent(1440042, 1440000), 1440000, reason: 'watched to the end');
     store.apply(
       answer(
         items: [const WatchItem(itemId: 'i1', name: 'Episode 1', place: place, durationMs: 4200000)],

@@ -13,7 +13,10 @@ import 'tracks.dart';
 class PlayerController {
   PlayerController(this.engine, {TrackPreference? tracks, this.onTracksChosen})
     : trackPreference = tracks ?? TrackPreference() {
-    _positions = engine.positionStream.listen((_) => _openedAt = null);
+    _positions = engine.positionStream.listen((position) {
+      // A 0 can also be left from before the engine went to the start position.
+      if (position > Duration.zero || _openedAt == Duration.zero) _openedAt = null;
+    });
   }
 
   static const minSpeed = 0.25;
