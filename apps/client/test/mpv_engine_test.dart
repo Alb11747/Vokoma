@@ -20,6 +20,71 @@ void main() {
     ]);
   });
 
+  test('responsive seeks use keyframes only where exact ones are slow on a phone', () {
+    SeekMode mode({bool ts = false, String codec = 'h264', bool hw = false, int w = 1920, int h = 1080}) =>
+        responsiveSeekMode(mpegTs: ts, codec: codec, hardware: hw, width: w, height: h);
+    expect(mode(ts: true, hw: true), SeekMode.keyframe);
+    expect(mode(codec: 'av1'), SeekMode.keyframe);
+    expect(mode(codec: 'av1', h: 800), SeekMode.keyframe, reason: 'cropped 1080p');
+    expect(mode(codec: 'av1', hw: true), SeekMode.exact);
+    expect(mode(codec: 'av1', w: 1280, h: 720), SeekMode.exact);
+    expect(mode(codec: 'hevc'), SeekMode.exact);
+  });
+
+  test('tracks from mpv, with their marks', () {
+    final tracks = parseTracks(
+      '[{"id":1,"type":"video","codec":"hevc","selected":true},'
+      '{"id":2,"type":"video","albumart":true},'
+      '{"id":1,"type":"audio","lang":"jpn","title":"Stereo","default":true,"forced":false,"selected":true},'
+      '{"id":1,"type":"sub","lang":"eng","default":false,"forced":true,"selected":false}]',
+    );
+    expect(tracks.map((t) => (t.kind, t.id)), [
+      (TrackKind.video, '1'),
+      (TrackKind.audio, '1'),
+      (TrackKind.subtitle, '1'),
+    ]);
+    expect(
+      (tracks[1].title, tracks[1].language, tracks[1].isDefault, tracks[1].isSelected),
+      ('Stereo', 'jpn', true, true),
+    );
+    expect((tracks[2].isForced, tracks[2].isDefault, tracks[2].isSelected), (true, false, false));
+  });
+
+  test('chapters from mpv', () {
+    final chapters = parseChapters('[{"title":"OP","time":90.5},{"time":0}]');
+    expect(chapters.map((c) => (c.start.inMilliseconds, c.title)), [(0, null), (90500, 'OP')]);
+  });
+
+  group('back step with retry', () {
+    late List<String> calls;
+    late Duration position;
+    Future<bool> run(List<int> moves) => stepBackWithRetry(
+      step: () async {
+        calls.add('step');
+        position += Duration(milliseconds: moves.removeAt(0));
+        return true;
+      },
+      position: () async => position,
+      setOffset: (offset) async => calls.add(offset),
+      normalOffset: '3',
+    );
+    setUp(() {
+      calls = [];
+      position = const Duration(seconds: 10);
+    });
+
+    test('one step is enough when the picture moved', () async {
+      expect(await run([-16]), isTrue);
+      expect(calls, ['0', 'step', '3']);
+    });
+
+    test('a stuck step is repeated with the normal offset', () async {
+      await run([0, -16]);
+      expect(calls, ['0', 'step', '3', 'step']);
+      expect(position.inMilliseconds, 9984);
+    });
+  });
+
   test('MPEG-TS gets a demuxer offset longer than its keyframe interval', () {
     expect(hrSeekDemuxerOffsetFor('[2026-11-10T20:00:00Z] ch - title.TS'), '3');
     expect(hrSeekDemuxerOffsetFor('episode.mkv'), '0');
@@ -50,7 +115,12 @@ void main() {
     late bool sent;
     bool? result;
 
-    void start(FrameCommand kind, {Duration from = const Duration(seconds: 10), bool seekingAtStart = false}) {
+    void start(
+      FrameCommand kind, {
+      Duration from = const Duration(seconds: 10),
+      bool seekingAtStart = false,
+      Duration minMove = Duration.zero,
+    }) {
       positions = StreamController<Duration>.broadcast(sync: true);
       seeking = StreamController<bool>.broadcast(sync: true);
       isSeeking = seekingAtStart;
@@ -65,6 +135,7 @@ void main() {
         seeking: seeking.stream,
         isSeeking: () => isSeeking,
         timeout: const Duration(seconds: 3),
+        minMove: minMove,
       ).then((s) => result = s);
     }
 
@@ -163,6 +234,19 @@ void main() {
         async.flushMicrotasks();
         expect(result, isTrue);
         expect(async.elapsed, lessThan(const Duration(seconds: 1)));
+      });
+    });
+
+    test('a seek during playback completes on a jump, not on ticks', () {
+      fakeAsync((async) {
+        start(FrameCommand.seek, minMove: const Duration(seconds: 1));
+        async.flushMicrotasks();
+        move(10016);
+        async.flushMicrotasks();
+        expect(result, isNull);
+        move(20000);
+        async.flushMicrotasks();
+        expect(result, isTrue);
       });
     });
 

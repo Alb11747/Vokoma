@@ -7,6 +7,10 @@ enum SeekMode {
 
   /// On a nearby keyframe (fast; for scrubbing).
   keyframe,
+
+  /// Exact where that is fast enough for touch, else [keyframe]. The engine
+  /// decides from the open file and decoder.
+  responsive,
 }
 
 enum EngineState { idle, buffering, paused, playing, ended }
@@ -14,7 +18,16 @@ enum EngineState { idle, buffering, paused, playing, ended }
 enum TrackKind { video, audio, subtitle }
 
 class MediaTrack {
-  const MediaTrack({required this.id, required this.kind, this.title, this.language, this.codec});
+  const MediaTrack({
+    required this.id,
+    required this.kind,
+    this.title,
+    this.language,
+    this.codec,
+    this.isDefault = false,
+    this.isForced = false,
+    this.isSelected = false,
+  });
 
   /// Engine-specific id. Not the server's ffprobe stream index.
   final String id;
@@ -22,6 +35,22 @@ class MediaTrack {
   final String? title;
   final String? language;
   final String? codec;
+
+  /// The file's own marks. Release groups set them inconsistently, so
+  /// `chooseTracks` prefers languages and titles.
+  final bool isDefault;
+  final bool isForced;
+
+  /// Whether the engine is playing or showing this track now.
+  final bool isSelected;
+}
+
+/// A chapter stored in the file. It ends where the next one starts.
+class Chapter {
+  const Chapter({required this.start, this.title});
+
+  final Duration start;
+  final String? title;
 }
 
 /// The only way player code talks to a playback engine (docs/ARCHITECTURE.md,
@@ -34,8 +63,15 @@ class MediaTrack {
 abstract interface class PlayerEngine {
   /// Opens [uri], sending [httpHeaders] with every request. [fileName] lets
   /// the engine apply container-specific settings (for example for `.ts`).
-  /// With [play] false the file opens paused on its first frame.
-  Future<void> open(Uri uri, {Map<String, String> httpHeaders = const {}, String? fileName, bool play = true});
+  /// With [play] false the file opens paused on its first frame. [start] is
+  /// where playback begins.
+  Future<void> open(
+    Uri uri, {
+    Map<String, String> httpHeaders = const {},
+    String? fileName,
+    bool play = true,
+    Duration start = Duration.zero,
+  });
 
   Future<void> play();
   Future<void> pause();
@@ -43,6 +79,10 @@ abstract interface class PlayerEngine {
 
   Future<void> seekTo(Duration position, {SeekMode mode = SeekMode.exact});
   Future<void> seekBy(Duration offset, {SeekMode mode = SeekMode.exact});
+
+  /// Seeks like [seekTo] and completes once that seek has ended, also during
+  /// playback, so touch seeking never sends one seek into another.
+  Future<void> seekAndSettle(Duration position, {SeekMode mode = SeekMode.responsive});
 
   /// One frame forward; pauses playback. True once the new frame is shown,
   /// false when the engine saw no sign of the step before its timeout (for
@@ -55,19 +95,33 @@ abstract interface class PlayerEngine {
   Future<void> setSpeed(double speed);
   Future<void> setMuted(bool muted);
 
+  /// Plays the audio or shows the subtitle track with [id] from [tracks];
+  /// null turns that kind off.
+  Future<void> selectTrack(TrackKind kind, String? id);
+
   Duration get position;
   Duration get duration;
   EngineState get state;
+
+  /// Whether playback is wanted: true also while buffering, false once ended.
+  bool get playing;
   double get speed;
   bool get muted;
   List<MediaTrack> get tracks;
+  List<Chapter> get chapters;
+
+  /// The picture size as displayed, or null before it is known.
+  Size? get videoSize;
 
   Stream<Duration> get positionStream;
   Stream<Duration> get durationStream;
   Stream<EngineState> get stateStream;
+  Stream<bool> get playingStream;
   Stream<double> get speedStream;
   Stream<bool> get mutedStream;
   Stream<List<MediaTrack>> get tracksStream;
+  Stream<List<Chapter>> get chaptersStream;
+  Stream<Size?> get videoSizeStream;
 
   /// Human-readable playback errors (failed open, network, decoder).
   Stream<String> get errorStream;
@@ -91,8 +145,9 @@ abstract interface class PlayerEngine {
   /// `null` restores the value [open] chose.
   Future<void> overrideDemuxerSeekOffset(Duration? offset);
 
-  /// The video surface. Receives no input of its own.
-  Widget buildView();
+  /// The video surface. Receives no input of its own. [fit] is how the picture
+  /// fills the space: [BoxFit.cover] crops it instead of adding black bars.
+  Widget buildView({BoxFit fit = BoxFit.contain});
 
   Future<void> dispose();
 }
