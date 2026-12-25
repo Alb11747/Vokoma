@@ -1,9 +1,11 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:media_kit/media_kit.dart';
 import 'package:media_kit_video/media_kit_video.dart';
+import 'package:path_provider/path_provider.dart';
 
 import 'player_engine.dart';
 
@@ -25,9 +27,24 @@ class MpvEngine implements PlayerEngine {
     _subscriptions.addAll([
       _player.stream.playing.listen((_) => _emitState()),
       _player.stream.buffering.listen((_) => _emitState()),
-      _player.stream.completed.listen((_) => _emitState()),
-      _player.stream.tracks.listen((t) => _tracks.add(_tracksOf(t))),
+      _player.stream.completed.listen((completed) {
+        _emitState();
+        // Playing an ended file again reloads it, and that must begin at 0.
+        if (completed) unawaited(_native.setProperty('start', 'none'));
+      }),
+      _player.stream.height.listen((_) => _videoSizeController.add(videoSize)),
     ]);
+    // media_kit's own track list lacks the forced mark and is emptied when a
+    // file ends, so both lists are read from mpv, which formats them as JSON.
+    unawaited(
+      _native.observeProperty('track-list', (value) async => _tracksController.add(_tracks = parseTracks(value))),
+    );
+    unawaited(
+      _native.observeProperty(
+        'chapter-list',
+        (value) async => _chaptersController.add(_chapters = parseChapters(value)),
+      ),
+    );
     unawaited(
       _native.observeProperty('mute', (value) async {
         _muted = value == 'yes';
@@ -50,6 +67,10 @@ class MpvEngine implements PlayerEngine {
   /// is waited for to the end; see [runUntilFrameShown].
   static const stepTimeout = Duration(seconds: 3);
 
+  /// The same for [seekAndSettle]. Short, because a keyframe seek that lands
+  /// on the frame already shown may give no sign at all.
+  static const settleTimeout = Duration(milliseconds: 500);
+
   late final Player _player;
   late final VideoController _video;
   NativePlayer get _native => _player.platform as NativePlayer;
@@ -57,18 +78,34 @@ class MpvEngine implements PlayerEngine {
   final _subscriptions = <StreamSubscription<Object?>>[];
   final _stateController = StreamController<EngineState>.broadcast();
   final _mutedController = StreamController<bool>.broadcast();
-  final _tracks = StreamController<List<MediaTrack>>.broadcast();
+  final _tracksController = StreamController<List<MediaTrack>>.broadcast();
+  final _chaptersController = StreamController<List<Chapter>>.broadcast();
+  final _videoSizeController = StreamController<Size?>.broadcast();
   final _seekingController = StreamController<bool>.broadcast();
+  List<MediaTrack> _tracks = const [];
+  List<Chapter> _chapters = const [];
   bool _opened = false;
   bool _muted = false;
   bool _seeking = false;
   String _demuxerSeekOffset = '0';
+  bool _offsetOverridden = false;
+  bool _isMpegTs = false;
   EngineState _state = EngineState.idle;
 
   @override
-  Future<void> open(Uri uri, {Map<String, String> httpHeaders = const {}, String? fileName, bool play = true}) async {
-    _demuxerSeekOffset = hrSeekDemuxerOffsetFor(fileName ?? uri.path);
+  Future<void> open(
+    Uri uri, {
+    Map<String, String> httpHeaders = const {},
+    String? fileName,
+    bool play = true,
+    Duration start = Duration.zero,
+  }) async {
+    final name = fileName ?? uri.path;
+    _isMpegTs = isMpegTs(name);
+    _demuxerSeekOffset = hrSeekDemuxerOffsetFor(name);
+    if (Platform.isAndroid) await _useSystemFont();
     await _native.setProperty('hr-seek-demuxer-offset', _demuxerSeekOffset);
+    await _native.setProperty('start', start > Duration.zero ? _seconds(start) : 'none');
     // media_kit passes httpHeaders to mpv's `http-header-fields` option.
     await _player.open(
       Media(uri.scheme == 'file' ? uri.toFilePath() : uri.toString(), httpHeaders: httpHeaders),
@@ -76,6 +113,18 @@ class MpvEngine implements PlayerEngine {
     );
     _opened = true;
     _emitState();
+  }
+
+  /// Android has no font lookup that libass can use, so subtitles without
+  /// embedded fonts (all SRT, some ASS) would stay invisible. This gives it
+  /// the system's Roboto, in a folder of its own because libass loads every
+  /// font in the folder into memory. Roboto has no Japanese characters.
+  Future<void> _useSystemFont() async {
+    final folder = Directory('${(await getApplicationSupportDirectory()).path}/subtitle-fonts');
+    final link = Link('${folder.path}/Roboto-Regular.ttf');
+    if (!await link.exists()) await link.create('/system/fonts/Roboto-Regular.ttf', recursive: true);
+    await _native.setProperty('sub-fonts-dir', folder.path);
+    await _native.setProperty('sub-font', 'Roboto');
   }
 
   @override
@@ -88,12 +137,36 @@ class MpvEngine implements PlayerEngine {
   Future<void> playOrPause() => _player.playOrPause();
 
   @override
-  Future<void> seekTo(Duration position, {SeekMode mode = SeekMode.exact}) =>
-      _native.command(seekCommand(position, relative: false, mode: mode));
+  Future<void> seekTo(Duration position, {SeekMode mode = SeekMode.exact}) async =>
+      _native.command(seekCommand(position, relative: false, mode: await _resolve(mode)));
 
   @override
-  Future<void> seekBy(Duration offset, {SeekMode mode = SeekMode.exact}) =>
-      _native.command(seekCommand(offset, relative: true, mode: mode));
+  Future<void> seekBy(Duration offset, {SeekMode mode = SeekMode.exact}) async =>
+      _native.command(seekCommand(offset, relative: true, mode: await _resolve(mode)));
+
+  @override
+  Future<void> seekAndSettle(Duration position, {SeekMode mode = SeekMode.responsive}) async {
+    await _untilShown(
+      FrameCommand.seek,
+      seekCommand(position, relative: false, mode: await _resolve(mode)),
+      noSignTimeout: settleTimeout,
+      // Playback moves the position by itself; only a jump is a sign then.
+      minMove: _player.state.playing ? const Duration(seconds: 1) : Duration.zero,
+    );
+  }
+
+  Future<SeekMode> _resolve(SeekMode mode) async {
+    if (mode != SeekMode.responsive) return mode;
+    if (_isMpegTs) return SeekMode.keyframe;
+    final hwdec = await _native.getProperty('hwdec-current');
+    return responsiveSeekMode(
+      mpegTs: false,
+      codec: await _native.getProperty('video-format'),
+      hardware: hwdec.isNotEmpty && hwdec != 'no',
+      width: int.tryParse(await _native.getProperty('video-params/w')) ?? 0,
+      height: int.tryParse(await _native.getProperty('video-params/h')) ?? 0,
+    );
+  }
 
   @override
   Future<bool> stepForward() => _step('frame-step', backward: false);
@@ -102,17 +175,33 @@ class MpvEngine implements PlayerEngine {
   /// to the frame before. Exact in every benchmark run; reverse playback
   /// mode is deliberately not used (docs/ARCHITECTURE.md, section 3).
   @override
-  Future<bool> stepBackward() => _step('frame-back-step', backward: true);
+  Future<bool> stepBackward() {
+    Future<bool> step() => _step('frame-back-step', backward: true);
+    // On the phone offset 0 was usually faster and more exact than the 3 s
+    // that Windows needs, but it can get stuck on a keyframe.
+    if (!Platform.isAndroid || !_isMpegTs || _offsetOverridden) return step();
+    return stepBackWithRetry(
+      step: step,
+      position: currentPosition,
+      setOffset: (offset) => _native.setProperty('hr-seek-demuxer-offset', offset),
+      normalOffset: _demuxerSeekOffset,
+    );
+  }
 
   Future<bool> _step(String command, {required bool backward}) =>
       _untilShown(backward ? FrameCommand.backward : FrameCommand.forward, [command]);
 
   /// Benchmark only; expects the engine paused (see [runUntilFrameShown]).
   @override
-  Future<bool> seekAndWait(Duration time, {required bool relative, SeekMode mode = SeekMode.exact}) =>
-      _untilShown(FrameCommand.seek, seekCommand(time, relative: relative, mode: mode));
+  Future<bool> seekAndWait(Duration time, {required bool relative, SeekMode mode = SeekMode.exact}) async =>
+      _untilShown(FrameCommand.seek, seekCommand(time, relative: relative, mode: await _resolve(mode)));
 
-  Future<bool> _untilShown(FrameCommand kind, List<String> command) => runUntilFrameShown(
+  Future<bool> _untilShown(
+    FrameCommand kind,
+    List<String> command, {
+    Duration? noSignTimeout,
+    Duration minMove = Duration.zero,
+  }) => runUntilFrameShown(
     kind: kind,
     send: () => _native.command(command),
     positions: _player.stream.position,
@@ -120,6 +209,8 @@ class MpvEngine implements PlayerEngine {
     seeking: _seekingController.stream,
     isSeeking: () => _seeking,
     timeout: stepTimeout,
+    noSignTimeout: noSignTimeout,
+    minMove: minMove,
   );
 
   @override
@@ -157,10 +248,10 @@ class MpvEngine implements PlayerEngine {
   /// mpv reads the option at every seek, so the override applies from the
   /// next seek or back step on.
   @override
-  Future<void> overrideDemuxerSeekOffset(Duration? offset) => _native.setProperty(
-    'hr-seek-demuxer-offset',
-    offset == null ? _demuxerSeekOffset : (offset.inMicroseconds / 1e6).toString(),
-  );
+  Future<void> overrideDemuxerSeekOffset(Duration? offset) {
+    _offsetOverridden = offset != null;
+    return _native.setProperty('hr-seek-demuxer-offset', offset == null ? _demuxerSeekOffset : _seconds(offset));
+  }
 
   @override
   Future<void> setSpeed(double speed) => _player.setRate(speed);
@@ -169,17 +260,34 @@ class MpvEngine implements PlayerEngine {
   Future<void> setMuted(bool muted) => _native.setProperty('mute', muted ? 'yes' : 'no');
 
   @override
+  Future<void> selectTrack(TrackKind kind, String? id) => _native.setProperty(switch (kind) {
+    TrackKind.video => 'vid',
+    TrackKind.audio => 'aid',
+    TrackKind.subtitle => 'sid',
+  }, id ?? 'no');
+
+  @override
   Duration get position => _player.state.position;
   @override
   Duration get duration => _player.state.duration;
   @override
   EngineState get state => _state;
   @override
+  bool get playing => _player.state.playing;
+  @override
   double get speed => _player.state.rate;
   @override
   bool get muted => _muted;
   @override
-  List<MediaTrack> get tracks => _tracksOf(_player.state.tracks);
+  List<MediaTrack> get tracks => _tracks;
+  @override
+  List<Chapter> get chapters => _chapters;
+  @override
+  Size? get videoSize {
+    final PlayerState(:width, :height) = _player.state;
+    if (width == null || height == null || width <= 0 || height <= 0) return null;
+    return Size(width.toDouble(), height.toDouble());
+  }
 
   @override
   Stream<Duration> get positionStream => _player.stream.position;
@@ -188,16 +296,26 @@ class MpvEngine implements PlayerEngine {
   @override
   Stream<EngineState> get stateStream => _stateController.stream;
   @override
+  Stream<bool> get playingStream => _player.stream.playing;
+  @override
   Stream<double> get speedStream => _player.stream.rate;
   @override
   Stream<bool> get mutedStream => _mutedController.stream;
   @override
-  Stream<List<MediaTrack>> get tracksStream => _tracks.stream;
+  Stream<List<MediaTrack>> get tracksStream => _tracksController.stream;
+  @override
+  Stream<List<Chapter>> get chaptersStream => _chaptersController.stream;
+  @override
+  Stream<Size?> get videoSizeStream => _videoSizeController.stream;
   @override
   Stream<String> get errorStream => _player.stream.error;
 
   @override
-  Widget buildView() => Video(controller: _video, controls: NoVideoControls, fill: Colors.black);
+  Widget buildView({BoxFit fit = BoxFit.contain}) =>
+      // Video also keeps the screen on while playing, and pauses when Android
+      // stops the activity (left without picture-in-picture, screen off, or
+      // picture-in-picture closed). Both are its defaults.
+      Video(controller: _video, controls: NoVideoControls, fill: Colors.black, fit: fit);
 
   @override
   Future<void> dispose() async {
@@ -207,7 +325,9 @@ class MpvEngine implements PlayerEngine {
     await _player.dispose();
     await _stateController.close();
     await _mutedController.close();
-    await _tracks.close();
+    await _tracksController.close();
+    await _chaptersController.close();
+    await _videoSizeController.close();
     await _seekingController.close();
   }
 
@@ -218,19 +338,36 @@ class MpvEngine implements PlayerEngine {
     _state = next;
     _stateController.add(next);
   }
-
-  static List<MediaTrack> _tracksOf(Tracks t) => [
-    for (final v in t.video.where(_isReal))
-      MediaTrack(id: v.id, kind: TrackKind.video, title: v.title, language: v.language, codec: v.codec),
-    for (final a in t.audio.where(_isReal))
-      MediaTrack(id: a.id, kind: TrackKind.audio, title: a.title, language: a.language, codec: a.codec),
-    for (final s in t.subtitle.where(_isReal))
-      MediaTrack(id: s.id, kind: TrackKind.subtitle, title: s.title, language: s.language, codec: s.codec),
-  ];
-
-  // media_kit lists mpv's 'auto' and 'no' choices as tracks.
-  static bool _isReal(dynamic track) => track.id != 'auto' && track.id != 'no';
 }
+
+/// mpv's `track-list` property. Unknown kinds and cover art are left out.
+@visibleForTesting
+List<MediaTrack> parseTracks(String json) => [
+  for (final t in (jsonDecode(json) as List).cast<Map<String, dynamic>>())
+    if (_trackKinds[t['type']] case final TrackKind kind when t['albumart'] != true)
+      MediaTrack(
+        id: '${t['id']}',
+        kind: kind,
+        title: t['title'] as String?,
+        language: t['lang'] as String?,
+        codec: t['codec'] as String?,
+        isDefault: t['default'] == true,
+        isForced: t['forced'] == true,
+        isSelected: t['selected'] == true,
+      ),
+];
+
+const _trackKinds = {'video': TrackKind.video, 'audio': TrackKind.audio, 'sub': TrackKind.subtitle};
+
+/// mpv's `chapter-list` property, in time order.
+@visibleForTesting
+List<Chapter> parseChapters(String json) => [
+  for (final c in (jsonDecode(json) as List).cast<Map<String, dynamic>>())
+    Chapter(
+      start: Duration(microseconds: ((c['time'] as num) * 1e6).round()),
+      title: c['title'] as String?,
+    ),
+]..sort((a, b) => a.start.compareTo(b.start));
 
 /// mpv's hardware decoding choice per platform.
 ///
@@ -256,13 +393,57 @@ String? defaultHwdec(String operatingSystem) => operatingSystem == 'windows' ? '
 /// have an index and keep 0, which avoids decoding the extra seconds.
 @visibleForTesting
 String hrSeekDemuxerOffsetFor(String? fileName) {
-  final name = fileName?.toLowerCase() ?? '';
-  return name.endsWith('.ts') ? '3' : '0';
+  return isMpegTs(fileName ?? '') ? '3' : '0';
 }
 
 @visibleForTesting
+bool isMpegTs(String fileName) => fileName.toLowerCase().endsWith('.ts');
+
+/// What [SeekMode.responsive] means for a file. On the phone an exact seek
+/// took 1.5 to 7 s in `.ts` files and in AV1 decoded in software at 1080p, a
+/// keyframe seek 0.3 to 0.8 s (docs/ARCHITECTURE.md, section 3). Everything
+/// else is exact: keyframes in anime can be 10 s apart, so a keyframe seek
+/// could miss a 10 s jump completely.
+@visibleForTesting
+SeekMode responsiveSeekMode({
+  required bool mpegTs,
+  required String codec,
+  required bool hardware,
+  required int width,
+  required int height,
+}) {
+  // Either side counts, so cropped 1920x800 and vertical video are included.
+  final slowAv1 = codec == 'av1' && !hardware && (width >= 1920 || height >= 1080);
+  return mpegTs || slowAv1 ? SeekMode.keyframe : SeekMode.exact;
+}
+
+/// One back step with `hr-seek-demuxer-offset` 0, repeated with
+/// [normalOffset] if the picture did not move back. The engine's position
+/// decides, because a stuck step also ends its seek like a good one.
+@visibleForTesting
+Future<bool> stepBackWithRetry({
+  required Future<bool> Function() step,
+  required Future<Duration> Function() position,
+  required Future<void> Function(String offset) setOffset,
+  required String normalOffset,
+}) async {
+  final before = await position();
+  try {
+    await setOffset('0');
+    final shown = await step();
+    if (await position() < before) return shown;
+  } finally {
+    await setOffset(normalOffset);
+  }
+  return step();
+}
+
+String _seconds(Duration time) => (time.inMicroseconds / Duration.microsecondsPerSecond).toStringAsFixed(6);
+
+@visibleForTesting
 List<String> seekCommand(Duration time, {required bool relative, required SeekMode mode}) {
-  final seconds = (time.inMicroseconds / Duration.microsecondsPerSecond).toStringAsFixed(6);
+  assert(mode != SeekMode.responsive, 'resolve it first');
+  final seconds = _seconds(time);
   final flags = '${relative ? 'relative' : 'absolute'}+${mode == SeekMode.exact ? 'exact' : 'keyframes'}';
   return ['seek', seconds, flags];
 }
@@ -297,9 +478,11 @@ enum FrameCommand { forward, backward, seek }
 /// - Any command is also done when the position, re-read on every position
 ///   event and whenever `seeking` clears, has moved outside a seek: for a
 ///   back step it must be earlier than the start, so playback still ticking
-///   forward cannot complete it; a seek ([FrameCommand.seek], benchmark
-///   only, engine paused) accepts any move.
-/// After [timeout] without completion the command counts as having moved
+///   forward cannot complete it; a seek ([FrameCommand.seek]) accepts any
+///   move of at least [minMove].
+/// [minMove] is how far the position must move to count, for seeks during
+/// playback. [noSignTimeout] replaces [timeout] for the wait after sending.
+/// After that timeout without completion the command counts as having moved
 /// nothing (first or last frame, or a stuck step) and completes false,
 /// unless mpv is still seeking; then the end of that seek decides, so the
 /// next command is not sent into it.
@@ -312,6 +495,8 @@ Future<bool> runUntilFrameShown({
   required Stream<bool> seeking,
   required bool Function() isSeeking,
   required Duration timeout,
+  Duration? noSignTimeout,
+  Duration minMove = Duration.zero,
 }) async {
   if (isSeeking()) {
     await Future.any([seeking.firstWhere((s) => !s, orElse: () => false), Future<void>.delayed(timeout)]);
@@ -324,7 +509,7 @@ Future<bool> runUntilFrameShown({
   bool moved() {
     final p = latest;
     if (p == null) return false;
-    return kind == FrameCommand.backward ? p < from : p != from;
+    return kind == FrameCommand.backward ? p < from : p != from && (p - from).abs() >= minMove;
   }
 
   void finish(bool signalled) {
@@ -346,7 +531,7 @@ Future<bool> runUntilFrameShown({
       if (!isSeeking() && moved()) finish(true);
     }),
   ];
-  final timer = Timer(timeout, () {
+  final timer = Timer(noSignTimeout ?? timeout, () {
     timedOut = true;
     if (!isSeeking()) finish(false);
   });
