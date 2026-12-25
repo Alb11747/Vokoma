@@ -435,6 +435,41 @@ void main() {
       await leave(tester);
       await io(tester);
     });
+
+    testWidgets('and is opened again, does not get louder after it was heard', (tester) async {
+      PlayerScreen.createEngine = () {
+        final engine = FakeEngine(audio: true)..duration = const Duration(minutes: 24);
+        engines.add(engine);
+        return engine;
+      };
+      final late = Completer<Object?>();
+      answers['/api/files/f-i1/previews'] = () => late.future;
+      watched('i1');
+      await start(tester, open: false);
+      await tester.tap(find.text('Episode i1'));
+      // Opening waits up to 500 ms for the loudness.
+      await io(tester);
+      await io(tester);
+      final engine = engines.single;
+      expect(engine.playing, isTrue);
+      late.complete({
+        'previewId': 'p',
+        'state': 'ready',
+        'images': null,
+        'loudness': [-31],
+      });
+      await io(tester);
+      engine
+        ..ended = true
+        ..states.add(EngineState.ended);
+      await tester.pump();
+      await tester.tap(find.descendant(of: find.byType(ConnectionLostPanel), matching: find.text('Try again')));
+      await io(tester);
+      expect(engine.calls.where((c) => c.startsWith('open')), hasLength(2));
+      expect(engine.calls.where((c) => c.startsWith('gain') && c != 'gain 0.0'), isEmpty);
+      await leave(tester);
+      await io(tester);
+    });
   });
 
   testWidgets('file lists show progress and the watched mark, and the menu changes it', (tester) async {

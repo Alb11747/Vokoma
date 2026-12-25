@@ -320,14 +320,22 @@ class MpvEngine implements PlayerEngine {
   /// `opensles` that media_kit chooses, can use a given session. Playback
   /// goes on without the effect if anything here fails.
   Future<int?> _startEffect() async {
-    final session = await _effects.invokeMethod<int>('start');
-    if (session != null) {
-      await _native.setProperty('audiotrack-session-id', '$session');
-      await _native.setProperty('ao', 'audiotrack,opensles');
-      // Once the output is open, or when it changes, it can be another one.
-      await _native.observeProperty('current-ao', (_) => _applyLoudness());
+    int? session;
+    try {
+      session = await _effects.invokeMethod<int>('start');
+      if (session != null) {
+        await _native.setProperty('audiotrack-session-id', '$session');
+        await _native.setProperty('ao', 'audiotrack,opensles');
+        // Once the output is open, or when it changes, it can be another one.
+        await _native.observeProperty('current-ao', (_) => _applyLoudness());
+      }
+      return session;
+    } catch (error) {
+      // For example when the player is closed while a file is being opened.
+      debugPrint('No sound effect: $error');
+      if (session != null) await _effects.invokeMethod<void>('stop', {'session': session});
+      return null;
     }
-    return session;
   }
 
   @override

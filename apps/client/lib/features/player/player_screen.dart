@@ -133,12 +133,13 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
   bool _heard = false;
 
   /// The loudness can arrive minutes after a video was opened for the first
-  /// time. The sound must not change then, unless nothing was played yet.
+  /// time. Once anything was played, it is not even kept: choosing another
+  /// track or opening the file again after a lost connection would apply it.
   void _onPreviews() {
-    if (_controller.loudness != null || _previews.loudness == null) return;
+    if (_heard || _controller.loudness != null || _previews.loudness == null) return;
     _controller.loudness = _previews.loudness;
     final audio = selected(_engine.tracks, TrackKind.audio)?.id;
-    if (!_heard && _pending == null && audio != null) unawaited(_controller.selectAudio(audio));
+    if (_pending == null && audio != null) unawaited(_controller.selectAudio(audio));
   }
 
   Future<void> _start() async {
