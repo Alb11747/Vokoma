@@ -72,6 +72,19 @@ void main() {
     engine.finishStep();
   });
 
+  testWidgets('the replay icon goes away after seeking back while paused', (tester) async {
+    engine
+      ..playing = false
+      ..ended = true;
+    await show(tester);
+    await tap(tester);
+    expect(find.byIcon(Icons.replay), findsOneWidget);
+    engine.ended = false;
+    engine.states.add(engine.state);
+    await tester.pump();
+    expect(find.byIcon(Icons.play_arrow), findsOneWidget);
+  });
+
   testWidgets('a double-tap jumps by the setting and leaves the controls hidden', (tester) async {
     await settings.setDoubleTapSeek(15);
     await show(tester);

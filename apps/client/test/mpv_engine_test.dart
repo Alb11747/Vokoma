@@ -237,6 +237,17 @@ void main() {
       });
     });
 
+    test('a command ends without a frame when the engine closes', () {
+      fakeAsync((async) {
+        start(FrameCommand.backward);
+        async.flushMicrotasks();
+        seek(true);
+        seeking.close();
+        async.flushMicrotasks();
+        expect(result, isFalse);
+      });
+    });
+
     test('a seek during playback completes on a jump, not on ticks', () {
       fakeAsync((async) {
         start(FrameCommand.seek, minMove: const Duration(seconds: 1));

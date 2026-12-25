@@ -67,7 +67,9 @@ MediaTrack? chooseSubtitle(List<MediaTrack> tracks, MediaTrack? audio, {TrackPre
     if (match != null) return match;
   }
 
-  if (playableLanguages(tracks).contains('en')) return _find(subtitles, SubtitleKind.signs, 'en');
+  if (playableLanguages(tracks).contains('en')) {
+    return _find(subtitles, SubtitleKind.signs, 'en') ?? _find(subtitles, SubtitleKind.signs, null);
+  }
   return _find(subtitles, SubtitleKind.full, 'en') ??
       _find(subtitles, SubtitleKind.signs, 'en') ??
       // Many fansubs leave the language out. One without a name is most
@@ -92,8 +94,8 @@ String? switchTarget(List<MediaTrack> tracks) {
 MediaTrack? selected(List<MediaTrack> tracks, TrackKind kind) =>
     tracks.where((t) => t.kind == kind && t.isSelected).firstOrNull;
 
-SubtitleChoice describeSubtitle(MediaTrack? track) =>
-    track == null ? SubtitleChoice.off : SubtitleChoice(subtitleKindOf(track), language: languageOf(track));
+SubtitleChoice describeSubtitle(MediaTrack? track, List<MediaTrack> tracks) =>
+    track == null ? SubtitleChoice.off : SubtitleChoice(_kindAmong(track, tracks), language: languageOf(track));
 
 MediaTrack? _chooseAudio(List<MediaTrack> tracks, List<String> languages) {
   final audio = tracks.where((t) => t.kind == TrackKind.audio).toList();
@@ -106,7 +108,7 @@ MediaTrack? _chooseAudio(List<MediaTrack> tracks, List<String> languages) {
 }
 
 MediaTrack? _find(List<MediaTrack> subtitles, SubtitleKind kind, String? language) {
-  final matches = subtitles.where((t) => subtitleKindOf(t) == kind && languageOf(t) == language);
+  final matches = subtitles.where((t) => _kindAmong(t, subtitles) == kind && languageOf(t) == language);
   // Captions for the hard of hearing also describe sounds.
   return _preferDefault(matches.where((t) => !_captions.hasMatch(t.title ?? ''))) ?? _preferDefault(matches);
 }
@@ -130,6 +132,21 @@ SubtitleKind subtitleKindOf(MediaTrack track) {
   if (_full.hasMatch(title) && !_noDialogue.hasMatch(title)) return SubtitleKind.full;
   if (_signs.hasMatch(title) || _noDialogue.hasMatch(title) || track.isForced) return SubtitleKind.signs;
   return SubtitleKind.full;
+}
+
+/// [subtitleKindOf], unless the forced mark is the only sign and another track
+/// of that language is named signs. Then the mark is wrong and [track] is full.
+SubtitleKind _kindAmong(MediaTrack track, List<MediaTrack> tracks) {
+  final kind = subtitleKindOf(track);
+  if (kind != SubtitleKind.signs || _signs.hasMatch(track.title ?? '')) return kind;
+  final named = tracks.any(
+    (t) =>
+        t.kind == TrackKind.subtitle &&
+        languageOf(t) == languageOf(track) &&
+        subtitleKindOf(t) == SubtitleKind.signs &&
+        _signs.hasMatch(t.title ?? ''),
+  );
+  return named && !_noDialogue.hasMatch(track.title ?? '') ? SubtitleKind.full : kind;
 }
 
 const _languages = {

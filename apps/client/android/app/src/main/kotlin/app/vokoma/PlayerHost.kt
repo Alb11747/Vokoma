@@ -18,6 +18,7 @@ import android.net.Network
 import android.net.NetworkCapabilities
 import android.os.Build
 import android.provider.Settings
+import android.util.Log
 import android.util.Rational
 import android.view.OrientationEventListener
 import androidx.annotation.RequiresApi
@@ -159,8 +160,14 @@ class PlayerHost(private val activity: MainActivity, engine: FlutterEngine) {
         return params.build()
     }
 
-    // False when the user has turned picture-in-picture off for the app.
-    private fun enterPip() = pip && activity.enterPictureInPictureMode(pipParams())
+    // False when the user has turned picture-in-picture off for the app, or
+    // when Android refuses it in the activity's current state.
+    private fun enterPip() = try {
+        pip && activity.enterPictureInPictureMode(pipParams())
+    } catch (e: IllegalStateException) {
+        Log.w("PlayerHost", "Picture-in-picture refused", e)
+        false
+    }
 
     // Before Android 12 there is no automatic entry.
     fun onUserLeaveHint() {
