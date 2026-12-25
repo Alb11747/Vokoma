@@ -12,7 +12,7 @@ import { mkdir, realpath } from "node:fs/promises";
 import path from "node:path";
 import type { Config } from "./config.js";
 import { rootSchema } from "./config.js";
-import { openDatabase, transaction } from "./db.js";
+import { openDatabase } from "./db.js";
 import { Auth } from "./auth.js";
 import { Files } from "./library/files.js";
 import { Items } from "./library/items.js";
@@ -248,10 +248,8 @@ export async function buildApp(
     async (req) => {
       const { row, handle } = await files.get(req.params.fileId);
       try {
-        const metadata = await probe(db, row, handle);
-        // The duration may be new, and with it what counts as watched.
-        transaction(db, () => items.publish(row.item_id));
-        return metadata;
+        // A new duration can change what counts as watched.
+        return await probe(db, row, handle, () => items.publish(row.item_id));
       } finally {
         await handle.close();
       }

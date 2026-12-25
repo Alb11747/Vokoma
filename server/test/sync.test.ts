@@ -6,6 +6,7 @@ import {
   readFile,
   rename,
   rm,
+  symlink,
   unlink,
   writeFile,
 } from "node:fs/promises";
@@ -132,7 +133,7 @@ const stable = ({ serverTime, ...rest }: Answer) => {
   assert.ok(Math.abs(serverTime - Date.now()) < 5000);
   return rest;
 };
-const only = (answer: Answer): Item => {
+const only = (answer: Pick<Answer, "items">): Item => {
   assert.equal(answer.items.length, 1);
   return answer.items[0]!;
 };
@@ -200,36 +201,123 @@ test("fast and slow clocks do not decide which position is newest", async () => 
   assert.ok(only(await slow.sync()).position!.at <= Date.now());
 });
 
-test("the same request again changes nothing, also after another device's change", async () => {
-  const a = await login();
-  const b = await login();
-  const { itemId } = await addStream(a);
-  const request = {
-    since: 0,
-    deviceTime: a.now(),
-    changes: [
-      a.position(itemId, 100, 20),
-      a.range(itemId, 0, 100, 20),
-      a.mark("markWatched", itemId, 20),
-      a.mark("markUnwatched", itemId, 30),
-      {
-        type: "trackPref",
-        rootId: "streams",
-        folder: "channel",
-        at: a.now(),
-        choice: { audioLanguage: "ja", subtitles: {} },
-      },
-    ],
-  };
-  const first = stable((await a.send(request)).json());
-  const second = stable((await a.send(request)).json());
-  assert.deepEqual(second, first);
-  const newer = await b.sync([b.position(itemId, 200, 10)]);
-  await new Promise((resolve) => setTimeout(resolve, 50));
-  const late: Answer = (await a.send(request)).json();
-  assert.deepEqual(late.items, newer.items);
-  assert.equal(late.cursor, newer.cursor);
+/** The sync code on the running server's database, with times under control. */
+function direct(t: import("node:test").TestContext, pageSize?: number) {
+  const db = openDatabase(path.join(config.dataDirectory, "vokoma.sqlite"));
+  t.after(() => db.close());
+  const items = new Items(db, config);
+  const log = { warn: assert.fail } as never;
+  return new Sync(db, items, new Files(config, db, items, log), pageSize);
+}
+test("changes sent again change nothing, also after another device's change", async (t) => {
+  const { itemId } = await addStream(await login());
+  const sync = direct(t);
+  const at = Date.now() - 60_000;
+  const position = { type: "position", itemId, durationMs: 1000 };
+  const changes = [
+    { ...position, at, positionMs: 100 },
+    { type: "range", itemId, at, kind: "played", startMs: 0, endMs: 100 },
+    { type: "markWatched", itemId, at },
+    { type: "markUnwatched", itemId, at: at - 10 },
+    {
+      type: "trackPref",
+      rootId: "streams",
+      folder: "channel",
+      at,
+      choice: { audioLanguage: "ja", subtitles: {} },
+    },
+  ];
+  // The device's clock is an hour ahead. Every attempt has a new deviceTime.
+  const send = (device: string, now: number, list: object[]) =>
+    sync.run(device, now, {
+      since: 0,
+      deviceTime: now + 3_600_000,
+      changes: list.map((c) => ({
+        ...c,
+        at: (c as { at: number }).at + 3_600_000,
+      })),
+    });
+  const first = stable(await send("a", at + 1000, changes));
+  assert.equal(only(first).position!.at, at);
+  assert.deepEqual(stable(await send("a", at + 9000, changes)), first);
+  const newer = await send("b", at + 9000, [
+    { ...position, at: at + 5000, positionMs: 200 },
+  ]);
+  const late = await send("a", at + 20_000, changes);
+  assert.deepEqual(stable(late), stable(newer));
   assert.equal(only(late).position!.positionMs, 200);
+});
+
+test("a newer change counts although its deviceTime was used before", async (t) => {
+  const { itemId } = await addStream(await login());
+  const sync = direct(t);
+  const now = Date.now();
+  const send = (device: string, receivedAt: number, positionMs: number) =>
+    sync.run(device, receivedAt, {
+      since: 0,
+      deviceTime: 5000,
+      changes: [
+        { type: "position", itemId, at: 5000, positionMs, durationMs: null },
+      ],
+    });
+  await send("a", now - 9000, 1);
+  await send("b", now - 5000, 2);
+  assert.equal(only(await send("a", now, 3)).position!.positionMs, 3);
+});
+
+test("a device ahead of a restored server gets everything, also when it sends changes", async () => {
+  const device = await login();
+  const one = await addStream(device, "Part 1");
+  const two = await addStream(device, "Part 2");
+  const { cursor } = await device.sync([device.position(one.itemId, 1)]);
+  const answer = await device.sync(
+    [device.position(two.itemId, 2)],
+    cursor + 1,
+  );
+  assert.equal(answer.items.length, 2);
+});
+
+test("an empty library folder is an unmounted disk, not deleted files", async () => {
+  const device = await login();
+  const { itemId } = await addStream(device);
+  const first = await device.sync([device.position(itemId, 77)]);
+  await rename(path.join(streams, "channel"), path.join(scratch, "away"));
+  assert.deepEqual((await device.sync([], first.cursor)).items, []);
+  assert.deepEqual(await device.list("streams", ""), []);
+  const missing = await app.inject({
+    url: "/api/roots/streams/entries?path=channel",
+    headers: device.headers(),
+  });
+  assert.equal(missing.statusCode, 404);
+  assert.equal(only(await device.sync()).file!.name, "Part 1.ts");
+  // With anything else in the library, the folder really is gone.
+  await mkdir(path.join(streams, "other"));
+  assert.equal(only(await device.sync([], first.cursor)).file, null);
+});
+
+test("a file with an uppercase extension is noticed when it comes back", async () => {
+  const device = await login();
+  await writeFile(stream("Part 1.MKV"), "archive");
+  const [file] = await device.list("streams", "channel");
+  const first = await device.sync([device.position(file!.itemId, 1)]);
+  await rename(stream("Part 1.MKV"), path.join(scratch, "away"));
+  const gone = await device.sync([], first.cursor);
+  assert.equal(only(gone).file, null);
+  await rename(path.join(scratch, "away"), stream("Part 1.MKV"));
+  const back = await device.sync([], gone.cursor);
+  assert.equal(only(back).file!.fileId, file!.fileId);
+});
+
+test("an unreadable file does not make every sync read its folder again", async (t) => {
+  const device = await login();
+  const { itemId } = await addStream(device);
+  const { cursor } = await device.sync([device.position(itemId, 1)]);
+  // Refused for everyone, also root: a link that leaves the library.
+  await rename(stream("Part 1.ts"), path.join(scratch, "outside.ts"));
+  await symlink(path.join(scratch, "outside.ts"), stream("Part 1.ts"));
+  const list = t.mock.method(Files.prototype, "list");
+  assert.deepEqual((await device.sync([], cursor)).items, []);
+  assert.equal(list.mock.callCount(), 0);
 });
 
 test("changes reach the same state in every order", async () => {
@@ -438,6 +526,7 @@ test("an archive that replaces its recording keeps the state, without anyone ope
 test("a deleted file leaves the item and its state, and can come back", async () => {
   const device = await login();
   const { itemId } = await addStream(device);
+  await mkdir(path.join(streams, "other"));
   const first = await device.sync([device.position(itemId, 77)]);
   await rename(path.join(streams, "channel"), path.join(scratch, "away"));
   const gone = await device.sync([device.position(itemId, 88)], first.cursor);

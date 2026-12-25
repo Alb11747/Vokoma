@@ -20,11 +20,13 @@ export function isWatched(
   if (!durationMs || durationMs <= 0) return false;
   if (kind !== "stream")
     return sum(gaps(ranges, 0, durationMs)) <= durationMs * 0.2;
-  let start = settings.ignoreStartMinutes * MINUTE;
-  let end = durationMs - settings.ignoreEndMinutes * MINUTE;
-  // A short recording lies almost completely inside the ignored parts, and
-  // would count as watched without being opened. Judge all of it instead.
-  if (end - start < MINUTE) [start, end] = [0, durationMs];
+  const ignoredStart = settings.ignoreStartMinutes * MINUTE;
+  const ignoredEnd = settings.ignoreEndMinutes * MINUTE;
+  // In a short recording the ignored parts are most of it, and it would count
+  // as watched after a minute. Judge all of it instead.
+  const long = durationMs >= 3 * (ignoredStart + ignoredEnd);
+  const start = long ? ignoredStart : 0;
+  const end = long ? durationMs - ignoredEnd : durationMs;
   const missed = gaps(ranges, start, end);
   const total = sum(missed);
   return (

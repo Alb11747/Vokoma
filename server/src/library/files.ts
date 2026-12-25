@@ -124,7 +124,11 @@ export class Files {
       // safeOpen sees the raw path so ".." is refused before any normalisation.
       dir = await this.safeOpen(rootId, relative, "folder");
     } catch (error) {
-      if (error instanceof HttpError && error.statusCode === 404)
+      if (
+        error instanceof HttpError &&
+        error.statusCode === 404 &&
+        (await this.available(rootId))
+      )
         transaction(this.db, () =>
           this.publishMissing(rootId, folder, new Set(), new Set()),
         );
@@ -135,11 +139,13 @@ export class Files {
       [];
     // Files that could not be checked: neither listed nor known to be gone.
     const unknown = new Set<string>();
+    let available = true;
     try {
       const listing = await readdir(`/proc/self/fd/${dir.fd}`, {
         encoding: "buffer",
         withFileTypes: true,
       });
+      if (!listing.length) available = await this.available(rootId);
       for (const dirent of listing) {
         const raw = dirent.name;
         const name = raw.toString("utf8");
@@ -177,6 +183,7 @@ export class Files {
     } finally {
       await dir.close();
     }
+    if (!available) return { path: folder, entries };
     // Synchronous from here: one transaction, and only new or changed rows are written.
     transaction(this.db, () => {
       const changed = new Set<string>();
@@ -234,14 +241,29 @@ export class Files {
       }
     for (const id of changed) this.items.publish(id);
   }
-  private async exists(rootId: string, relative: string): Promise<boolean> {
+  /**
+   * Whether a library is there. The folder of an unmounted disk often still
+   * exists, but is empty; that says nothing about the files.
+   */
+  private async available(rootId: string): Promise<boolean> {
+    const root = this.config.roots.find((r) => r.id === rootId);
+    if (!root) return false;
+    if ((await readdir(root.path)).length) return true;
+    this.log.warn({ rootId }, "Library folder is empty; is its disk mounted?");
+    return false;
+  }
+  /** "unreadable" files exist, so reading their folder again would not help. */
+  private async check(
+    rootId: string,
+    relative: string,
+  ): Promise<"present" | "gone" | "unreadable"> {
     let handle: FileHandle | undefined;
     try {
       handle = await this.safeOpen(rootId, relative, "file");
-      return (await handle.stat()).size > 0;
+      return (await handle.stat()).size > 0 ? "present" : "gone";
     } catch (error) {
-      if (error instanceof HttpError) return false;
-      throw error;
+      if (!(error instanceof HttpError)) throw error;
+      return error.statusCode === 404 ? "gone" : "unreadable";
     } finally {
       await handle?.close();
     }
@@ -264,22 +286,28 @@ export class Files {
           if (stale.has(key)) return;
           try {
             const offered = this.items.offered(id);
-            let current = false;
-            if (offered) current = await this.exists(rootId, offered.path);
-            else {
-              current = true;
-              for (const candidate of this.items.possiblePaths(item))
-                if (await this.exists(rootId, candidate)) current = false;
+            if (offered) {
+              if ((await this.check(rootId, offered.path)) === "gone")
+                stale.set(key, { rootId, folder });
+              return;
             }
-            if (!current) stale.set(key, { rootId, folder });
+            for (const candidate of this.items.possiblePaths(item))
+              if ((await this.check(rootId, candidate)) === "present") {
+                stale.set(key, { rootId, folder });
+                return;
+              }
           } catch (err) {
             this.log.warn({ err, itemId: id }, "Could not check a file");
           }
         }),
       ),
     );
+    const available = new Map<string, boolean>();
     for (const { rootId, folder } of stale.values())
       try {
+        if (!available.has(rootId))
+          available.set(rootId, await this.available(rootId));
+        if (!available.get(rootId)) continue;
         await this.list(rootId, folder);
       } catch (err) {
         // A folder that is gone is an answer, and list() has recorded it.

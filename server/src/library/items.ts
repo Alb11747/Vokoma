@@ -53,6 +53,7 @@ export class Items {
       offered: db.prepare(
         "SELECT id,path,size,probe FROM media_file WHERE item_id=? AND missing=0 ORDER BY path LIKE '%.mkv' DESC, path LIMIT 1",
       ),
+      paths: db.prepare("SELECT path FROM media_file WHERE item_id=?"),
       state: db.prepare("SELECT * FROM item_state WHERE item_id=?"),
       saveState: db.prepare(
         "INSERT OR REPLACE INTO item_state(item_id,position_ms,position_duration_ms,position_at,position_device,marked_at,reset_at) VALUES(?,?,?,?,?,?,?)",
@@ -105,11 +106,17 @@ export class Items {
     this.statements.insert.run(id, rootId, folder, name, kind);
     return id;
   }
-  /** Paths an item's file could have, for one that has none right now. */
+  /** Paths an item's file had or could have, for one that has none right now. */
   possiblePaths(item: ItemRow): string[] {
-    return extensions.map((e) =>
-      path.posix.join(item.folder, `${item.name}.${e}`),
-    );
+    const known = this.statements.paths.all(item.id) as { path: string }[];
+    return [
+      ...new Set([
+        ...known.map((file) => file.path),
+        ...extensions.map((e) =>
+          path.posix.join(item.folder, `${item.name}.${e}`),
+        ),
+      ]),
+    ];
   }
   offered(id: string): OfferedFile | undefined {
     return this.statements.offered.get(id) as OfferedFile | undefined;
@@ -143,6 +150,8 @@ export class Items {
       state.resetAt,
     );
     this.statements.dropRanges.run(id);
+    // Not limited: only the user's own signed-in app writes these, and normal
+    // playback leaves a few thousand ranges at most.
     for (const r of state.ranges)
       this.statements.saveRange.run(id, r.kind, r.startMs, r.endMs, r.at);
     this.publish(id);
