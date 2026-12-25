@@ -52,7 +52,9 @@ class Copies(private val server: String, private val connect: Connect, private v
             try {
                 request.requestMethod = method
                 request.setRequestProperty("Authorization", "Bearer $token")
-                if (method == "POST") {
+                // Without a body, Android would label a DELETE as a form, which
+                // the server refuses.
+                if (method != "GET") {
                     request.doOutput = true
                     request.setRequestProperty("Content-Type", "application/json")
                     request.outputStream.use { it.write("{}".toByteArray()) }
