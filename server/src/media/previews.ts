@@ -24,6 +24,7 @@ import {
   imageCount,
   jpegOffsets,
   loudness,
+  neededPictures,
   previewArguments,
   sheet,
   spawnFfmpeg,
@@ -35,8 +36,8 @@ const GB = 1e9;
 const minute = 60_000;
 /** A file that failed is tried again after this time, or when it changed. */
 const failedFor = 7 * 24 * 60 * minute;
-/** The images are not used if keyframes are further apart on average. */
-const rareKeyframes = 30_000;
+/** The images are not used if pictures are further apart on average. */
+const rarePictures = 30_000;
 
 type Result = Pick<PreviewsStatus, "images" | "loudness">;
 type Job = {
@@ -283,12 +284,14 @@ export class Previews {
     handle: FileHandle,
     part: string,
   ): Promise<Result | null> {
-    const interval = this.files.kindOf(job.file_id) === "stream" ? 10 : 5;
+    const stream = this.files.kindOf(job.file_id) === "stream";
+    const interval = stream ? 10 : 5;
     const { video, audioTracks } = metadata;
     if (!video && !audioTracks.length) return { images: null, loudness: [] };
     const child = spawnFfmpeg(
       previewArguments(
         video?.index ?? null,
+        neededPictures(video?.codec ?? "", stream),
         audioTracks.map((track) => track.index),
         interval,
         part,
@@ -320,13 +323,13 @@ export class Previews {
       this.log.error({ code, stuck, report: report.slice(-3000) }, "ffmpeg");
       throw new Error(stuck ? "ffmpeg made no progress" : "ffmpeg failed");
     }
-    const { keyframes, images: count } = imageCount(report);
-    // In H.264 with open groups of pictures, ffmpeg finds few keyframes and
-    // puts them in the wrong order. Wrong images are worse than none.
+    const { pictures, images: count } = imageCount(report);
+    // See `neededPictures`. If a recording is not like that, there are too few
+    // pictures, and wrong images are worse than none.
     const duration = metadata.durationMs ?? 0;
     const usable =
       !!count &&
-      duration / keyframes < rareKeyframes &&
+      duration / pictures < rarePictures &&
       count * interval * 1000 > duration / 2;
     const data = usable ? await readFile(part) : Buffer.alloc(0);
     const offsets = jpegOffsets(data);

@@ -92,7 +92,7 @@ test("runtime image probes supported media and reports its stamped version", () 
               const result = await probe(db,row,handle,() => {});
               assert.equal(result.video.codec,f.video);
               assert.equal(result.audioTracks[0].codec,f.audio);
-              const making = spawnFfmpeg(previewArguments(result.video.index,[result.audioTracks[0].index],5,'/tmp/sheet'),handle,true);
+              const making = spawnFfmpeg(previewArguments(result.video.index,'nokey',[result.audioTracks[0].index],5,'/tmp/sheet'),handle,true);
               let log = '';
               making.stderr.on('data',(text) => log += text);
               assert.equal(await new Promise((resolve) => making.on('close',resolve)),0,log);

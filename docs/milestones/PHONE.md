@@ -14,7 +14,7 @@ Not in this milestone: AniList matching and series pages, grouping stream parts 
 | 2a. State on the server | Items, resume position, watched ranges, track preferences, sync endpoint | — |
 | 2b. State in the app | Local database, offline changes, continue row, resume | 1, 2a |
 | 3. Smaller copies | HEVC copies of long streams for download | 2a |
-| 4. Thumbnails and loudness | Seek-bar previews, even volume | 1, 3 (uses its job table) |
+| 4. Previews and loudness | Seek-bar previews, even volume | 1, 3 (uses its job table) |
 
 Each part is one pull request with an independent review, and ends in a nightly build. Parts 1 and 2a can be built at once: 1 changes only `apps/client`, 2a only `server` and `contracts`.
 
@@ -97,12 +97,25 @@ Recent recordings have about 8.4 Mbit/s, so a 6-hour stream is about 23 GB. The 
 - Known limit: the phone's check for finished copies can wait while its main download job is pending, for example during Android's delay after dropped connections.
 - Known limit: if the media disk is not mounted when the server looks for work, all queued copies fail and must be retried by hand.
 
-## Part 4: thumbnails and loudness
+## Part 4: previews and loudness
 
-- One pass over a file produces both the preview images and the loudness of every audio track, so a 23 GB recording is read from the media disk once. Sizes and intervals are in ARCHITECTURE.md, section 8. Measure one pass against separate seeks per image on a real 23 GB `.ts` before choosing.
-- It runs when an item is first opened or downloaded. It uses the `job` table from part 3 but has its own place beside the copies, so previews do not wait for a long copy. Playback never waits for it.
-- Images are capped at 10 GB, and the longest unused go first. Downloads store them and the loudness beside the video, count them in the budget and delete them with it, so both work offline.
-- The app applies a fixed gain towards −16 LUFS with a limiter. "Night mode" is a setting, off by default.
+**Measured** on a real recording of 6.8 hours and 25.6 GB (`.ts`, H.264 1080p60), at the lowest CPU and disk priority, on the busy server. The media disk reads about 150 MB/s.
+
+| Way | Time | CPU time | Read from the media disk |
+|---|---|---|---|
+| One pass, images and loudness | 6:40 min | 6:20 min | the whole file once |
+| A seek for each of the 2,430 images, estimated from 40 | about 12.5 min | about 7.5 min | a few MB per image |
+| The loudness alone | | about 1:10 min | the whole file, because sound and picture are mixed |
+
+- One pass over the file makes everything. Seeks would take longer and save nothing, because the loudness needs the whole file anyway. The pass is limited by decoding, not by the disk. During it, reading 1 MB at a random place of another recording took 96 ms instead of 73 ms in the median, and 146 ms instead of 143 ms at the 95th percentile. With heavier other work on the server a pass took 10 minutes. A 24-minute episode takes about 20 seconds.
+- It runs when a file is first opened or downloaded, one file at a time, the one asked for last first. It uses the `job` table from part 3 but has its own place beside the copies, so previews do not wait for a long copy. Playback never waits for it. Files changed in the last 5 minutes wait until they are finished. A file that fails is tried again after a week or when it has changed.
+- Image n covers the time from n intervals after the start, on the time line of the app and of smaller copies. During a break in the time stamps the picture before it stays.
+- Images are capped at 10 GB, and the longest unused go first. Downloads store them and the loudness beside the video, count them in the budget and delete them with it, so both work offline. Downloads of earlier versions get theirs the next time the app starts on an allowed network, if the server still has the file.
+- The app loads single sheets, and only the one under the finger. Streaming on mobile data needs the same consent as the video. Beside a saved video without images, they are loaded only on unmetered networks or with "Always allow".
+- The app applies a fixed gain towards −16 LUFS with a limiter, at most 15 dB up and 20 dB down. "Night mode" is a setting, off by default. If the loudness becomes known only while a video already plays, it counts from the next opening, so the volume never changes within a video.
+- On Android the gain, the limiter and night mode are Android's own `DynamicsProcessing` effect, because media_kit's libmpv has no such filters there. Where it does not work, for example before Android 9, loud videos are only made quieter.
+- Of recordings and AV1, only keyframes are decoded. Other H.264 and HEVC often has open groups of pictures; from the keyframes alone ffmpeg brought 18 of 89 out of order in one episode. There only B-pictures are skipped. On 14 random episodes the rest was in order and exactly like after full decoding.
+- Known limit: an image shows the last decoded picture before the middle of its interval. In anime such pictures can be up to 16 s apart, so the image can be that old.
 
 ## Checks
 

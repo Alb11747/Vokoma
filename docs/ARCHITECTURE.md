@@ -358,14 +358,23 @@ design is fixed.
 
 The recycle bin is a folder on the media disk, so moving a file there is instant.
 
-**Thumbnails.** The server builds sprite sheets (160×90; one frame per 10 s for streams,
-per 5 s for other video) from keyframes only, which is cheap. They are built when an
-item is first opened or queued for download, capped at 10 GB with oldest-unused
-eviction, and downloaded with offline copies so the seek bar works offline.
+**Thumbnails.** The server builds sheets of 5×5 JPEG images (320×180; one image per 10 s
+for streams, per 5 s for other video) without decoding every picture, which is cheap.
+160×90 was
+planned first, but looked clearly blurred at the size a phone shows; the larger images
+need about 20 MB for 6 hours, twice as much. They are built when an item is first
+opened or queued for download, capped at 10 GB with oldest-unused eviction, and
+downloaded with offline copies so the seek bar works offline. All sheets of a video are
+one file, of which the app reads parts.
 
 **Loudness.** The server measures each audio track once (EBU R128). The client applies
 a fixed gain towards −16 LUFS with a peak limiter. A fixed gain does not pump or change
-dynamics. An optional "night mode" adds compression for quiet dialogue.
+dynamics. An optional "night mode" adds compression for quiet dialogue. Windows uses
+mpv's filters for this. On Android media_kit's libmpv has neither a limiter nor a
+compressor, and its variant that has them is GPL, so Android's `DynamicsProcessing`
+effect does it on the audio session of mpv's `audiotrack` output. Where that output or
+the effect does not work, playback goes on without it, and loud videos are only turned
+down.
 
 **Auto speed (streams).** Two signals at first, both computed on the server: speech and
 silence from the loudness pass, and chat rate against the stream's own rolling
