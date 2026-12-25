@@ -565,6 +565,15 @@ test("a duration learned from the file reaches synced devices", async () => {
     [after.items[0].durationMs, after.items[0].watched],
     [durationMs, true],
   );
+  // A cached result writes nothing, so it does not wait for another writer.
+  const db = openDatabase(path.join(config.dataDirectory, "vokoma.sqlite"));
+  try {
+    db.exec("BEGIN IMMEDIATE");
+    const url = `/api/files/${file.fileId}`;
+    assert.equal((await app.inject({ url, headers })).statusCode, 200);
+  } finally {
+    db.close();
+  }
 });
 test("a data directory inside a media root is refused before anything is written", async () => {
   const root = config.roots[0]!.path;

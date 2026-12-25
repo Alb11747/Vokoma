@@ -29,8 +29,6 @@ type PrefRow = {
 };
 /** Recently played items checked per library folder on every sync. */
 const RECENT = 10;
-/** How long a request is remembered; repeats come within seconds. */
-const REMEMBER_MS = 24 * 3_600_000;
 
 export class Sync {
   private statements;
@@ -42,10 +40,6 @@ export class Sync {
   ) {
     this.statements = {
       counter: db.prepare("SELECT value FROM sync_counter"),
-      remember: db.prepare(
-        "INSERT INTO sync_request(device_id,device_time,received_at) VALUES(?,?,?) ON CONFLICT DO UPDATE SET received_at=received_at RETURNING received_at",
-      ),
-      forget: db.prepare("DELETE FROM sync_request WHERE received_at<?"),
       itemsAfter: db.prepare(
         "SELECT id,seq,published FROM item WHERE seq>? ORDER BY seq LIMIT ?",
       ),
@@ -77,15 +71,14 @@ export class Sync {
       if (parsed.success) changes.push({ index, change: parsed.data });
       else ignored.push({ index, reason: "invalid" });
     });
+    // Before the changes get numbers of their own and move the counter.
+    const start = this.start(request.since);
     // Before the transaction, because this reads the disk. An item that turns
     // out to have another file gets a new change number and is in this answer
     // or a later page.
     await this.files.refresh([
       ...(
-        this.statements.itemsAfter.all(
-          this.start(request.since),
-          this.pageSize,
-        ) as { id: string }[]
+        this.statements.itemsAfter.all(start, this.pageSize) as { id: string }[]
       ).map((row) => row.id),
       ...changes.flatMap(({ change }) =>
         "itemId" in change ? [change.itemId] : [],
@@ -96,34 +89,10 @@ export class Sync {
     ]);
     return transaction(this.db, () => {
       if (changes.length)
-        this.apply(
-          deviceId,
-          request.deviceTime,
-          this.firstArrival(deviceId, request.deviceTime, receivedAt),
-          changes,
-          ignored,
-        );
+        this.apply(deviceId, request.deviceTime, receivedAt, changes, ignored);
       ignored.sort((a, b) => a.index - b.index);
-      return { serverTime: Date.now(), ...this.page(request.since), ignored };
+      return { serverTime: Date.now(), ...this.page(start), ignored };
     });
-  }
-  /**
-   * An HTTP client or proxy may send one request twice. Its changes would look
-   * younger the second time and could replace newer ones, so the time of the
-   * first arrival counts. The app itself sets a new `deviceTime` when it tries
-   * again.
-   */
-  private firstArrival(
-    deviceId: string,
-    deviceTime: number,
-    receivedAt: number,
-  ): number {
-    this.statements.forget.run(receivedAt - REMEMBER_MS);
-    return (
-      this.statements.remember.get(deviceId, deviceTime, receivedAt) as {
-        received_at: number;
-      }
-    ).received_at;
   }
   private apply(
     deviceId: string,
@@ -210,9 +179,8 @@ export class Sync {
    * left out.
    */
   private page(
-    since: number,
+    start: number,
   ): Pick<Response, "cursor" | "more" | "items" | "trackPrefs"> {
-    const start = this.start(since);
     const limit = this.pageSize + 1;
     const rows = [
       ...(

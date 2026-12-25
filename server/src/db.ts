@@ -18,7 +18,6 @@ const itemSchema = `
   CREATE TABLE track_pref (root_id TEXT NOT NULL, folder TEXT NOT NULL, value TEXT NOT NULL, at INTEGER NOT NULL, device_id TEXT NOT NULL, seq INTEGER UNIQUE NOT NULL, PRIMARY KEY(root_id,folder)) WITHOUT ROWID;
   CREATE TABLE sync_counter (id INTEGER PRIMARY KEY CHECK(id=1), value INTEGER NOT NULL);
   INSERT INTO sync_counter VALUES (1,0);
-  CREATE TABLE sync_request (device_id TEXT NOT NULL, device_time INTEGER NOT NULL, received_at INTEGER NOT NULL, PRIMARY KEY(device_id,device_time)) WITHOUT ROWID;
   ALTER TABLE media_file ADD COLUMN item_id TEXT REFERENCES item(id);
   ALTER TABLE media_file ADD COLUMN missing INTEGER NOT NULL DEFAULT 0;
   CREATE INDEX media_file_item ON media_file(item_id);`;

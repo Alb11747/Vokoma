@@ -265,5 +265,9 @@ test("short recordings are not watched without being played", () => {
   assert.equal(watched(10, [0, 10]), true);
   assert.equal(watched(10, [2, 10]), false);
   assert.equal(watched(2, [0.9, 1.1]), false);
-  assert.equal(watched(30, [15, 25]), true);
+  // The ignored parts count from three times their length: 60 minutes.
+  assert.equal(watched(21, [15, 16]), false);
+  assert.equal(watched(59.9, [15, 54.9]), false);
+  assert.equal(watched(59.9, [0, 59.9]), true);
+  assert.equal(watched(60, [15, 55]), true);
 });

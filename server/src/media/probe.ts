@@ -3,7 +3,7 @@ import type { BigIntStats } from "node:fs";
 import type { FileHandle } from "node:fs/promises";
 import path from "node:path";
 import { z } from "zod";
-import type { Database } from "../db.js";
+import { transaction, type Database } from "../db.js";
 import type { FileRow } from "../library/files.js";
 import { metadataSchema, type Metadata } from "../schemas.js";
 import { concurrencyLimit } from "../concurrency.js";
@@ -53,6 +53,8 @@ export async function probe(
   db: Database,
   row: FileRow,
   handle: FileHandle,
+  /** Called in the same transaction after a new result was stored. */
+  onStored: () => void,
 ): Promise<Metadata> {
   const stat = await handle.stat({ bigint: true });
   if (
@@ -63,7 +65,7 @@ export async function probe(
     return metadataSchema.parse(JSON.parse(row.probe));
   let pending = inFlight.get(row.id);
   if (!pending) {
-    pending = limit(() => run(db, row, handle, stat)).finally(() =>
+    pending = limit(() => run(db, row, handle, stat, onStored)).finally(() =>
       inFlight.delete(row.id),
     );
     inFlight.set(row.id, pending);
@@ -75,6 +77,7 @@ async function run(
   row: FileRow,
   handle: FileHandle,
   stat: BigIntStats,
+  onStored: () => void,
 ) {
   const output = await new Promise<string>((resolve, reject) => {
     // Inherit only this read-only descriptor. ffprobe never resolves the library path again.
@@ -165,11 +168,14 @@ async function run(
       title: c.tags?.title ?? null,
     })),
   });
-  db.prepare("UPDATE media_file SET size=?,mtime=?,probe=? WHERE id=?").run(
-    Number(stat.size),
-    stat.mtimeNs.toString(),
-    JSON.stringify(result),
-    row.id,
-  );
+  transaction(db, () => {
+    db.prepare("UPDATE media_file SET size=?,mtime=?,probe=? WHERE id=?").run(
+      Number(stat.size),
+      stat.mtimeNs.toString(),
+      JSON.stringify(result),
+      row.id,
+    );
+    onStored();
+  });
   return result;
 }

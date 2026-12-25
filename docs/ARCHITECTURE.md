@@ -338,7 +338,10 @@ design is fixed.
 - Anime, movies, TV: watched at **80%** of the duration (skipping the opening, ending
   and preview leaves about 85%).
 - Streams: watched when no gap longer than **60 s** remains and gaps total under
-  **3 minutes**, after the ignore-start and ignore-end windows.
+  **3 minutes** and 20% of the judged part, after the ignore-start (15 minutes) and
+  ignore-end (5 minutes) windows. A recording shorter than three times both windows
+  together (60 minutes) is judged whole, or a short one would count as watched after a
+  minute.
 - Skimming: a forward jump of **45 s or less** marks the skipped part as skimmed, which
   counts as watched and is drawn slightly differently on the timeline. A longer jump
   leaves a gap.
