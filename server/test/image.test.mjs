@@ -84,7 +84,7 @@ test("runtime image probes supported media and reports its stamped version", () 
             const handle = await open(path,'r');
             try {
               const row = {id:f.name,root_id:'fixture',path:f.name,size:0,mtime:'0',probe:null};
-              const result = await probe(db,row,handle);
+              const result = await probe(db,row,handle,() => {});
               assert.equal(result.video.codec,f.video);
               assert.equal(result.audioTracks[0].codec,f.audio);
               if(f.subtitles) assert.equal(result.subtitleTracks[0].codec,'ass');
