@@ -1,0 +1,449 @@
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:crypto/crypto.dart';
+import 'package:flutter/foundation.dart';
+import 'package:sqlite3/sqlite3.dart';
+
+import '../api/api.dart';
+import '../features/player/tracks.dart';
+import 'watch_state.dart';
+
+/// Changes to send, with their numbers in the database.
+typedef ChangeBatch = ({List<int> ids, List<Map<String, Object?>> changes, bool more});
+
+/// This device's copy of the watch state and the changes the server does not
+/// have yet, in SQLite.
+///
+/// Every user of every server has a database of their own. Signing in as
+/// somebody else therefore shows and sends nothing of the last user, and
+/// unsent changes wait for their owner to come back.
+///
+/// Calls are synchronous. They touch a few small rows, and a change is safe
+/// from the app being killed as soon as the call returns.
+class WatchStore extends ChangeNotifier {
+  WatchStore._(this._db) {
+    // In WAL mode NORMAL still keeps every change when the app is killed; only
+    // a power cut can lose the last ones.
+    _db.execute('PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=2000;');
+    final version = _db.userVersion;
+    if (version > _version) throw StateError('The watch state was written by a newer version of the app');
+    if (version < 1) {
+      _transaction(() {
+        _db
+          ..execute(_schema)
+          ..userVersion = 1;
+      });
+    }
+  }
+
+  /// [server] and [username] own the database. The name is null in sessions
+  /// that started before it was stored.
+  factory WatchStore.open(Directory folder, {required Uri server, required String? username}) {
+    final path = '${folder.path}/${sha256.convert(utf8.encode(jsonEncode(['$server', username])))}.sqlite';
+    // One connection for each file as long as the app runs. After signing out
+    // the player can still write its last position.
+    return _open[path] ??= () {
+      folder.createSync(recursive: true);
+      return WatchStore._(sqlite3.open(path));
+    }();
+  }
+
+  /// Forgets everything when the app ends.
+  factory WatchStore.inMemory() => WatchStore._(sqlite3.openInMemory());
+
+  static final _open = <String, WatchStore>{};
+  static const _version = 1;
+
+  /// `item`: as the server sent it, or a stand-in for one it has not sent yet.
+  /// `change`: not sent yet. AUTOINCREMENT, so the number of a sent change is
+  /// never used again for one made while the request ran.
+  /// `known_file`: items of downloads that were saved without one.
+  static const _schema = '''
+CREATE TABLE meta(key TEXT PRIMARY KEY, value) WITHOUT ROWID;
+CREATE TABLE item(
+  id TEXT PRIMARY KEY, name TEXT NOT NULL, root_id TEXT, folder TEXT, kind TEXT,
+  file_id TEXT, file_name TEXT, file_size INTEGER, duration INTEGER,
+  position INTEGER, position_at INTEGER, watched INTEGER NOT NULL DEFAULT 0,
+  marked_at INTEGER, reset_at INTEGER, ranges TEXT NOT NULL DEFAULT '[]'
+) WITHOUT ROWID;
+CREATE INDEX item_folder ON item(root_id, folder);
+CREATE INDEX item_recent ON item(position_at);
+CREATE INDEX item_file ON item(file_id);
+CREATE TABLE change(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, type TEXT NOT NULL, item_id TEXT,
+  at INTEGER NOT NULL, body TEXT NOT NULL
+);
+CREATE INDEX change_item ON change(item_id);
+CREATE TABLE track_pref(
+  root_id TEXT, folder TEXT, at INTEGER NOT NULL, choice TEXT NOT NULL,
+  PRIMARY KEY(root_id, folder)
+) WITHOUT ROWID;
+CREATE TABLE known_file(
+  file_id TEXT PRIMARY KEY, item_id TEXT NOT NULL, root_id TEXT NOT NULL,
+  folder TEXT NOT NULL, kind TEXT
+) WITHOUT ROWID;
+''';
+
+  /// Neighbouring played parts are one change up to this length. Longer ones
+  /// would give old parts the time of the newest one.
+  static const _maxRangeMs = 5 * 60 * 1000;
+
+  final Database _db;
+
+  /// Overridable clock for tests.
+  int Function() now = () => DateTime.now().millisecondsSinceEpoch;
+
+  T _transaction<T>(T Function() body) {
+    _db.execute('BEGIN IMMEDIATE');
+    try {
+      final result = body();
+      _db.execute('COMMIT');
+      return result;
+    } catch (_) {
+      _db.execute('ROLLBACK');
+      rethrow;
+    }
+  }
+
+  Object? _meta(String key) => _db.select('SELECT value FROM meta WHERE key=?', [key]).firstOrNull?['value'];
+  void _setMeta(String key, Object? value) =>
+      _db.execute('INSERT OR REPLACE INTO meta(key,value) VALUES(?,?)', [key, value]);
+
+  /// The last change number seen from the server.
+  int get cursor => _meta('cursor') as int? ?? 0;
+
+  /// The server's clock minus this device's, as of the last sync.
+  int get clockOffset => _meta('clockOffset') as int? ?? 0;
+
+  /// What was played last on this device.
+  String? get lastItemHere => switch (_meta('lastItem')) {
+    final String id => resolve(id),
+    _ => null,
+  };
+
+  // Which item a file is
+
+  /// The id under which state is kept for a file of an unknown item. It is
+  /// never sent. [learn] moves the state to the item once that is known.
+  static String provisionalId(String fileId) => 'file:$fileId';
+  static bool _isProvisional(String itemId) => itemId.startsWith('file:');
+
+  /// [itemId], or the item that turned out to belong to a provisional one.
+  String resolve(String itemId) => _isProvisional(itemId) ? itemOfFile(itemId.substring(5))?.itemId ?? itemId : itemId;
+
+  /// What is known about a file without asking the server.
+  ({String itemId, MediaPlace place})? itemOfFile(String fileId) {
+    final row =
+        _db.select('SELECT item_id,root_id,folder,kind FROM known_file WHERE file_id=?', [fileId]).firstOrNull ??
+        _db.select('SELECT id AS item_id,root_id,folder,kind FROM item WHERE file_id=? AND id NOT LIKE ?', [
+          fileId,
+          'file:%',
+        ]).firstOrNull;
+    if (row == null || row['root_id'] == null) return null;
+    return (
+      itemId: row['item_id'] as String,
+      place: MediaPlace(row['root_id'] as String, row['folder'] as String, kind: row['kind'] as String?),
+    );
+  }
+
+  /// Keeps the items of [files] for good if they matter: those in [wanted],
+  /// and those with state from before their item was known. The server forgets
+  /// a file when an archive replaces it, a download does not.
+  void learn(MediaPlace place, Iterable<FileEntry> files, {Set<String> wanted = const {}}) {
+    var changed = false;
+    _transaction(() {
+      for (final file in files) {
+        if (file.itemId case final itemId?) {
+          changed = _adopt(file.fileId, itemId, place, wanted: wanted.contains(file.fileId)) || changed;
+        }
+      }
+    });
+    if (changed) notifyListeners();
+  }
+
+  bool _adopt(String fileId, String itemId, MediaPlace place, {bool wanted = false}) {
+    final old = provisionalId(fileId);
+    final hasState = _db.select('SELECT 1 FROM item WHERE id=?', [old]).isNotEmpty;
+    if (!hasState && !wanted) return false;
+    _db.execute('INSERT OR REPLACE INTO known_file(file_id,item_id,root_id,folder,kind) VALUES(?,?,?,?,?)', [
+      fileId,
+      itemId,
+      place.rootId,
+      place.folder,
+      place.kind,
+    ]);
+    if (hasState) {
+      _db
+        ..execute('UPDATE OR IGNORE item SET id=?,root_id=?,folder=?,kind=? WHERE id=?', [
+          itemId,
+          place.rootId,
+          place.folder,
+          place.kind,
+          old,
+        ])
+        // Left over if the server's copy was here already.
+        ..execute('DELETE FROM item WHERE id=?', [old])
+        ..execute('UPDATE change SET item_id=? WHERE item_id=?', [itemId, old]);
+    }
+    return true;
+  }
+
+  // Reading
+
+  /// The item with this device's unsent changes on top.
+  WatchItem? item(String itemId) {
+    final row = _db.select('SELECT * FROM item WHERE id=?', [resolve(itemId)]).firstOrNull;
+    return row == null ? null : _merged(row, ranges: true);
+  }
+
+  /// The items of a folder that have any state, without their ranges.
+  Map<String, WatchItem> folder(String rootId, String folder) => {
+    for (final row in _db.select('SELECT * FROM item WHERE root_id=? AND folder=?', [rootId, folder]))
+      row['id'] as String: _merged(row),
+  };
+
+  /// What was played most recently on any device, newest first, without ranges.
+  List<WatchItem> recent() {
+    // Unsent positions can be newer than the stored ones. The limit only
+    // bounds the work: finished ones are skipped to find something to continue.
+    final rows = _db.select('''
+SELECT * FROM item WHERE id IN (
+  SELECT id FROM (SELECT id FROM item WHERE position_at IS NOT NULL AND kind='stream' ORDER BY position_at DESC LIMIT 50)
+  UNION SELECT id FROM (SELECT id FROM item WHERE position_at IS NOT NULL AND kind<>'stream' ORDER BY position_at DESC LIMIT 50)
+  UNION SELECT item_id FROM change WHERE type='position')''');
+    return [for (final row in rows) _merged(row)].where((i) => i.position != null).toList()
+      ..sort((a, b) => b.position!.at.compareTo(a.position!.at));
+  }
+
+  WatchItem _merged(Row row, {bool ranges = false}) {
+    final fileId = row['file_id'] as String?, rootId = row['root_id'] as String?;
+    final id = row['id'] as String;
+    final item = WatchItem(
+      itemId: id,
+      name: row['name'] as String,
+      place: rootId == null ? null : MediaPlace(rootId, row['folder'] as String, kind: row['kind'] as String?),
+      file: fileId == null
+          ? null
+          : FileEntry(
+              row['file_name'] as String,
+              fileId: fileId,
+              sizeBytes: row['file_size'] as int,
+              itemId: _isProvisional(id) ? null : id,
+            ),
+      durationMs: row['duration'] as int?,
+      position: row['position_at'] == null ? null : (ms: row['position'] as int, at: row['position_at'] as int),
+      watched: row['watched'] == 1,
+      markedWatchedAt: row['marked_at'] as int?,
+      markedUnwatchedAt: row['reset_at'] as int?,
+      ranges: !ranges
+          ? const []
+          : [
+              for (final r in jsonDecode(row['ranges'] as String) as List)
+                WatchRange.fromJson(r as Map<String, dynamic>),
+            ],
+    );
+    final changes = _db.select(
+      'SELECT type,at,body FROM change WHERE item_id=? ${ranges ? '' : "AND type<>'range'"} ORDER BY id',
+      [id],
+    );
+    return applyChanges(item, changes.map(_change), clockOffset: clockOffset);
+  }
+
+  static Change _change(Row row) {
+    final at = row['at'] as int;
+    final body = jsonDecode(row['body'] as String) as Map<String, dynamic>;
+    return switch (row['type']) {
+      'position' => PositionChange(at, body['positionMs'] as int, body['durationMs'] as int?),
+      'range' => RangeChange(
+        at,
+        RangeKind.values.byName(body['kind'] as String),
+        body['startMs'] as int,
+        body['endMs'] as int,
+      ),
+      'markWatched' => MarkChange(at, watched: true),
+      'markUnwatched' => MarkChange(at, watched: false),
+      final type => throw StateError('Unknown change $type'),
+    };
+  }
+
+  /// The user's track choices for a folder.
+  TrackPreference tracks(String rootId, String folder) {
+    final stored = _db.select('SELECT at,choice FROM track_pref WHERE root_id=? AND folder=?', [
+      rootId,
+      folder,
+    ]).firstOrNull;
+    final unsent = _unsentTracks(rootId, folder);
+    if (unsent != null && (stored == null || unsent.at + clockOffset >= (stored['at'] as int))) {
+      return TrackPreference.fromJson(unsent.choice);
+    }
+    if (stored == null) return TrackPreference();
+    return TrackPreference.fromJson(jsonDecode(stored['choice'] as String) as Map<String, dynamic>);
+  }
+
+  ({int id, int at, Map<String, dynamic> choice})? _unsentTracks(String rootId, String folder) {
+    for (final row in _db.select("SELECT id,at,body FROM change WHERE type='trackPref' ORDER BY id DESC")) {
+      final body = jsonDecode(row['body'] as String) as Map<String, dynamic>;
+      if (body['rootId'] == rootId && body['folder'] == folder) {
+        return (id: row['id'] as int, at: row['at'] as int, choice: body['choice'] as Map<String, dynamic>);
+      }
+    }
+    return null;
+  }
+
+  // Changes made on this device
+
+  void _add(String type, String? itemId, Map<String, Object?> body) =>
+      _db.execute('INSERT INTO change(type,item_id,at,body) VALUES(?,?,?,?)', [type, itemId, now(), jsonEncode(body)]);
+
+  /// Makes a stand-in for an item the server has not sent, so that it can be
+  /// shown and continued without a connection.
+  void remember(String itemId, FileEntry file, MediaPlace? place) {
+    final dot = file.name.lastIndexOf('.');
+    _db.execute(
+      'INSERT OR IGNORE INTO item(id,name,root_id,folder,kind,file_id,file_name,file_size,duration) VALUES(?,?,?,?,?,?,?,?,?)',
+      [
+        resolve(itemId),
+        dot > 0 ? file.name.substring(0, dot) : file.name,
+        place?.rootId,
+        place?.folder,
+        place?.kind,
+        file.fileId,
+        file.name,
+        file.sizeBytes,
+        file.duration?.inMilliseconds,
+      ],
+    );
+  }
+
+  /// Saves where the user is and what was seen since the last call, together.
+  void saveProgress(
+    String itemId, {
+    required Duration position,
+    required Duration duration,
+    List<({int startMs, int endMs, RangeKind kind})> seen = const [],
+  }) {
+    final id = resolve(itemId);
+    _transaction(() {
+      // A new number each time: the old one may be on its way to the server.
+      _db.execute("DELETE FROM change WHERE item_id=? AND type='position'", [id]);
+      _add('position', id, {
+        'positionMs': position.inMilliseconds,
+        'durationMs': duration > Duration.zero ? duration.inMilliseconds : null,
+      });
+      for (final range in seen) {
+        _addRange(id, range.kind, range.startMs, range.endMs);
+      }
+      _setMeta('lastItem', id);
+    });
+    notifyListeners();
+  }
+
+  void _addRange(String id, RangeKind kind, int startMs, int endMs) {
+    if (endMs <= startMs) return;
+    final last = _db.select("SELECT id,at,body FROM change WHERE item_id=? AND type='range' ORDER BY id DESC LIMIT 1", [
+      id,
+    ]).firstOrNull;
+    if (last != null) {
+      final body = jsonDecode(last['body'] as String) as Map<String, dynamic>;
+      if (body['kind'] == kind.name &&
+          body['endMs'] == startMs &&
+          endMs - (body['startMs'] as int) <= _maxRangeMs &&
+          (now() - (last['at'] as int)).abs() < 60000) {
+        _db.execute('DELETE FROM change WHERE id=?', [last['id']]);
+        startMs = body['startMs'] as int;
+      }
+    }
+    _add('range', id, {'kind': kind.name, 'startMs': startMs, 'endMs': endMs});
+  }
+
+  /// Marks an item by hand. Call [remember] first.
+  void mark(String itemId, {required bool watched}) {
+    _add(watched ? 'markWatched' : 'markUnwatched', resolve(itemId), const {});
+    notifyListeners();
+  }
+
+  void saveTracks(String rootId, String folder, TrackPreference choice) => _transaction(() {
+    if (_unsentTracks(rootId, folder) case final old?) _db.execute('DELETE FROM change WHERE id=?', [old.id]);
+    _add('trackPref', null, {'rootId': rootId, 'folder': folder, 'choice': choice.toJson()});
+  });
+
+  // Exchange with the server
+
+  bool get hasUnsent => unsent(maxCount: 1).ids.isNotEmpty;
+
+  /// The oldest unsent changes, within the limits of one request.
+  ChangeBatch unsent({int maxCount = 10000, int maxBytes = 900 * 1024}) {
+    final ids = <int>[];
+    final changes = <Map<String, Object?>>[];
+    var bytes = 0;
+    // Provisional ids mean nothing to the server.
+    for (final row in _db.select(
+      "SELECT * FROM change WHERE item_id IS NULL OR item_id NOT LIKE 'file:%' ORDER BY id LIMIT ?",
+      [maxCount + 1],
+    )) {
+      final change = {
+        'type': row['type'],
+        'at': row['at'],
+        'itemId': ?row['item_id'],
+        ...jsonDecode(row['body'] as String) as Map<String, dynamic>,
+      };
+      bytes += utf8.encode(jsonEncode(change)).length + 1;
+      if (ids.length == maxCount || (ids.isNotEmpty && bytes > maxBytes)) {
+        return (ids: ids, changes: changes, more: true);
+      }
+      ids.add(row['id'] as int);
+      changes.add(change);
+    }
+    return (ids: ids, changes: changes, more: false);
+  }
+
+  /// Stores one answer to a request that carried the changes [sent]. Those are
+  /// finished, also the ones the server ignored. Changes made meanwhile have
+  /// other numbers and stay.
+  void apply(Map<String, dynamic> answer, {required List<int> sent, required int clockOffset}) {
+    _transaction(() {
+      final delete = _db.prepare('DELETE FROM change WHERE id=?');
+      try {
+        for (final id in sent) {
+          delete.execute([id]);
+        }
+      } finally {
+        delete.close();
+      }
+      for (final json in answer['items'] as List) {
+        final item = WatchItem.fromJson(json as Map<String, dynamic>);
+        final file = item.file;
+        if (file != null) _adopt(file.fileId, item.itemId, item.place!);
+        _db.execute('INSERT OR REPLACE INTO item VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)', [
+          item.itemId,
+          item.name,
+          item.place!.rootId,
+          item.place!.folder,
+          item.place!.kind,
+          file?.fileId,
+          file?.name,
+          file?.sizeBytes,
+          item.durationMs,
+          item.position?.ms,
+          item.position?.at,
+          item.watched ? 1 : 0,
+          item.markedWatchedAt,
+          item.markedUnwatchedAt,
+          jsonEncode(item.ranges),
+        ]);
+      }
+      for (final pref in answer['trackPrefs'] as List) {
+        _db.execute('INSERT OR REPLACE INTO track_pref(root_id,folder,at,choice) VALUES(?,?,?,?)', [
+          pref['rootId'],
+          pref['folder'],
+          (pref['at'] as num).round(),
+          jsonEncode(pref['choice']),
+        ]);
+      }
+      _setMeta('cursor', (answer['cursor'] as num).round());
+      _setMeta('clockOffset', clockOffset);
+    });
+    notifyListeners();
+  }
+}

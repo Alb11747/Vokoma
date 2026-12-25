@@ -96,7 +96,12 @@ class Api {
         ),
       );
       final grant = TokenGrant.fromJson(json);
-      final session = StoredSession(server: server, refreshToken: grant.refreshToken, deviceId: grant.deviceId);
+      final session = StoredSession(
+        server: server,
+        refreshToken: grant.refreshToken,
+        deviceId: grant.deviceId,
+        username: username,
+      );
       await store.write(session);
       return Api._(server, store, c, session).._accept(grant);
     } catch (_) {
@@ -114,6 +119,9 @@ class Api {
   }
 
   String get deviceId => _session.deviceId;
+
+  /// Null in a session that started before the name was stored.
+  String? get username => _session.username;
 
   Future<List<MediaRoot>> roots() async {
     final json = await _getJson(['roots']);
@@ -134,6 +142,30 @@ class Api {
       {'device': device, 'appVersion': appVersion, 'content': content},
     );
     return json['name'] as String;
+  }
+
+  /// `POST /api/sync`. [body] is called for every attempt, because it holds the
+  /// time of sending. After [timeout] the request is aborted, so it cannot
+  /// arrive after a later one.
+  Future<Map<String, dynamic>> sync(Map<String, Object?> Function() body, {required Duration timeout}) async {
+    final uri = _apiUri(server, ['sync']);
+    final expired = Completer<void>();
+    final timer = Timer(timeout, expired.complete);
+    Future<http.Response> send(String token) async {
+      final request = http.AbortableRequest('POST', uri, abortTrigger: expired.future)
+        ..headers.addAll({..._auth(token), ..._jsonHeaders})
+        ..bodyBytes = utf8.encode(jsonEncode(body()));
+      return http.Response.fromStream(await _http.send(request));
+    }
+
+    try {
+      final token = await accessToken().timeout(timeout);
+      var response = await send(token);
+      if (response.statusCode == 401) response = await send(await accessTokenAfterRejection(token));
+      return _decode(response);
+    } finally {
+      timer.cancel();
+    }
   }
 
   /// URL of a file's bytes. It carries no credentials; requests to it need
@@ -210,7 +242,12 @@ class Api {
     // Logout may have started while the request was in flight. Its clear must
     // win: neither store nor use what the server sent.
     if (_signedOut) throw const SessionExpiredException();
-    _session = StoredSession(server: server, refreshToken: grant.refreshToken, deviceId: grant.deviceId);
+    _session = StoredSession(
+      server: server,
+      refreshToken: grant.refreshToken,
+      deviceId: grant.deviceId,
+      username: username,
+    );
     // Persist the rotated token before using the new access token. If this
     // write fails, the error surfaces; the server still accepts the previous
     // refresh token for a short grace period. _signOut waits for this write
@@ -375,6 +412,7 @@ sealed class Entry {
       json['name'] as String,
       fileId: json['fileId'] as String,
       sizeBytes: (json['sizeBytes'] as num).toInt(),
+      itemId: json['itemId'] as String?,
       duration: json['durationMs'] == null ? null : Duration(milliseconds: (json['durationMs'] as num).round()),
     ),
     final type => throw FormatException('Unknown entry type: $type'),
@@ -388,9 +426,13 @@ class FolderEntry extends Entry {
 }
 
 class FileEntry extends Entry {
-  const FileEntry(super.name, {required this.fileId, required this.sizeBytes, this.duration});
+  const FileEntry(super.name, {required this.fileId, required this.sizeBytes, this.duration, this.itemId});
 
   final String fileId;
+
+  /// What watch state belongs to. It survives a new file, for example when an
+  /// archive replaces a recording. Null from an older server.
+  final String? itemId;
   final int sizeBytes;
   final Duration? duration;
 }
