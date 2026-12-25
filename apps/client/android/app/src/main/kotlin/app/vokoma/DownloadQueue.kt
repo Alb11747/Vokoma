@@ -54,11 +54,13 @@ class DownloadQueue(
         if (row.has("copyId")) reports.put(JSONObject().put("copyId", row.getString("copyId")).put("saved", saved))
     }
     /** Something the server must be asked or told, now or later. */
-    val waitsForServer get() = reports.length() > 0 || toPrepare().isNotEmpty() || rows.any { it.optBoolean("previewsWait") }
+    val waitsForServer get() = reports.length() > 0 || toPrepare().isNotEmpty() ||
+        rows.any { lacksPreviews(it) && it.optBoolean("previewsWait") }
 
+    private fun lacksPreviews(row: JSONObject) = !row.optBoolean("previewsDone") &&
+        row.getString("status") !in listOf("paused", "failed") && availableFile(row) != null
     fun withoutPreviews(now: Long) = rows.filter {
-        !it.optBoolean("previewsDone") && it.getString("status") !in listOf("paused", "failed") && availableFile(it) != null &&
-            (it.optBoolean("previewsWait") || now - it.optLong("previewsAskedAt") !in 0 until DAY)
+        lacksPreviews(it) && (it.optBoolean("previewsWait") || now - it.optLong("previewsAskedAt") !in 0 until DAY)
     }
 
     /**
