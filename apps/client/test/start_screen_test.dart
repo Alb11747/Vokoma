@@ -164,6 +164,7 @@ void main() {
     expect(find.text('5:00 / 24:00'), findsOneWidget);
     expect(find.text('1 video saved'), findsOneWidget);
     expect(find.text('Not synced with other devices'), findsOneWidget);
+    expect(find.text('Cannot reach the server.'), findsOneWidget);
     expect(find.text('Try again'), findsOneWidget, reason: 'only the library needs the server');
     await tester.tap(find.text('Episode i1'));
     await tester.pumpAndSettle();

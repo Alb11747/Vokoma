@@ -104,6 +104,26 @@ void main() {
     });
   });
 
+  test('what still moves after a pause is saved then, not when the app is left', () {
+    withVideo((async, video) {
+      var now = 1000;
+      video.sync.store.now = () => now;
+      video.play(seconds: 3);
+      video.engine.pause();
+      video.engine
+        ..position += const Duration(milliseconds: 166)
+        ..positions.add(video.engine.position);
+      now = 2000;
+      async.elapse(const Duration(seconds: 1));
+      expect(video.item!.position, (ms: 63166, at: 2000));
+      expect(video.sync.calls, 2);
+      now = 9000;
+      // As when the app is left. Another device may have gone on meanwhile.
+      video.recorder.saveAndSend();
+      expect(video.item!.position!.at, 2000);
+    });
+  });
+
   test('a seek saves its target at once and sends it when it has settled', () {
     withVideo((async, video) {
       video.controller.touchSeek(const Duration(seconds: 90));
