@@ -53,16 +53,6 @@ class TrackPreference {
   };
 }
 
-/// Remembered choices by folder. For now they live as long as the app runs;
-/// part 2b of docs/milestones/PHONE.md stores and syncs them (`track_pref`).
-class TrackMemory {
-  static final instance = TrackMemory();
-
-  final _byFolder = <String, TrackPreference>{};
-
-  TrackPreference of(String folder) => _byFolder.putIfAbsent(folder, TrackPreference.new);
-}
-
 /// The tracks to play. A null [audio] means the file has none.
 typedef TrackSelection = ({MediaTrack? audio, MediaTrack? subtitle});
 

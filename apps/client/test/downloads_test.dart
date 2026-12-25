@@ -10,6 +10,8 @@ import 'package:vokoma/api/api.dart';
 import 'package:vokoma/features/browser/browser_screen.dart';
 import 'package:vokoma/api/token_store.dart';
 import 'package:vokoma/features/downloads/downloads.dart';
+import 'package:vokoma/sync/sync_client.dart';
+import 'package:vokoma/sync/watch_store.dart';
 import 'package:vokoma/updates/update_service.dart';
 
 import 'fake_server.dart';
@@ -38,7 +40,8 @@ void main() {
       ..session = StoredSession(server: Uri.https('media.example'), refreshToken: 'r', deviceId: 'd');
     final api = (await Api.restore(store))!;
     addTearDown(api.close);
-    final downloads = Downloads(api.server);
+    final sync = SyncClient(api, WatchStore.inMemory());
+    final downloads = Downloads(api.server, sync.store);
     addTearDown(downloads.dispose);
     final pending = Completer<String>();
     final messenger = tester.binding.defaultBinaryMessenger;
@@ -50,8 +53,14 @@ void main() {
     addTearDown(() => messenger.setMockMethodCallHandler(SecureTokenStore.channel, null));
     await tester.pumpWidget(const MaterialApp(home: Scaffold(body: Text('Play'))));
     final context = tester.element(find.text('Play'));
-    Future<void> tap() =>
-        playFile(context, api, const FileEntry('Movie.ts', fileId: 'a', sizeBytes: 10), downloads, requireLocal: true);
+    Future<void> tap() => playFile(
+      context,
+      api,
+      const FileEntry('Movie.ts', fileId: 'a', sizeBytes: 10),
+      downloads,
+      sync: sync,
+      requireLocal: true,
+    );
     final first = tap();
     expect(UpdateService.instance.playerOpen, isTrue);
     final second = tap();
@@ -96,7 +105,11 @@ void main() {
 
     await tester.pumpWidget(
       MaterialApp(
-        home: BrowserScreen(api: api, onSignedOut: (_) => fail("unexpected logout")),
+        home: BrowserScreen(
+          api: api,
+          sync: SyncClient(api, WatchStore.inMemory()),
+          onSignedOut: (_) => fail("unexpected logout"),
+        ),
       ),
     );
     await tester.pump();

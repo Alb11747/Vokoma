@@ -11,12 +11,15 @@ import '../../engine/player_engine.dart';
 import '../../format.dart';
 import '../../platform/player_host.dart';
 import '../../platform/window.dart';
+import '../../sync/sync_client.dart';
+import '../../sync/watch_state.dart';
 import 'hotkeys.dart';
 import 'player_controller.dart';
 import 'player_settings.dart';
 import 'stream_gate.dart';
 import 'touch/touch_player.dart';
 import 'tracks.dart';
+import 'watch_recorder.dart';
 
 /// Plays one file. Keyboard: the M0 hotkeys. Mouse clicks on the video do
 /// nothing. Touch (Android): see [TouchPlayer].
@@ -27,9 +30,16 @@ class PlayerScreen extends StatefulWidget {
     required this.file,
     required this.releasePlayback,
     required this.settings,
-    required this.folder,
+    required this.sync,
+    required this.itemId,
+    this.place,
+    this.start = Duration.zero,
+    this.play = true,
     this.localFile,
   });
+
+  @visibleForTesting
+  static PlayerEngine Function() createEngine = MpvEngine.new;
 
   final Uri? localFile;
   final Api api;
@@ -37,16 +47,40 @@ class PlayerScreen extends StatefulWidget {
   final VoidCallback releasePlayback;
   final PlayerSettings settings;
 
-  /// What track choices are remembered for.
-  final String folder;
+  final SyncClient sync;
+
+  /// What the position and the watched parts are kept for.
+  final String itemId;
+
+  /// The folder that track choices are remembered for. Without one they last
+  /// only while the file is open.
+  final MediaPlace? place;
+
+  final Duration start;
+
+  /// Whether to play at once. The app opens the last video paused.
+  final bool play;
 
   @override
   State<PlayerScreen> createState() => _PlayerScreenState();
 }
 
 class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver implements PlayerHostEvents {
-  final PlayerEngine _engine = MpvEngine();
-  late final PlayerController _controller = PlayerController(_engine, tracks: TrackMemory.instance.of(widget.folder));
+  final PlayerEngine _engine = PlayerScreen.createEngine();
+  late final PlayerController _controller = PlayerController(
+    _engine,
+    tracks: switch (widget.place) {
+      final place? => widget.sync.store.tracks(place.rootId, place.folder),
+      null => null,
+    },
+    onTracksChosen: _saveTracks,
+  );
+  late final _recorder = WatchRecorder(
+    _controller,
+    widget.sync,
+    widget.itemId,
+    onError: (error) => _showError('Could not save the position: $error'),
+  );
   late final _gate = StreamGate(streaming: widget.localFile == null, alwaysAllow: widget.settings.allowMetered);
   MediaProxy? _proxy;
   final _subscriptions = <StreamSubscription<Object?>>[];
@@ -60,9 +94,9 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
   /// Counts openings, so an outdated one does not go on after its wait.
   int _opening = 0;
 
-  /// Where and how to go on once the network may be used; null unless
-  /// playback is held back. Part 2b can start from a saved position here.
-  ({Duration position, bool play, String? audio, String? subtitle})? _blocked;
+  /// Where and how to go on once the network may be used or is back; null
+  /// unless playback is held back. [lost] means the connection broke.
+  ({Duration position, bool play, String? audio, String? subtitle, bool lost})? _blocked;
 
   /// Set until an opened file has its tracks and plays.
   ({Duration position, bool play})? _pending;
@@ -74,7 +108,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
-    _subscriptions.add(_engine.errorStream.listen(_showError));
+    _subscriptions.addAll([_engine.errorStream.listen(_showError), _engine.stateStream.listen(_onState)]);
     unawaited(_start());
   }
 
@@ -90,8 +124,22 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
       _gate.network(info.unmetered);
       setState(() => _pipAvailable = info.pip);
     }
-    if (_gate.allowed) return _open(Duration.zero, play: true);
-    setState(() => _blocked = (position: Duration.zero, play: true, audio: null, subtitle: null));
+    if (_gate.allowed) return _open(widget.start, play: widget.play);
+    setState(() => _blocked = (position: widget.start, play: widget.play, audio: null, subtitle: null, lost: false));
+  }
+
+  void _saveTracks() {
+    final place = widget.place;
+    if (place == null) return;
+    widget.sync.store.saveTracks(place.rootId, place.folder, _controller.trackPreference);
+    unawaited(widget.sync.sync());
+  }
+
+  /// The engine reports a broken connection as the end of the file. Playing
+  /// on would then start at the beginning and lose the place.
+  void _onState(EngineState state) {
+    if (state != EngineState.ended || widget.localFile != null || _pending != null) return;
+    if (_engine.duration - _engine.position > const Duration(seconds: 10)) _block(lost: true);
   }
 
   /// Opens the file paused, chooses its tracks, then plays, so nothing is
@@ -126,6 +174,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
       if (outdated()) return;
       final resume = _pending!.play && _visible;
       _pending = null;
+      _recorder.start();
       if (resume) await _engine.play();
     } catch (error) {
       _showError('Could not open the file: $error');
@@ -144,11 +193,15 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
   /// the reading: a paused engine would keep filling its buffer. The file is
   /// opened again afterwards, because the engine treats the lost connection as
   /// the end of the file.
-  void _block() {
+  void _block({bool lost = false}) {
     if (_blocked != null) return;
     final pending = _pending;
     final position = pending?.position ?? _controller.position;
-    final playing = _controller.suspend();
+    _recorder
+      ..saveAndSend()
+      ..stop();
+    // At a broken connection the engine has already stopped by itself.
+    final playing = _controller.suspend() || lost;
     _opening++;
     _pending = null;
     // An open menu would hide the question.
@@ -161,6 +214,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
       () => _blocked = (
         position: position,
         play: pending?.play ?? playing,
+        lost: lost,
         audio: selected(_engine.tracks, TrackKind.audio)?.id,
         subtitle: selected(_engine.tracks, TrackKind.subtitle)?.id,
       ),
@@ -210,16 +264,20 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
   @override
   void onNetwork(bool? unmetered) {
     if (!mounted) return;
+    // Android reports every change of the same network, too.
+    final back = _gate.unmetered != true && unmetered == true;
     _gate.network(unmetered);
     if (!_gate.allowed) {
       _block();
-    } else if (unmetered == true && _visible) {
+    } else if (back && _visible) {
       _unblock();
     }
   }
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
+    // Android can end the app at any time from here on.
+    if (state == AppLifecycleState.hidden || state == AppLifecycleState.detached) _recorder.saveAndSend();
     // Wi-Fi may have come back while the app was away. It was left on
     // purpose, so the video waits for the user.
     if (state == AppLifecycleState.resumed && _gate.unmetered == true) _unblock(play: false);
@@ -247,6 +305,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     if (_fullscreen && Platform.isWindows) unawaited(AppWindow.setFullscreen(false));
     if (Platform.isAndroid) unawaited(SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge));
     if (_host case final host?) unawaited(host.stop());
+    _recorder.dispose();
     _controller.dispose();
     unawaited(
       _engine.dispose().whenComplete(() async {
@@ -325,6 +384,8 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
                 inPictureInPicture: _inPip,
                 onPictureInPicture: _pipAvailable ? _enterPip : null,
                 onRotate: (rotation) => unawaited(host.rotate(rotation)),
+                watched: _recorder.ranges,
+                showControls: !widget.play,
               )
             else
               _engine.buildView(),
@@ -334,7 +395,9 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
                 top: 16,
                 child: _Osd(engine: _engine, message: _osd!),
               ),
-            if (_blocked != null)
+            if (_blocked case final blocked? when blocked.lost && _gate.allowed)
+              ConnectionLostPanel(small: _inPip, onRetry: _unblock)
+            else if (_blocked != null)
               MeteredNetworkPanel(
                 small: _inPip,
                 onAllowOnce: () {
@@ -387,6 +450,34 @@ class MeteredNetworkPanel extends StatelessWidget {
                   TextButton(onPressed: () => Navigator.of(context).maybePop(), child: const Text('Back')),
                 ],
               ),
+            ),
+    ),
+  );
+}
+
+/// Covers the player when a stream stopped before its end.
+class ConnectionLostPanel extends StatelessWidget {
+  const ConnectionLostPanel({super.key, required this.small, required this.onRetry});
+
+  final bool small;
+  final VoidCallback onRetry;
+
+  @override
+  Widget build(BuildContext context) => Material(
+    color: Colors.black87,
+    child: Center(
+      child: small
+          ? const Text('Connection lost')
+          : Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text('Connection lost', style: Theme.of(context).textTheme.titleLarge),
+                const SizedBox(height: 8),
+                const Text('Your place is saved.'),
+                const SizedBox(height: 16),
+                FilledButton(onPressed: onRetry, child: const Text('Try again')),
+                TextButton(onPressed: () => Navigator.of(context).maybePop(), child: const Text('Back')),
+              ],
             ),
     ),
   );

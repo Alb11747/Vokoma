@@ -1,6 +1,16 @@
 import 'package:flutter/material.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+/// What starting the app opens.
+enum OnStart {
+  lastAnywhere('Last video on any device'),
+  lastHere('Last video on this device'),
+  startScreen('Start screen');
+
+  const OnStart(this.label);
+  final String label;
+}
+
 /// Player settings of this device.
 class PlayerSettings extends ChangeNotifier {
   PlayerSettings._(this._prefs);
@@ -28,6 +38,9 @@ class PlayerSettings extends ChangeNotifier {
   bool get allowMetered => _prefs.getBool('player.allowMetered') ?? false;
   Future<void> setAllowMetered(bool allow) => _save(_prefs.setBool('player.allowMetered', allow));
 
+  OnStart get onStart => OnStart.values.asNameMap()[_prefs.getString('start.open')] ?? OnStart.lastAnywhere;
+  Future<void> setOnStart(OnStart value) => _save(_prefs.setString('start.open', value.name));
+
   Future<void> _save(Future<bool> write) async {
     if (!await write) throw StateError('Could not save the setting');
     notifyListeners();
@@ -35,11 +48,14 @@ class PlayerSettings extends ChangeNotifier {
 }
 
 class PlayerSettingsScreen extends StatelessWidget {
-  const PlayerSettingsScreen({super.key});
+  const PlayerSettingsScreen({super.key, required this.touch});
+
+  /// Whether there are touch controls and a metered-network test.
+  final bool touch;
 
   @override
   Widget build(BuildContext context) => Scaffold(
-    appBar: AppBar(title: const Text('Player settings')),
+    appBar: AppBar(title: const Text('Settings')),
     body: FutureBuilder(
       future: PlayerSettings.load(),
       builder: (context, snapshot) {
@@ -50,27 +66,40 @@ class PlayerSettingsScreen extends StatelessWidget {
           builder: (context, _) => ListView(
             children: [
               ListTile(
-                title: const Text('Double-tap jump'),
-                trailing: DropdownButton<int>(
-                  value: settings.doubleTapSeek.inSeconds,
-                  items: [for (final s in PlayerSettings.seekSeconds) DropdownMenuItem(value: s, child: Text('$s s'))],
-                  onChanged: (value) => settings.setDoubleTapSeek(value!),
+                title: const Text('When the app starts, open'),
+                subtitle: DropdownButton<OnStart>(
+                  value: settings.onStart,
+                  isExpanded: true,
+                  items: [for (final s in OnStart.values) DropdownMenuItem(value: s, child: Text(s.label))],
+                  onChanged: (value) => settings.setOnStart(value!),
                 ),
               ),
-              ListTile(
-                title: const Text('Speed while holding'),
-                trailing: DropdownButton<double>(
-                  value: settings.holdSpeed,
-                  items: [for (final s in PlayerSettings.holdSpeeds) DropdownMenuItem(value: s, child: Text('$s×'))],
-                  onChanged: (value) => settings.setHoldSpeed(value!),
+              if (touch) ...[
+                ListTile(
+                  title: const Text('Double-tap jump'),
+                  trailing: DropdownButton<int>(
+                    value: settings.doubleTapSeek.inSeconds,
+                    items: [
+                      for (final s in PlayerSettings.seekSeconds) DropdownMenuItem(value: s, child: Text('$s s')),
+                    ],
+                    onChanged: (value) => settings.setDoubleTapSeek(value!),
+                  ),
                 ),
-              ),
-              SwitchListTile(
-                title: const Text('Always stream on mobile data'),
-                subtitle: const Text('Also on Wi-Fi marked as metered. Off: ask each time.'),
-                value: settings.allowMetered,
-                onChanged: settings.setAllowMetered,
-              ),
+                ListTile(
+                  title: const Text('Speed while holding'),
+                  trailing: DropdownButton<double>(
+                    value: settings.holdSpeed,
+                    items: [for (final s in PlayerSettings.holdSpeeds) DropdownMenuItem(value: s, child: Text('$s×'))],
+                    onChanged: (value) => settings.setHoldSpeed(value!),
+                  ),
+                ),
+                SwitchListTile(
+                  title: const Text('Always stream on mobile data'),
+                  subtitle: const Text('Also on Wi-Fi marked as metered. Off: ask each time.'),
+                  value: settings.allowMetered,
+                  onChanged: settings.setAllowMetered,
+                ),
+              ],
             ],
           ),
         );

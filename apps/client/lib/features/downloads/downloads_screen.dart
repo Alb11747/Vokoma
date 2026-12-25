@@ -2,11 +2,15 @@ import 'package:flutter/material.dart';
 
 import '../../api/api.dart';
 import '../../format.dart';
+import '../../sync/sync_client.dart';
+import '../../sync/watch_store.dart';
+import '../browser/watch_marks.dart';
 import 'downloads.dart';
 
 class DownloadsScreen extends StatelessWidget {
-  const DownloadsScreen({super.key, required this.api, required this.downloads});
+  const DownloadsScreen({super.key, required this.api, required this.downloads, required this.sync});
   final Api api;
+  final SyncClient sync;
   final Downloads downloads;
 
   Future<void> _edit(BuildContext context, String key, String title, int value, int max) async {
@@ -56,7 +60,7 @@ class DownloadsScreen extends StatelessWidget {
       ],
     ),
     body: ListenableBuilder(
-      listenable: downloads,
+      listenable: Listenable.merge([downloads, sync.store]),
       builder: (context, _) {
         final state = downloads.state;
         final budget = state['budget'] as int? ?? 20;
@@ -119,11 +123,13 @@ class DownloadsScreen extends StatelessWidget {
     final bytes = row['bytes'] as int? ?? 0;
     final status = row['status'] as String;
     final done = status == 'completed';
+    final itemId = downloads.itemIdOf(row) ?? WatchStore.provisionalId(file.fileId);
+    final watch = sync.store.item(itemId);
     final busy = status == 'queued' || status == 'active';
     void action(String command) => downloads.command(command, {'id': file.fileId});
     return ListTile(
-      onTap: done ? () => playFile(context, api, file, downloads, requireLocal: true) : null,
-      leading: done ? const Icon(Icons.play_circle_outline) : null,
+      onTap: done ? () => playFile(context, api, file, downloads, sync: sync, requireLocal: true) : null,
+      leading: done ? WatchedIcon(watch, otherwise: Icons.play_circle_outline) : null,
       title: Text(file.name, maxLines: 2, overflow: TextOverflow.ellipsis),
       subtitle: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -131,6 +137,7 @@ class DownloadsScreen extends StatelessWidget {
           Text('$status · ${row['sd'] == true ? 'SD card' : 'Internal'}'),
           if (row['error'] != null) Text(row['error']),
           Text('${formatSize(bytes)} / ${formatSize(file.sizeBytes)}'),
+          if (done && watch != null) WatchProgress(watch),
           if (!done) LinearProgressIndicator(value: (bytes / file.sizeBytes).clamp(0, 1)),
         ],
       ),

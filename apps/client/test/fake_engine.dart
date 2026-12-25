@@ -73,6 +73,32 @@ class FakeEngine implements PlayerEngine {
     return c.future;
   }
 
+  final tracksOpened = StreamController<List<MediaTrack>>.broadcast(sync: true);
+  final errors = StreamController<String>.broadcast(sync: true);
+  bool disposed = false;
+
+  /// Opens at once, as an engine that has read the file.
+  @override
+  Future<void> open(
+    Uri uri, {
+    Map<String, String> httpHeaders = const {},
+    String? fileName,
+    bool play = true,
+    Duration start = Duration.zero,
+  }) async {
+    calls.add('open $fileName ${start.inSeconds}');
+    ended = false;
+    position = start;
+    tracks = const [MediaTrack(id: '1', kind: TrackKind.video)];
+  }
+
+  @override
+  Future<void> dispose() async => disposed = true;
+  @override
+  Stream<String> get errorStream => errors.stream;
+  @override
+  Stream<Size?> get videoSizeStream => const Stream.empty();
+
   @override
   Future<void> play() async => _setPlaying(true);
   @override
@@ -98,6 +124,9 @@ class FakeEngine implements PlayerEngine {
 
   @override
   Stream<bool> get playingStream => _playing.stream;
+  final seeks = StreamController<bool>.broadcast(sync: true);
+  @override
+  Stream<bool> get seekingStream => seeks.stream;
   @override
   Stream<EngineState> get stateStream => states.stream;
   @override
@@ -107,7 +136,7 @@ class FakeEngine implements PlayerEngine {
   @override
   Stream<List<Chapter>> get chaptersStream => const Stream.empty();
   @override
-  Stream<List<MediaTrack>> get tracksStream => const Stream.empty();
+  Stream<List<MediaTrack>> get tracksStream => tracksOpened.stream;
   @override
   Widget buildView({BoxFit fit = BoxFit.contain}) => Text('video ${fit.name}', textDirection: TextDirection.ltr);
 

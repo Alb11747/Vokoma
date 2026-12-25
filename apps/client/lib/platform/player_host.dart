@@ -53,6 +53,10 @@ class PlayerHost {
     return (pip: result['pip'] as bool, unmetered: result['unmetered'] as bool?);
   }
 
+  /// Whether the network is unmetered, without opening a player. True where
+  /// there is no such test, null without a network.
+  static Future<bool?> unmetered() async => supported ? _channel.invokeMethod<bool>('unmetered') : true;
+
   Future<void> stop() {
     _channel.setMethodCallHandler(null);
     return _channel.invokeMethod<void>('stop');
