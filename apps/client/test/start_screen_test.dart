@@ -98,7 +98,7 @@ void main() {
     'size': 100,
     'bytes': 100,
     'status': 'completed',
-    'path': '/videos/$id.mkv',
+    'path': '/videos/Episode $id.mkv',
     if (!old) ...{'itemId': id, 'rootId': 'r1', 'folder': 'Season 1', 'kind': 'anime'},
   };
 

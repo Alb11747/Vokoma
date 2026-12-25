@@ -17,6 +17,7 @@ import java.util.concurrent.Executors
 
 object Downloads {
     private const val JOB = 42
+    private const val CHECK = 43
     private val commands = Executors.newSingleThreadExecutor()
     private val auth = Executors.newSingleThreadExecutor()
     val worker = Executors.newSingleThreadExecutor()
@@ -38,7 +39,7 @@ object Downloads {
                             Session.save(context, call.arguments as String?)
                             synchronized(this) {
                                 current = null
-                                context.getSystemService(JobScheduler::class.java).cancel(JOB)
+                                context.getSystemService(JobScheduler::class.java).run { cancel(JOB); cancel(CHECK) }
                             }
                             null
                         }
@@ -49,7 +50,7 @@ object Downloads {
                             val queue = queue(context, args.getString("server"))
                             val response = queue.command(args)
                             val action = args.getString("action")
-                            if (action in listOf("enqueue", "resume", "wifi", "start")) {
+                            if (action in listOf("enqueue", "resume", "wifi", "start", "ask", "remove", "original")) {
                                 schedule(context, queue, action == "wifi")
                             }
                             response
@@ -90,9 +91,37 @@ object Downloads {
         val scheduler = context.getSystemService(JobScheduler::class.java)
         // A policy change also invalidates a dormant job with no queued rows.
         if (replace) scheduler.cancel(JOB)
-        if (queue.next() == null) return
+        if (replace) scheduler.cancel(CHECK)
+        planCheck(context)
+        if (queue.next() == null && !queue.waitsForServer) return
         if (!replace && scheduler.getPendingJob(JOB) != null) return
-        val job = JobInfo.Builder(JOB, ComponentName(context, DownloadJob::class.java)).setPersisted(true)
+        submit(context, queue, JobInfo.Builder(JOB, ComponentName(context, DownloadJob::class.java)))
+    }
+
+    /** Keeps [CopyCheck] running for as long as the server has something to say. */
+    fun planCheck(context: Context, signedOut: Boolean = false) {
+        val scheduler = context.getSystemService(JobScheduler::class.java)
+        val queue = current
+        if (signedOut || queue == null || !queue.waitsForServer) return scheduler.cancel(CHECK)
+        if (scheduler.getPendingJob(CHECK) != null) return
+        submit(context, queue, JobInfo.Builder(CHECK, ComponentName(context, CopyCheck::class.java))
+            .setPeriodic(JobInfo.getMinPeriodMillis()))
+    }
+
+    fun wake(context: Context, done: () -> Unit) = commands.execute {
+        try {
+            Session.read(context)?.let { session ->
+                synchronized(this) { schedule(context, queue(context, JSONObject(session).getString("server")), false) }
+            }
+        } catch (e: Exception) {
+            android.util.Log.e("Downloads", "Could not look for copies (${e.javaClass.simpleName})")
+        } finally {
+            done()
+        }
+    }
+
+    private fun submit(context: Context, queue: DownloadQueue, job: JobInfo.Builder) {
+        job.setPersisted(true)
         if (Build.VERSION.SDK_INT >= 28) {
             val network = NetworkRequest.Builder()
                 .removeCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
@@ -106,6 +135,6 @@ object Downloads {
         } else {
             job.setRequiredNetworkType(if (queue.wifi) JobInfo.NETWORK_TYPE_UNMETERED else JobInfo.NETWORK_TYPE_ANY)
         }
-        if (scheduler.schedule(job.build()) != JobScheduler.RESULT_SUCCESS) throw DownloadError("Could not schedule downloads")
+        if (context.getSystemService(JobScheduler::class.java).schedule(job.build()) != JobScheduler.RESULT_SUCCESS) throw DownloadError("Could not schedule downloads")
     }
 }

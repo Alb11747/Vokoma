@@ -166,7 +166,10 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
         uri = proxy.uriFor(widget.file.fileId);
         headers = proxy.playerHeaders;
       }
-      await _engine.open(uri, httpHeaders: headers, fileName: widget.file.name, play: false, start: position);
+      // How the engine seeks depends on the format, and a saved copy can have
+      // another one than its original.
+      final name = widget.localFile?.pathSegments.last ?? widget.file.name;
+      await _engine.open(uri, httpHeaders: headers, fileName: name, play: false, start: position);
       _controller.opened(position);
       // Never completes for a file that cannot be opened. The engine reports
       // that error, and the wait ends with the engine.

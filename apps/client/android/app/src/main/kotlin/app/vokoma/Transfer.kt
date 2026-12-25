@@ -6,7 +6,8 @@ import java.io.RandomAccessFile
 import java.net.URL
 
 class Stopped : Exception()
-class DownloadError(message: String) : Exception(message)
+open class DownloadError(message: String) : Exception(message)
+class Gone : DownloadError("No longer on the server")
 
 // The sidecar describes the bytes on disk, not a possibly stale progress
 // checkpoint. Discard unvalidated partials from older servers on reconnect.
@@ -53,6 +54,7 @@ class Transfer(
                         if (tag != saved || request.getHeaderField("Content-Range") !=
                             "bytes $offset-${total - 1}/$total") throw DownloadError("Invalid resume response")
                     }
+                    status == 404 -> throw Gone()
                     status in 400..499 && status !in listOf(401, 408, 429) ->
                         throw DownloadError("Server returned HTTP $status")
                     else -> throw IOException("Temporary HTTP failure ($status)")

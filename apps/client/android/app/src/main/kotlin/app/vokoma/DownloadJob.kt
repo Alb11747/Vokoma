@@ -20,6 +20,17 @@ fun allowed(wifiOnly: Boolean, caps: NetworkCapabilities) =
         caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR),
         caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED))
 
+// Wakes the download job now and then while the server prepares copies, which
+// takes hours. 15 minutes is the shortest interval that Android allows.
+class CopyCheck : JobService() {
+    override fun onStartJob(params: JobParameters): Boolean {
+        Downloads.wake(this) { jobFinished(params, false) }
+        return true
+    }
+
+    override fun onStopJob(params: JobParameters) = false
+}
+
 // JobScheduler owns the wake lock, network constraint and rescheduling on
 // preemption. No Activity, Flutter engine or foreground-service launch needed.
 class DownloadJob : JobService() {
@@ -37,7 +48,13 @@ class DownloadJob : JobService() {
                 val server = session.getString("server")
                 val device = session.getString("deviceId")
                 val queue = synchronized(Downloads) { Downloads.queue(this, server) }
+                val copies = Copies(server, { url -> connect(params, queue, url) }) { rejected ->
+                    Session.token(this, device, rejected) { url -> connect(params, queue, url) }
+                }
+                val asked = mutableSetOf<JSONObject>()
                 while (running === params) {
+                    // Ask once in each run; CopyCheck starts the next one.
+                    talk(params, queue, copies, asked)
                     val row = synchronized(Downloads) {
                         if (!Downloads.isCurrent(queue)) null else queue.claim()
                     } ?: break
@@ -56,6 +73,17 @@ class DownloadJob : JobService() {
                             retry = true
                             break
                         }
+                    } catch (e: Gone) {
+                        // The server deletes copies after a week. Ask for a new one.
+                        synchronized(Downloads) {
+                            if (row.optBoolean("copy")) {
+                                queue.release(row)
+                                queue.forgotten(row)
+                            } else {
+                                queue.finish(row, e.message!!)
+                            }
+                        }
+                        asked.remove(row)
                     } catch (e: DownloadError) {
                         synchronized(Downloads) { queue.finish(row, e.message!!) }
                     } catch (e: Exception) {
@@ -69,6 +97,9 @@ class DownloadJob : JobService() {
                 // A new login starts the queue again. Do not reschedule a
                 // revoked grant just because outstanding rows still exist.
                 signedOut = true
+            } catch (e: Stopped) {
+                // The network changed while asking.
+                retry = true
             } catch (e: Exception) {
                 android.util.Log.e("Downloads", "Queue unavailable (${e.javaClass.simpleName})")
                 retry = true
@@ -78,6 +109,7 @@ class DownloadJob : JobService() {
                         running = null
                         notifications.cancel(42)
                         jobFinished(params, !signedOut && (retry || Downloads.pending()))
+                        Downloads.planCheck(this, signedOut)
                     }
                 }
             }
@@ -102,6 +134,30 @@ class DownloadJob : JobService() {
         return allowed(queue.wifi, caps)
     }
 
+    private fun guard(params: JobParameters, queue: DownloadQueue, action: () -> Unit) = synchronized(Downloads) {
+        if (running !== params || !Downloads.isCurrent(queue)) throw Stopped()
+        action()
+    }
+
+    private fun connect(params: JobParameters, queue: DownloadQueue, url: URL): HttpURLConnection {
+        guard(params, queue) { if (!eligible(params, queue)) throw Stopped() }
+        return (network(params) ?: throw Stopped()).openConnection(url) as HttpURLConnection
+    }
+
+    private fun talk(params: JobParameters, queue: DownloadQueue, copies: Copies, asked: MutableSet<JSONObject>) {
+        while (true) {
+            val report = synchronized(Downloads) { queue.report() } ?: break
+            if (!copies.tell(report)) break
+            guard(params, queue) { queue.reported(report) }
+        }
+        for (row in synchronized(Downloads) { queue.toPrepare() }) {
+            if (asked.none { it === row }) {
+                asked.add(row)
+                copies.ask(row, queue) { guard(params, queue, it) }
+            }
+        }
+    }
+
     private fun download(params: JobParameters, queue: DownloadQueue, row: JSONObject, server: String, device: String) {
         val net = network(params) ?: throw Stopped()
         fun guard(action: () -> Unit) = synchronized(Downloads) {
@@ -120,7 +176,9 @@ class DownloadJob : JobService() {
         val dest = synchronized(Downloads) { queue.file(row) }
         val size = row.getLong("size")
         if (dest.length() == size) return
-        val url = URL(server.trimEnd('/') + "/api/files/" + Uri.encode(row.getString("id")) + "/content")
+        val source = if (row.optBoolean("copy")) "copies/" + Uri.encode(row.getString("copyId"))
+            else "files/" + Uri.encode(row.getString("id"))
+        val url = URL(server.trimEnd('/') + "/api/$source/content")
         var last = 0L
         Transfer(url, size, dest, connect, { Session.token(this, device, it, connect) }, ::guard) { bytes ->
             val now = SystemClock.elapsedRealtime()
