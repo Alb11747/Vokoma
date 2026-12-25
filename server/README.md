@@ -128,7 +128,7 @@ Watched ranges are stored with the newest time of every moment and joined only f
 
 A phone can ask for a smaller HEVC copy of a stream recording to download. `POST /api/files/{id}/copy` asks for one, `GET /api/copies/{id}` tells how far it is, and `/api/copies/{id}/content` serves it. `POST /api/copies/{id}/saved` and `DELETE /api/copies/{id}` tell the server that the device has it or does not want it any more. The app offers a copy only where a file list or a file's metadata has `smallerCopyBytes`.
 
-Copies need an Intel graphics chip that encodes HEVC, access to its device, and an ffmpeg with QuickSync, which the image contains. At its start the server tries the encoder on a few generated pictures. If that fails, it logs the reason, offers no copies and otherwise works as usual. A new device or driver is noticed after a restart.
+Copies need an Intel graphics chip that encodes HEVC, access to its device, and an ffmpeg with QuickSync, which the image contains. At its start the server tries the encoder on a few generated pictures. If that fails, it logs the reason, offers no copies and otherwise works as usual. A new device or driver is noticed after a restart. Requests for copies are then answered with 503, and copies that were already queued wait. The same happens if ffmpeg hangs so that it cannot be ended.
 
 One copy is made at a time, at the lowest CPU priority. At 1080p60 it takes about half as long as the recording. Stopping the server throws away an unfinished copy; it starts over at the next start. `nice` and `setpriv` must be on PATH; `setpriv` makes the kernel end ffmpeg if the server dies.
 

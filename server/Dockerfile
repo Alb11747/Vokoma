@@ -11,6 +11,7 @@ RUN pnpm build && pnpm prune --prod
 # graphics chip). Only the programs, the two libraries they load at run time and
 # the exact shared libraries of all four are kept. Both stages use the same base.
 FROM node:24-bookworm-slim AS ffmpeg
+# Newer versions want `-enc_time_base demux` for `-1` (src/media/ffmpeg.ts).
 ADD --checksum=sha256:75558a2282c6f6f3ce88dd10e87c4b4d3af4736a1a1c812a57c1c57f849b58f6 \
     https://github.com/jellyfin/jellyfin-ffmpeg/releases/download/v8.1.3-2/jellyfin-ffmpeg8_8.1.3-2-bookworm_amd64.deb /tmp/ffmpeg.deb
 RUN apt-get update && apt-get install -y --no-install-recommends /tmp/ffmpeg.deb \

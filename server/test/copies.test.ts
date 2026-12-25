@@ -19,7 +19,12 @@ import argon2 from "argon2";
 import { buildApp } from "../src/app.js";
 import { configSchema, type Config } from "../src/config.js";
 import { openDatabase } from "../src/db.js";
-import { difference, pictures, type Encoder } from "../src/media/ffmpeg.js";
+import {
+  difference,
+  patience,
+  pictures,
+  type Encoder,
+} from "../src/media/ffmpeg.js";
 import type { CopyStatus } from "../src/schemas.js";
 
 const software: Encoder = {
@@ -63,6 +68,14 @@ before(async () => {
     Buffer.concat([
       await readFile(path.join(clips, "stream.ts")),
       await readFile(path.join(clips, "later.ts")),
+    ]),
+  );
+  // One whose time stamps start again in the middle.
+  await writeFile(
+    path.join(clips, "back.ts"),
+    Buffer.concat([
+      await readFile(path.join(clips, "stream.ts")),
+      await readFile(path.join(clips, "long.ts")),
     ]),
   );
   passwordHash = await argon2.hash("test-password", { type: argon2.argon2id });
@@ -243,7 +256,8 @@ test("only streams that gain from it are offered", async () => {
   assert.ok((await phone.entries()).every((e) => !e.smallerCopyBytes));
   const stream = await phone.file("stream.ts");
   const without = await phone.send("POST", `/api/files/${stream}/copy`);
-  assert.equal(without.statusCode, 409);
+  assert.equal(without.statusCode, 503);
+  assert.equal(without.json().error.code, "copies_unavailable");
   await app.close();
 
   await start({ ...software, output: ["-c:v", "no-such-encoder"] });
@@ -392,18 +406,96 @@ test("failures are told, and asking again tries again", async () => {
   assert.deepEqual(await stored(), []);
 });
 
+test("a copy that is squeezed, cut off or gone is not kept", async () => {
+  await record("back.ts");
+  await record("stream.ts");
+  await start();
+  const phone = await device();
+  const back = await phone.ask(await phone.file("back.ts"));
+  assert.match(
+    (await phone.until(back.copyId, finished)).error!,
+    /did not match/,
+  );
+
+  const file = await phone.file("stream.ts");
+  const { copyId } = await phone.ask(file);
+  assert.equal((await phone.until(copyId, finished)).state, "ready");
+  await rm(path.join(config.dataDirectory, "copies", `${copyId}.mkv`));
+  const content = await phone.send("GET", `/api/copies/${copyId}/content`);
+  assert.equal(content.statusCode, 404);
+  const again = await phone.ask(file);
+  assert.notEqual(again.copyId, copyId);
+  await phone.until(again.copyId, finished);
+  await phone.send("DELETE", `/api/copies/${again.copyId}`);
+  await app.close();
+
+  // Without loss it becomes larger than the original.
+  await start({ ...software, output: ["-c:v", "ffv1"] });
+  const large = await phone.ask(file);
+  assert.match(
+    (await phone.until(large.copyId, finished)).error!,
+    /did not match/,
+  );
+  assert.deepEqual(await stored(), []);
+});
+
+test("an ffmpeg that hangs stops copies, not the server", async (t) => {
+  await record("stream.ts", "1.ts");
+  await record("stream.ts", "2.ts");
+  // Like a process that cannot be killed: its child keeps the pipes open.
+  const bin = path.join(path.dirname(root), "bin");
+  await mkdir(bin);
+  const fake = (when: string) =>
+    writeFile(
+      path.join(bin, "ffmpeg"),
+      `#!/bin/sh\ncase "$*" in ${when}) sleep 3 & wait;; esac\nPATH=\${PATH#*:} exec ffmpeg "$@"\n`,
+      { mode: 0o755 },
+    );
+  const before = { path: process.env.PATH, ...patience };
+  t.after(() => {
+    process.env.PATH = before.path;
+    Object.assign(patience, before);
+  });
+  process.env.PATH = `${bin}:${before.path}`;
+  patience.killed = 200;
+  patience.stalled = 500;
+  await fake("*matroska,webm*");
+  await start();
+  const phone = await device();
+  const first = await phone.ask(await phone.file("1.ts"));
+  const second = await phone.ask(await phone.file("2.ts"));
+  assert.equal((await phone.until(first.copyId, finished)).state, "failed");
+  const waiting = await phone.status(second.copyId);
+  assert.deepEqual([waiting.state, waiting.waitingFor], ["queued", "encoder"]);
+  assert.ok((await phone.entries()).every((e) => !e.smallerCopyBytes));
+  await app.close();
+
+  patience.trial = 200;
+  await fake("*");
+  await start();
+  assert.equal((await phone.status(second.copyId)).waitingFor, "encoder");
+  await app.close();
+
+  // Nothing about copies may stop the server.
+  await rm(path.join(config.dataDirectory, "copies"), { recursive: true });
+  await writeFile(path.join(config.dataDirectory, "copies"), "");
+  await start();
+  assert.equal((await phone.entries()).length, 2);
+});
+
 test("the check of a finished copy", () => {
   const original = { origin: 90, first: 90.1, last: 190.1 };
   const copy = { origin: 0, first: 0.1, last: 100.1 };
   const all = { original: 6000, copy: 6000 };
-  assert.equal(difference(original, copy, all), null);
-  assert.equal(difference(original, copy, { ...all, copy: 5940 }), null);
-  assert.match(difference(original, copy, { ...all, copy: 5900 })!, /5900/);
-  assert.match(difference(original, copy, null)!, /did not report/);
-  assert.match(difference(original, { ...copy, last: 99.5 }, all)!, /last/);
+  assert.equal(difference(original, copy, all, 0), null);
+  assert.equal(difference(original, copy, { ...all, copy: 5940 }, 100), null);
+  assert.match(difference(original, copy, { ...all, copy: 5900 }, 0)!, /5900/);
+  assert.match(difference(original, copy, null, 0)!, /did not report/);
+  assert.match(difference(original, { ...copy, last: 99.5 }, all, 0)!, /last/);
   assert.match(
-    difference(original, { origin: 0, first: 0.7, last: 100.7 }, all)!,
+    difference(original, { origin: 0, first: 0.7, last: 100.7 }, all, 0)!,
     /first/,
   );
+  assert.match(difference(original, copy, all, 101)!, /jump back/);
   assert.equal(pictures("frame=1"), null);
 });

@@ -205,9 +205,12 @@ export class Files {
         if (!unchanged || old.missing) changed.add(itemId);
         const cached =
           unchanged && old.probe ? (JSON.parse(old.probe) as Metadata) : null;
-        const copy = this.offersCopies
-          ? smallerCopyBytes(kind, file.size, cached)
-          : null;
+        // An unread `.mkv` in a stream library is most likely an archive.
+        const likely = cached || !/\.mkv$/i.test(file.name);
+        const copy =
+          this.offersCopies && likely
+            ? smallerCopyBytes(kind, file.size, cached)
+            : null;
         entries.push({
           name: file.name,
           type: "file",

@@ -104,16 +104,18 @@ class DownloadQueue(
         persist(data.toString())
     }
 
-    /** The server refused to make a copy, with an [error] or because there is no use in one. */
-    fun refused(row: JSONObject, error: String?) {
+    /** No smaller copy can be made of [row]. The original waits for the user's yes: it is much larger. */
+    fun refused(row: JSONObject, error: String) {
         if (rows.none { it === row } || !unprepared(row)) return
-        try {
-            if (error != null) throw DownloadError(error)
-            if (!fitsAsOriginal(row)) throw DownloadError("No smaller copy can be made of this file, and the original does not fit your budget.")
-            useOriginal(row)
-        } catch (e: DownloadError) {
-            fail(row, e.message!!)
-        }
+        fail(row, error)
+        persist(data.toString())
+    }
+
+    /** The server cannot make any copies now, for example without its graphics chip. */
+    fun unavailable(row: JSONObject, now: Long) {
+        if (rows.none { it === row } || !unprepared(row)) return
+        row.remove("unreachable")
+        row.put("server", JSONObject().put("state", "queued").put("ahead", 0).put("waitingFor", "encoder")).put("askedAt", now)
         persist(data.toString())
     }
 
