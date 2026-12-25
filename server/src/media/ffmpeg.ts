@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import type { FileHandle } from "node:fs/promises";
 import type { Config } from "../config.js";
 
@@ -80,12 +80,64 @@ export const copyArguments = (
  * kernel ends ffmpeg too, so that a second one can never run beside it. `nice`
  * and `setpriv` replace themselves by the next program, so signals reach ffmpeg.
  */
-export const spawnFfmpeg = (args: string[], source?: FileHandle) =>
+export const spawnFfmpeg = (
+  args: string[],
+  source?: FileHandle,
+  /** Let every other program read from the disk first. */
+  idle = false,
+) =>
   spawn(
     "nice",
-    ["-n", "19", "setpriv", "--pdeathsig", "KILL", "ffmpeg", ...args],
+    [
+      ...["-n", "19"],
+      ...(idle ? ["ionice", "-t", "-c", "3"] : []),
+      ...["setpriv", "--pdeathsig", "KILL", "ffmpeg", ...args],
+    ],
     { stdio: ["ignore", "pipe", "pipe", source?.fd ?? "ignore"] },
   );
+
+/** A process that hangs in a driver or on a dead disk. */
+export class Unkillable extends Error {}
+/**
+ * Ends ffmpeg when it hangs, or a dead disk or graphics chip would block a
+ * queue forever. `sign` returns something that changes while it works.
+ */
+export function supervise(child: ChildProcess, sign: () => unknown) {
+  let grace: NodeJS.Timeout | undefined;
+  let give: (error: Error) => void;
+  let last = sign();
+  let moved = Date.now();
+  let stuck = false;
+  const kill = () => {
+    child.kill("SIGKILL");
+    grace ??= setTimeout(
+      () => give(new Unkillable("ffmpeg cannot be ended")),
+      patience.killed,
+    );
+  };
+  const watch = setInterval(() => {
+    const now = sign();
+    if (now !== last) {
+      last = now;
+      moved = Date.now();
+    }
+    if (stuck || Date.now() - moved < patience.stalled) return;
+    stuck = true;
+    kill();
+  }, patience.stalled / 10);
+  /** Fails with [Unkillable] if the process does not even end when killed. */
+  const done = new Promise<{ code: number | null; stuck: boolean }>(
+    (resolve, reject) => {
+      give = reject;
+      child.on("error", reject);
+      child.on("close", (code) => resolve({ code, stuck }));
+    },
+  ).finally(() => {
+    clearInterval(watch);
+    clearTimeout(grace);
+  });
+  return { kill, done };
+}
 
 /** Whether this encoder works here, tried on a few generated pictures. */
 export async function works(encoder: Encoder): Promise<string | null> {
@@ -222,4 +274,84 @@ export function difference(
   if (!(Math.abs(end) < allowedDifference))
     return `The last picture is ${end.toFixed(3)} s off`;
   return null;
+}
+
+/** Preview images are stored in JPEG sheets of this many. */
+export const sheet = { width: 320, height: 180, columns: 5, rows: 5 };
+/** 69 hours of a stream. Only broken time stamps lead beyond it. */
+const maxSheets = 1000;
+
+/**
+ * Arguments that read file descriptor 3 once and write preview images to
+ * `target`, one every `interval` seconds, and the loudness of the audio tracks
+ * to the log. One pass costs less than a seek for every image, and measuring
+ * the loudness has to read the whole file anyway (docs/milestones/PHONE.md).
+ */
+export const previewArguments = (
+  videoIndex: number | null,
+  audioIndexes: number[],
+  interval: number,
+  target: string,
+) => [
+  ...["-hide_banner", "-nostdin", "-y", "-loglevel", "verbose", "-nostats"],
+  // The time line of the app and of smaller copies; see `copyArguments`.
+  ...["-copyts", "-start_at_zero"],
+  // Decode keyframes only. A recording that changes its picture size must not
+  // start the filters again, which would count the images from 0.
+  ...(videoIndex === null
+    ? []
+    : ["-skip_frame:v", "nokey", "-reinit_filter:v", "0"]),
+  ...["-threads", "1"],
+  ...["-format_whitelist", "matroska,webm,mov,avi,mpegts"],
+  ...["-protocol_whitelist", "file,pipe", "-i", "/proc/self/fd/3"],
+  ...(videoIndex === null
+    ? []
+    : [
+        ...["-map", `0:${videoIndex}`, "-vf"],
+        // Image n is the last keyframe before the middle of its interval. A
+        // break in the time stamps repeats the image before it. Every picture
+        // is stretched to one size; the app knows the real shape.
+        [
+          `fps=1/${interval}:start_time=0:eof_action=pass`,
+          `scale=${sheet.width}:${sheet.height}`,
+          `tile=${sheet.columns}x${sheet.rows}`,
+        ].join(","),
+        ...["-frames:v", String(maxSheets), "-fps_mode", "passthrough"],
+        ...["-c:v", "mjpeg", "-q:v", "8", "-f", "image2pipe", target],
+      ]),
+  ...audioIndexes.flatMap((index, n) => [
+    ...["-map", `0:${index}`, "-af", `ebur128@track${n}=framelog=quiet`],
+    ...["-f", "null", "-"],
+  ]),
+];
+
+/** Decoded keyframes and images made of them, from ffmpeg's log. */
+export function imageCount(log: string) {
+  // A trial run without pictures is reported first.
+  const last = [...log.matchAll(/(\d+) frames in, (\d+) frames out/g)].at(-1);
+  return { keyframes: Number(last?.[1] ?? 0), images: Number(last?.[2] ?? 0) };
+}
+
+/** Integrated loudness of an audio track in LUFS, null for silence. */
+export function loudness(log: string, track: number): number | null {
+  // A track that changes its format is measured in parts. The loudest one
+  // decides, so that no part is made too loud.
+  const parts = log.matchAll(
+    new RegExp(
+      `ebur128@track${track} @[^\\n]*Summary:\\s+Integrated loudness:\\s+I:\\s+(-?[\\d.]+) LUFS`,
+      "g",
+    ),
+  );
+  const loudest = Math.max(...[...parts].map((part) => Number(part[1])));
+  return loudest > -60 ? loudest : null;
+}
+
+/** Where each JPEG starts in a file of JPEGs one after the other. */
+export function jpegOffsets(data: Buffer): number[] {
+  const offsets = data.length ? [0] : [];
+  // The end of one image and the start of the next. JPEG data cannot contain it.
+  const border = Buffer.from([0xff, 0xd9, 0xff, 0xd8]);
+  for (let at = 0; (at = data.indexOf(border, at)) >= 0; at += 2)
+    offsets.push(at + 2);
+  return offsets;
 }

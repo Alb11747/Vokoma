@@ -48,6 +48,13 @@ export const configSchema = z.object({
       keepDays: z.number().positive().default(7),
     })
     .prefault({}),
+  // Images for the seek bar.
+  previews: z
+    .object({
+      maxTotalGB: z.number().positive().default(10),
+      minFreeGB: z.number().min(0).default(20),
+    })
+    .prefault({}),
   roots: z
     .array(rootSchema)
     .refine(

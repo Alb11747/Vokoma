@@ -22,10 +22,11 @@ import {
   difference,
   edges,
   intelEncoder,
-  patience,
   pictures,
   spawnFfmpeg,
   squeezed,
+  supervise,
+  Unkillable,
   works,
   type Encoder,
 } from "./ffmpeg.js";
@@ -33,7 +34,7 @@ import {
 const GB = 1e9;
 const minute = 60_000;
 /** A recording that changed more recently is probably still being written. */
-const settled = 5 * minute;
+export const settled = 5 * minute;
 /** Measured copies had 15 to 30% of the size of their originals. */
 const estimatedShare = 0.3;
 
@@ -156,7 +157,9 @@ export class Copies {
 
   /** Cleans up after the last run and finds out whether copies can be made. */
   async start() {
-    this.db.exec("UPDATE job SET state='queued' WHERE state='running'");
+    this.db.exec(
+      "UPDATE job SET state='queued' WHERE kind='copy' AND state='running'",
+    );
     const keep = new Set<string>();
     await mkdir(this.folder, { recursive: true });
     const sizes = new Map<string, number>();
@@ -461,45 +464,25 @@ export class Copies {
         line = lines.pop()!;
         for (const one of lines) if (squeezed.test(one)) backward++;
       });
-      // A dead disk or graphics chip would otherwise block the queue forever.
-      let moved = Date.now();
       let frames = "";
-      let stuck = false;
-      const watch = setInterval(() => {
-        if (stuck || Date.now() - moved < patience.stalled) return;
-        stuck = true;
-        running.kill!();
-      }, patience.stalled / 10);
       child.stdout!.setEncoding("utf8").on("data", (text: string) => {
-        const written = /frame=\s*(\d+)/.exec(text)?.[1];
-        if (written && written !== frames) {
-          frames = written;
-          moved = Date.now();
-        }
+        frames = /frame=\s*(\d+)/.exec(text)?.[1] ?? frames;
         const done = Number(/out_time_us=(\d+)/.exec(text)?.[1]) / 1000;
         if (done > 0 && metadata.durationMs)
           running.progress = Math.min(done / metadata.durationMs, 0.999);
       });
-      let grace: NodeJS.Timeout | undefined;
-      const code = await new Promise<number | null>((resolve, reject) => {
-        child.on("error", reject);
-        child.on("close", resolve);
-        running.kill = () => {
-          child.kill("SIGKILL");
-          // A process that hangs in the driver of the chip cannot be ended.
-          // Another one beside it would hang too.
-          grace ??= setTimeout(() => {
-            this.files.offersCopies = false;
-            this.log.error(
-              { copyId: job.id },
-              "ffmpeg cannot be ended. No more smaller copies until a restart",
-            );
-            reject(new Error("ffmpeg cannot be ended"));
-          }, patience.killed);
-        };
-      }).finally(() => {
-        clearInterval(watch);
-        clearTimeout(grace);
+      const { kill, done } = supervise(child, () => frames);
+      running.kill = kill;
+      const { code, stuck } = await done.catch((error) => {
+        // Another one beside it would hang too.
+        if (error instanceof Unkillable) {
+          this.files.offersCopies = false;
+          this.log.error(
+            { copyId: job.id },
+            "ffmpeg cannot be ended. No more smaller copies until a restart",
+          );
+        }
+        throw error;
       });
       if (running.dropped) return nothing;
       if (code !== 0) {

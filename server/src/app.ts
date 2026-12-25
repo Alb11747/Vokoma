@@ -19,6 +19,7 @@ import { Items } from "./library/items.js";
 import { Sync } from "./sync/sync.js";
 import { probe } from "./media/probe.js";
 import { Copies, smallerCopyBytes } from "./media/copies.js";
+import { Previews } from "./media/previews.js";
 import type { Encoder } from "./media/ffmpeg.js";
 import { sendContent } from "./media/content.js";
 import { HttpError } from "./errors.js";
@@ -29,6 +30,7 @@ import {
   loginSchema,
   fileSchema,
   copySchema,
+  previewsSchema,
   listingSchema,
   benchmarkUploadSchema,
   syncRequestSchema,
@@ -149,8 +151,9 @@ export async function buildApp(
     app.log,
     options.encoder,
   );
+  const previews = new Previews(config, db, files, readFile, app.log);
   app.addHook("onClose", async () => {
-    await copies.close();
+    await Promise.all([copies.close(), previews.close()]);
     db.close();
   });
   app.setErrorHandler((error, request, reply) => {
@@ -393,6 +396,38 @@ export async function buildApp(
     },
   );
   app.post(
+    "/api/files/:fileId/previews",
+    {
+      preHandler: secured,
+      schema: {
+        description:
+          "Images for the seek bar and the loudness of the audio tracks. The first request makes the server read the file, which takes minutes for a long recording and waits until it is finished. Ask again to see whether it is done. `failed` stays until the file changes or a week has passed.",
+        params: z.object({ fileId: z.string() }),
+        response: { 200: previewsSchema, ...errors },
+      },
+    },
+    async (req) => previews.request(req.params.fileId),
+  );
+  app.route({
+    method: ["GET", "HEAD"],
+    url: "/api/previews/:previewId/content",
+    preHandler: secured,
+    schema: {
+      description:
+        "The sheets of images one after the other. Fetch single ones with a Range header. 404 when the server has made new ones or needed the space: ask for the file's previews again.",
+      params: z.object({ previewId: z.string() }),
+      response: { ...errors, 416: errorSchema },
+    },
+    handler: async (req, reply) => {
+      await sendContent(
+        req,
+        reply,
+        await previews.content(req.params.previewId),
+      );
+      return reply;
+    },
+  });
+  app.post(
     "/api/diagnostics/benchmark",
     {
       // Authorize before the body is read, so only a signed-in device can
@@ -443,8 +478,15 @@ export async function buildApp(
   await app.ready();
   if (!options.contractOnly)
     // Everything else must work without them.
-    await copies
-      .start()
-      .catch((err) => app.log.error({ err }, "Smaller copies are not offered"));
+    await Promise.all([
+      copies
+        .start()
+        .catch((err) =>
+          app.log.error({ err }, "Smaller copies are not offered"),
+        ),
+      previews
+        .start()
+        .catch((err) => app.log.error({ err }, "Previews are not made")),
+    ]);
   return app;
 }
