@@ -143,6 +143,27 @@ class Api {
   Future<int?> smallerCopyBytes(String fileId) async =>
       ((await _getJson(['files', fileId]))['smallerCopyBytes'] as num?)?.toInt();
 
+  /// `POST /api/files/{fileId}/previews`: the images for the seek bar and the
+  /// loudness, or how far the server is with them. The first request makes it
+  /// start.
+  Future<Map<String, dynamic>> previews(String fileId) => _postJson(['files', fileId, 'previews'], const {});
+
+  /// Part of `GET /api/previews/{previewId}/content`, from [start] up to and
+  /// without [end].
+  Future<Uint8List> previewBytes(String previewId, int start, int end) async {
+    final uri = _apiUri(server, ['previews', previewId, 'content']);
+    Future<http.Response> send(String token) =>
+        _http.get(uri, headers: {..._auth(token), 'Range': 'bytes=$start-${end - 1}'});
+    var token = await accessToken();
+    var response = await send(token);
+    if (response.statusCode == 401) {
+      token = await accessTokenAfterRejection(token);
+      response = await send(token);
+    }
+    if (response.statusCode != 206) _decode(response);
+    return response.bodyBytes;
+  }
+
   /// `POST /api/diagnostics/benchmark`: stores the engine benchmark results
   /// file ([content], JSON Lines) on the server. Returns the server's file name.
   Future<String> uploadBenchmark({required String content, required String device, required String appVersion}) async {

@@ -14,6 +14,10 @@ class StreamGate {
 
   bool get allowed => !streaming || alwaysAllow || _consent || unmetered != false;
 
+  /// Whether preview images may be loaded. Beside a local copy they are the
+  /// only data, and not worth a question.
+  bool get mayLoadExtras => streaming ? allowed : alwaysAllow || unmetered == true;
+
   void network(bool? value) {
     unmetered = value;
     if (value == true) _consent = false;

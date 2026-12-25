@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -45,6 +46,9 @@ List<Json> nextFiles(List<Json> folder, String? after, int count, Set<String> ex
       .where((e) => !existing.contains(e['id']) && !existing.contains(e['itemId']))
       .toList();
 }
+
+/// The images for the seek bar that were saved with a download.
+File? previewFile(Json? row) => row?['previewPath'] == null ? null : File(row!['previewPath']);
 
 /// What a smaller copy is waiting for, as far as this device knows.
 String describePreparation(Json row, {required bool wifiOnly, DateTime? now}) {
@@ -238,11 +242,13 @@ Future<void> playFile(
   try {
     final store = sync.store;
     Uri? local;
+    Json? saved;
     if (downloads != null) {
       await downloads.command('snapshot');
       if (!context.mounted) return;
       final row = downloads.find(file);
       local = playbackFile(row);
+      if (local != null) saved = row;
       // Missing media (including a removed card) must never silently stream.
       if ((requireLocal || ['missing', 'unavailable'].contains(row?['status'])) && local == null) {
         ScaffoldMessenger.of(context)
@@ -278,6 +284,8 @@ Future<void> playFile(
           start: start,
           play: play,
           localFile: local,
+          savedPreviews: saved?['previews'],
+          previewFile: previewFile(saved),
         ),
       ),
     );

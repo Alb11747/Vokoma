@@ -11,6 +11,7 @@ import android.os.Build
 import android.os.SystemClock
 import androidx.core.app.NotificationCompat
 import org.json.JSONObject
+import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
 
@@ -48,19 +49,27 @@ class DownloadJob : JobService() {
                 val server = session.getString("server")
                 val device = session.getString("deviceId")
                 val queue = synchronized(Downloads) { Downloads.queue(this, server) }
-                val copies = Copies(server, { url -> connect(params, queue, url) }) { rejected ->
+                val api = ServerApi(server, { url -> connect(params, queue, url) }) { rejected ->
                     Session.token(this, device, rejected) { url -> connect(params, queue, url) }
                 }
+                val copies = Copies(api)
+                val previews = Previews(api) { row, url, size, destination ->
+                    transfer(params, queue, url, size, destination, device, { queue.wants(row, destination) }) {}
+                }
                 val asked = mutableSetOf<JSONObject>()
+                val askedForPreviews = mutableSetOf<JSONObject>()
                 while (running === params) {
                     // Ask once in each run; CopyCheck starts the next one.
                     copies.talk(queue, asked, Downloads) { guard(params, queue, it) }
+                    // First, so the server can make them during a long transfer.
+                    previews.talk(queue, askedForPreviews, Downloads) { guard(params, queue, it) }
                     val row = synchronized(Downloads) {
                         if (!Downloads.isCurrent(queue)) null else queue.claim()
                     } ?: break
                     try {
                         download(params, queue, row, server, device)
                         synchronized(Downloads) { queue.finish(row) }
+                        askedForPreviews.clear()
                     } catch (e: Stopped) {
                         val interrupted = synchronized(Downloads) {
                             val lostNetwork = queue.active === row
@@ -145,9 +154,25 @@ class DownloadJob : JobService() {
     }
 
     private fun download(params: JobParameters, queue: DownloadQueue, row: JSONObject, server: String, device: String) {
+        val dest = synchronized(Downloads) { queue.file(row) }
+        val size = row.getLong("size")
+        if (dest.length() == size) return
+        val source = if (row.optBoolean("copy")) "copies/" + Uri.encode(row.getString("copyId"))
+            else "files/" + Uri.encode(row.getString("id"))
+        val url = URL(server.trimEnd('/') + "/api/$source/content")
+        transfer(params, queue, url, size, dest, device, { queue.active === row }) { bytes ->
+            notifyProgress((bytes * 100 / size).toInt())
+        }
+    }
+
+    /** Loads [url] on the job's network for as long as it is [wanted]. */
+    private fun transfer(
+        params: JobParameters, queue: DownloadQueue, url: URL, size: Long, dest: File, device: String,
+        wanted: () -> Boolean, progress: (Long) -> Unit,
+    ) {
         val net = network(params) ?: throw Stopped()
         fun guard(action: () -> Unit) = synchronized(Downloads) {
-            if (running !== params || !Downloads.isCurrent(queue) || queue.active !== row) throw Stopped()
+            if (running !== params || !Downloads.isCurrent(queue) || !wanted()) throw Stopped()
             action()
         }
         // Bind even DNS and refresh to this network. A default-network
@@ -159,19 +184,13 @@ class DownloadJob : JobService() {
             checkNetwork()
             net.openConnection(it) as HttpURLConnection
         }
-        val dest = synchronized(Downloads) { queue.file(row) }
-        val size = row.getLong("size")
-        if (dest.length() == size) return
-        val source = if (row.optBoolean("copy")) "copies/" + Uri.encode(row.getString("copyId"))
-            else "files/" + Uri.encode(row.getString("id"))
-        val url = URL(server.trimEnd('/') + "/api/$source/content")
         var last = 0L
         Transfer(url, size, dest, connect, { Session.token(this, device, it, connect) }, ::guard) { bytes ->
             val now = SystemClock.elapsedRealtime()
             if (now - last >= 1000) {
                 checkNetwork()
                 last = now
-                notifyProgress((bytes * 100 / size).toInt())
+                progress(bytes)
             }
         }.run()
     }

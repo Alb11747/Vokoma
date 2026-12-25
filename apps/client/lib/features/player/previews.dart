@@ -1,0 +1,221 @@
+import 'dart:async';
+import 'dart:io';
+import 'dart:ui' as ui;
+
+import 'package:flutter/foundation.dart';
+
+import '../../api/api.dart';
+
+/// Preview images of a video, as the server describes them: JPEG sheets of
+/// many images, one after the other in one file.
+class PreviewImages {
+  PreviewImages.fromJson(Map<String, dynamic> json)
+    : interval = Duration(milliseconds: json['intervalMs'] as int),
+      count = json['count'] as int,
+      width = json['width'] as int,
+      height = json['height'] as int,
+      columns = json['columns'] as int,
+      rows = json['rows'] as int,
+      sizeBytes = json['sizeBytes'] as int,
+      offsets = (json['offsets'] as List).cast<int>();
+
+  final Duration interval;
+  final int count, width, height, columns, rows, sizeBytes;
+  final List<int> offsets;
+
+  /// The sheet with the image for [position], and its place there.
+  ({int sheet, ui.Rect place}) at(Duration position) {
+    final n = (position.inMicroseconds ~/ interval.inMicroseconds).clamp(0, count - 1);
+    final cell = n % (columns * rows);
+    return (
+      sheet: n ~/ (columns * rows),
+      place: ui.Rect.fromLTWH(
+        (cell % columns * width).toDouble(),
+        (cell ~/ columns * height).toDouble(),
+        width.toDouble(),
+        height.toDouble(),
+      ),
+    );
+  }
+
+  /// The bytes of [sheet], without [end].
+  ({int start, int end}) bytes(int sheet) =>
+      (start: offsets[sheet], end: sheet + 1 < offsets.length ? offsets[sheet + 1] : sizeBytes);
+}
+
+/// One picture for the seek bar. [image] is null while it is being loaded.
+typedef PreviewFrame = ({ui.Image? image, ui.Rect place});
+
+/// The preview images and the loudness of the open file: from [saved], the
+/// answer that a download was stored with, or else from the server.
+///
+/// Nothing here may disturb playback. Whatever goes wrong, the seek bar just
+/// has no images.
+class Previews extends ChangeNotifier {
+  Previews(this._api, this._fileId, {Map<String, dynamic>? saved, this.imageFile, required this.mayLoad}) {
+    if (saved != null) _use(saved);
+  }
+
+  final Api _api;
+  final String _fileId;
+
+  /// The images of a download.
+  final File? imageFile;
+
+  /// Whether the network may be used now.
+  final bool Function() mayLoad;
+
+  /// How often the server is asked while it makes the previews.
+  static const askEvery = Duration(seconds: 20);
+
+  /// Decoded sheets need 6 MB each.
+  static const _keep = 6;
+
+  List<double?>? _loudness;
+
+  /// In LUFS for each audio track, in the order of the file. Null when unknown.
+  List<double?>? get loudness => _loudness;
+
+  String? _id;
+  PreviewImages? _images;
+  bool _finished = false;
+  Future<void>? _asking;
+  Timer? _timer;
+
+  /// The most recently used last.
+  final _sheets = <int, ui.Image>{};
+  final _failed = <int>{};
+  int? _wanted;
+  bool _loading = false;
+  bool _disposed = false;
+
+  void _use(Map<String, dynamic> json) {
+    _dropSheets();
+    _id = json['previewId'] as String?;
+    _loudness = (json['loudness'] as List?)?.map((e) => (e as num?)?.toDouble()).toList();
+    _images = switch (json['images']) {
+      final Map<String, dynamic> images => PreviewImages.fromJson(images),
+      _ => null,
+    };
+  }
+
+  void _dropSheets() {
+    for (final image in _sheets.values) {
+      image.dispose();
+    }
+    _sheets.clear();
+    _failed.clear();
+  }
+
+  /// Whether what is known comes from a complete download.
+  bool get _complete => imageFile != null && _images != null;
+
+  /// Asks the server and, while it is still busy with the file, asks again
+  /// until [dispose]. Completes after the first answer.
+  Future<void> ask() => _asking ??= _ask().whenComplete(() => _asking = null);
+
+  Future<void> _ask() async {
+    if (_disposed || _finished || _complete) return;
+    if (mayLoad()) {
+      try {
+        final json = await _api.previews(_fileId);
+        if (_disposed) return;
+        final state = json['state'];
+        if (state == 'ready') _use(json);
+        _finished = state == 'ready' || state == 'failed';
+        notifyListeners();
+      } on ApiException catch (error) {
+        // An older server, or a file that it does not have any more. Behind a
+        // proxy, a restarting server also answers, with 502.
+        _finished = error.statusCode < 500;
+      } catch (error) {
+        debugPrint('Could not ask for previews: ${error.runtimeType}');
+      }
+    }
+    if (_finished || _disposed) return;
+    _timer?.cancel();
+    _timer = Timer(askEvery, ask);
+  }
+
+  /// The picture for [position], or null if there is none. Loads it if it is
+  /// missing, and then tells the listeners.
+  PreviewFrame? frame(Duration position) {
+    final images = _images;
+    if (images == null || images.count < 1) return null;
+    final (:sheet, :place) = images.at(position);
+    final image = _sheets.remove(sheet);
+    if (image != null) {
+      _sheets[sheet] = image;
+      _wanted = null;
+      return (image: image, place: place);
+    }
+    if (_failed.contains(sheet) || (imageFile == null && !mayLoad())) return null;
+    _wanted = sheet;
+    if (!_loading) unawaited(_load());
+    return (image: null, place: place);
+  }
+
+  /// Forgets what could not be loaded. The next scrub tries again.
+  void retry() => _failed.clear();
+
+  /// One sheet at a time, and always the one under the finger, so a sweep over
+  /// hours of video does not load everything it passes.
+  Future<void> _load() async {
+    _loading = true;
+    while (!_disposed && _wanted != null) {
+      final sheet = _wanted!;
+      _wanted = null;
+      final images = _images!;
+      try {
+        final (:start, :end) = images.bytes(sheet);
+        final data = await _read(start, end);
+        final codec = await ui.instantiateImageCodec(data);
+        final ui.Image image;
+        try {
+          image = (await codec.getNextFrame()).image;
+        } finally {
+          codec.dispose();
+        }
+        if (_disposed || !identical(images, _images)) {
+          image.dispose();
+          continue;
+        }
+        _sheets[sheet] = image;
+        if (_sheets.length > _keep) _sheets.remove(_sheets.keys.first)!.dispose();
+      } catch (error) {
+        debugPrint('Could not load a preview: ${error.runtimeType}');
+        if (_disposed) break;
+        if (imageFile == null && error is ApiException && error.statusCode == 404) {
+          // The server made room and makes them again.
+          _images = null;
+          _finished = false;
+          unawaited(ask());
+          break;
+        }
+        _failed.add(sheet);
+      }
+      if (!_disposed) notifyListeners();
+    }
+    _loading = false;
+  }
+
+  Future<Uint8List> _read(int start, int end) async {
+    final file = imageFile;
+    if (file == null) return _api.previewBytes(_id!, start, end);
+    final reader = await file.open();
+    try {
+      await reader.setPosition(start);
+      return await reader.read(end - start);
+    } finally {
+      await reader.close();
+    }
+  }
+
+  @override
+  void dispose() {
+    _disposed = true;
+    _timer?.cancel();
+    _dropSheets();
+    super.dispose();
+  }
+}

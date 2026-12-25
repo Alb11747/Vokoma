@@ -1,8 +1,10 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:media_kit/media_kit.dart';
 import 'package:media_kit_video/media_kit_video.dart';
 import 'package:path_provider/path_provider.dart';
@@ -88,6 +90,13 @@ class MpvEngine implements PlayerEngine {
   bool _isMpegTs = false;
   EngineState _state = EngineState.idle;
 
+  /// Android's effect on the sound, in SoundEffect.kt; see [_startEffect].
+  static const _effects = MethodChannel('app.vokoma/sound');
+
+  /// The audio session with the effect, or null where there is none.
+  Future<int?>? _effect;
+  ({double gain, bool night}) _loudness = (gain: 0, night: false);
+
   @override
   Future<void> open(
     Uri uri, {
@@ -99,7 +108,10 @@ class MpvEngine implements PlayerEngine {
     final name = fileName ?? uri.path;
     _isMpegTs = isMpegTs(name);
     _demuxerSeekOffset = hrSeekDemuxerOffsetFor(name);
-    if (Platform.isAndroid) await _useSystemFont();
+    if (Platform.isAndroid) {
+      await _useSystemFont();
+      await (_effect ??= _startEffect());
+    }
     await _native.setProperty('hr-seek-demuxer-offset', _demuxerSeekOffset);
     if (Platform.isAndroid) {
       // media_kit turns mpv's disk cache on, and that has no size limit: mpv
@@ -301,6 +313,42 @@ class MpvEngine implements PlayerEngine {
   @override
   Future<void> setMuted(bool muted) => _native.setProperty('mute', muted ? 'yes' : 'no');
 
+  /// media_kit's libmpv for Android has no limiter or compressor filter; its
+  /// variant with all filters is GPL. Android has both as an effect that is
+  /// attached to an audio session. Only mpv's `audiotrack` output, not the
+  /// `opensles` that media_kit chooses, can use a given session. Playback
+  /// goes on without the effect if anything here fails.
+  Future<int?> _startEffect() async {
+    final session = await _effects.invokeMethod<int>('start');
+    if (session != null) {
+      await _native.setProperty('audiotrack-session-id', '$session');
+      await _native.setProperty('ao', 'audiotrack,opensles');
+      // Once the output is open, or when it changes, it can be another one.
+      await _native.observeProperty('current-ao', (_) => _applyLoudness());
+    }
+    return session;
+  }
+
+  @override
+  Future<void> setLoudness({required double gain, required bool night}) {
+    _loudness = (gain: gain, night: night);
+    return _applyLoudness();
+  }
+
+  Future<void> _applyLoudness() async {
+    final (:gain, :night) = _loudness;
+    if (!Platform.isAndroid) return _native.setProperty('af', loudnessFilter(gain: gain, night: night));
+    final session = await _effect;
+    // mpv falls back to `opensles` by itself, which the effect cannot reach.
+    // The property is empty while no output is open.
+    var effective = session != null && ['', 'audiotrack'].contains(await _native.getProperty('current-ao'));
+    if (effective) {
+      effective = (await _effects.invokeMethod<bool>('set', {'session': session, 'gain': gain, 'night': night}))!;
+    }
+    // Louder than the file would clip without a limiter.
+    await _native.setProperty('volume', effective ? '100' : volumeFor(gain));
+  }
+
   @override
   Future<void> selectTrack(TrackKind kind, String? id) => _native.setProperty(switch (kind) {
     TrackKind.video => 'vid',
@@ -367,6 +415,7 @@ class MpvEngine implements PlayerEngine {
       await s.cancel();
     }
     await _player.dispose();
+    if (await _effect case final session?) await _effects.invokeMethod<void>('stop', {'session': session});
     await _stateController.close();
     await _mutedController.close();
     await _tracksController.close();
@@ -417,6 +466,27 @@ List<Chapter> parseChapters(String json) => [
       title: c['title'] as String?,
     ),
 ]..sort((a, b) => a.start.compareTo(b.start));
+
+/// mpv's `af` for a gain in dB. The numbers for [night] are the same as in
+/// SoundEffect.kt.
+@visibleForTesting
+String loudnessFilter({required double gain, required bool night}) {
+  if (gain == 0 && !night) return '';
+  final filters = [
+    // 16-bit sound would clip before it gets to the limiter.
+    'aformat=sample_fmts=dbl',
+    'volume=${gain.toStringAsFixed(1)}dB:precision=double',
+    if (night) 'acompressor=threshold=-30dB:ratio=3:attack=20:release=250:makeup=10dB',
+    // Without `level=0` it would raise everything to its limit.
+    'alimiter=limit=-1.5dB:attack=5:release=60:level=0',
+  ];
+  return 'lavfi=[${filters.join(',')}]';
+}
+
+/// mpv's `volume` for a gain in dB, never above the file's own volume. mpv
+/// uses the third power of it.
+@visibleForTesting
+String volumeFor(double gain) => (100 * pow(10, min(gain, 0) / 60)).toStringAsFixed(1);
 
 /// mpv's hardware decoding choice per platform.
 ///

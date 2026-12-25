@@ -38,6 +38,10 @@ class PlayerSettings extends ChangeNotifier {
   bool get allowMetered => _prefs.getBool('player.allowMetered') ?? false;
   Future<void> setAllowMetered(bool allow) => _save(_prefs.setBool('player.allowMetered', allow));
 
+  /// Makes quiet parts louder and loud ones quieter.
+  bool get nightMode => _prefs.getBool('player.nightMode') ?? false;
+  Future<void> setNightMode(bool on) => _save(_prefs.setBool('player.nightMode', on));
+
   OnStart get onStart => OnStart.values.asNameMap()[_prefs.getString('start.open')] ?? OnStart.lastAnywhere;
   Future<void> setOnStart(OnStart value) => _save(_prefs.setString('start.open', value.name));
 
@@ -73,6 +77,12 @@ class PlayerSettingsScreen extends StatelessWidget {
                   items: [for (final s in OnStart.values) DropdownMenuItem(value: s, child: Text(s.label))],
                   onChanged: (value) => settings.setOnStart(value!),
                 ),
+              ),
+              SwitchListTile(
+                title: const Text('Night mode'),
+                subtitle: const Text('Quiet speech becomes louder and loud scenes quieter.'),
+                value: settings.nightMode,
+                onChanged: settings.setNightMode,
               ),
               if (touch) ...[
                 ListTile(

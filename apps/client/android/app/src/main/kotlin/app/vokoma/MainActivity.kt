@@ -26,6 +26,7 @@ class MainActivity : FlutterActivity() {
     private var pending: MethodChannel.Result? = null
     private var receiverRegistered = false
     private var player: PlayerHost? = null
+    private var sound: SoundEffect? = null
     private val handler = Handler(Looper.getMainLooper())
     private val installTimeout = Runnable {
         pending?.error("timeout", "Android installer did not report a result. Check the system installer before retrying.", null)
@@ -46,6 +47,7 @@ class MainActivity : FlutterActivity() {
             }
         }
         player = PlayerHost(this, engine)
+        sound = SoundEffect(this, engine)
         if (!receiverRegistered) {
             val filter = IntentFilter("app.vokoma.INSTALL_RESULT")
             if (Build.VERSION.SDK_INT >= 33) registerReceiver(installResult, filter, Context.RECEIVER_NOT_EXPORTED)
@@ -164,6 +166,7 @@ class MainActivity : FlutterActivity() {
 
     override fun onDestroy() {
         player?.stop()
+        sound?.release()
         handler.removeCallbacks(installTimeout)
         pending?.error("destroyed", "The installer activity was destroyed; check the system installer before retrying.", null)
         pending = null

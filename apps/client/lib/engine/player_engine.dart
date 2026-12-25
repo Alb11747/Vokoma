@@ -95,6 +95,11 @@ abstract interface class PlayerEngine {
   Future<void> setSpeed(double speed);
   Future<void> setMuted(bool muted);
 
+  /// Makes the sound louder by [gain] dB, or quieter if that is below 0. It
+  /// stays the same until the next call, and a limiter keeps loud moments from
+  /// clipping. [night] also makes quiet parts louder than loud ones.
+  Future<void> setLoudness({required double gain, required bool night});
+
   /// Plays the audio or shows the subtitle track with [id] from [tracks];
   /// null turns that kind off.
   Future<void> selectTrack(TrackKind kind, String? id);
