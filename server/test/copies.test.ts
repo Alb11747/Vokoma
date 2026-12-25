@@ -91,7 +91,8 @@ async function record(name: string, as = name, age = 3600) {
   await utimes(file, time, time);
 }
 const start = async (encoder = software) => {
-  app = await buildApp(config, { encoder });
+  // The log has the reason when a copy fails.
+  app = await buildApp(config, { encoder, logger: true });
 };
 async function device() {
   const login = await app.inject({
