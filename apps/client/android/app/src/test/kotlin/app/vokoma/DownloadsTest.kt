@@ -236,7 +236,9 @@ class DownloadsTest {
             expect("POST /base/api/copies/n/saved")
             server.enqueue(MockResponse().setResponseCode(404))
             assertTrue(tell(false))
-            expect("DELETE /base/api/copies/n")
+            val delete = server.takeRequest()
+            assertEquals("DELETE /base/api/copies/n", delete.requestLine.removeSuffix(" HTTP/1.1"))
+            assertEquals("application/json", delete.getHeader("Content-Type"))
             server.enqueue(MockResponse().setResponseCode(503))
             assertFalse(tell(false))
         } finally {
