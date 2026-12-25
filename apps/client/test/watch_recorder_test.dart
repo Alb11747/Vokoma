@@ -118,6 +118,9 @@ void main() {
         ..positions.add(Duration.zero);
       async.elapse(const Duration(seconds: 10));
       expect(video.item!.position!.ms, saved);
+      final calls = video.sync.calls;
+      async.elapse(const Duration(minutes: 2));
+      expect(video.sync.calls, calls, reason: 'nothing is sent while playback is held back');
     });
   });
 
