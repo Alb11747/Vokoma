@@ -32,7 +32,8 @@ debug key; do not distribute it. Release builds use the existing CI keystore sec
 ```
 lib/api/          Server API client, token storage, and the loopback media proxy
 lib/engine/       PlayerEngine and MpvEngine — the only code that touches mpv/media_kit
-lib/features/     login, browser, downloads, benchmark, player (touch interface in player/touch)
+lib/sync/         Watch state: the local database, merging, and the exchange with the server
+lib/features/     login, browser (with the start screen), downloads, benchmark, player (touch interface in player/touch)
 lib/platform/     Calls into the native runners (Windows fullscreen, PlayerHost.kt on Android)
 windows/          Runner; libmpv.cmake pins the bundled libmpv
 test/             Unit tests, with a fake server in test/fake_server.dart
@@ -71,7 +72,23 @@ seeks and back steps land on the right frame; see `hrSeekDemuxerOffsetFor` in
 
 **Touch gestures.** `TouchGestures` works on raw pointer events, because Flutter's recognizers delay a tap until a double-tap is ruled out. The first tap shows the controls at once, and a second one takes that back and seeks.
 
-**Opening and tracks.** A file opens paused, `chooseTracks` picks its tracks, then it plays, so nothing is heard from the wrong track. This applies on Windows too. Choices are remembered per folder in `TrackMemory` while the app runs.
+**Opening and tracks.** A file opens paused, `chooseTracks` picks its tracks, then it plays, so nothing is heard from the wrong track. This applies on Windows too. Choices are remembered per folder and synced (see below).
+
+**Watch state.** `WatchStore` keeps two things in SQLite: the items as the server last sent them, and the changes the server does not have yet. Reading an item puts those changes on top (`applyChanges`), so the app shows the same with and without a connection. Every user of every server has a database file of their own. Signing in as somebody else shows and sends nothing of the last user, and unsent changes wait until their owner signs in again. In sessions from before this version the user name is unknown, so signing in again starts a new file; signing out sends everything first if it can.
+
+`SyncClient` sends all changes and fetches all pages. A change made while a request runs has a new number in the database, so the answer does not remove it. The time of sending is read again for every attempt, also after a 401. A failed attempt is repeated while the app is open and something waits. An answer only changes the database: the player reads its start position once, when it opens a file.
+
+`WatchRecorder` saves the position and what was seen every 5 s, on pause, on every jump and when the app is left. It sends after a pause, one second after the last seek, on leaving and every 30 s of playback. Opening a video without playing or seeking saves nothing, or the app would make each video it opens by itself the last one played.
+
+`WatchTracker` decides what was seen. The player announces every jump, because the engine's positions around a seek are ambiguous. A part grows only while the position moves as fast as the elapsed time and the speed explain. Each double-tap or key press is a jump of its own, so eight taps of 10 s are skimming, not one jump of 80 s. Scrubbing marks nothing.
+
+Positions count from the start of the file as mpv reports it, which is 0 also for a `.ts` whose time stamps start elsewhere. A video left in its last 2%, at most a minute, starts from the beginning and is not offered in "Continue".
+
+**Start of the app.** The start screen comes from the local database first. The app then opens the last video, paused, once the first sync has finished or 2 s have passed. It does so only if the video is saved on the device, or the network is unmetered and the server was not found unreachable, and if the user has touched nothing. It also waits until a pending update was installed or ruled out, because an open player would prevent the installation.
+
+**Items of downloads.** A download stores its item and folder, and is found by its item after an archive replaced the file on the server. Downloads of versions without this get theirs when their folder is listed: at the start for folders with auto-download, otherwise when the user opens the folder. Until then their state is kept under the file's id and not sent.
+
+**Lost connections.** The engine reports a broken connection as the end of the file. Pressing play would start at the beginning, so the player shows "Connection lost" instead when a stream ends more than 10 s early, and goes on at the same place.
 
 **Subtitles on Android.** libass finds no system fonts there, so subtitles without embedded fonts were invisible. The engine links the system's Roboto into a folder of its own for libass. Roboto has no Japanese characters, so Japanese text needs embedded fonts.
 
@@ -121,7 +138,7 @@ then the player. Mouse clicks on the video and number keys do nothing.
 
 ## Touch (Android)
 
-Tap shows or hides the controls, which hide after 4 s of playback. Double-tap on the left or right third seeks 10 s, and more taps add up. Holding plays at 2×. Pinching zooms after the fingers moved 15% apart or together, and two fingers move the zoomed picture. ⋮ holds speed, crop to fill, audio, subtitles and lock rotation. The seek size, the hold speed and streaming on mobile data are in Player settings, in the browser's menu.
+Tap shows or hides the controls, which hide after 4 s of playback. Double-tap on the left or right third seeks 10 s, and more taps add up. Holding plays at 2×. Pinching zooms after the fingers moved 15% apart or together, and two fingers move the zoomed picture. ⋮ holds speed, crop to fill, audio, subtitles and lock rotation. The seek size, the hold speed, streaming on mobile data and what the app opens at its start are in Settings, in the menu of the start screen.
 
 Leaving the app while a video plays starts picture-in-picture. Playback pauses for calls, when another app takes the sound and when headphones are unplugged.
 

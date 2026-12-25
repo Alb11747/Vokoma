@@ -13,12 +13,38 @@ import '../benchmark/results.dart';
 import '../downloads/downloads.dart';
 import '../downloads/downloads_screen.dart';
 import '../player/player_settings.dart';
+import '../../platform/player_host.dart';
+import '../../sync/sync_client.dart';
+import '../../sync/watch_state.dart';
+import '../../sync/watch_store.dart';
+import 'continue_watching.dart';
+import 'watch_marks.dart';
 
-/// Roots, then folders inside a root. Folders first, as the server sorts.
+enum _FileAction { markWatched, markUnwatched, benchmark }
+
+/// The start screen with what to continue, downloads and the media roots, then
+/// folders inside a root. Folders first, as the server sorts. All but the roots
+/// comes from this device, so the start screen works without a connection.
 class BrowserScreen extends StatefulWidget {
-  const BrowserScreen({super.key, required this.api, required this.onSignedOut});
+  const BrowserScreen({
+    super.key,
+    required this.api,
+    required this.sync,
+    required this.onSignedOut,
+    this.openLastAfter,
+    this.unmetered = PlayerHost.unmetered,
+  });
+
+  /// How long opening the last video waits for the first sync. Without it the
+  /// app would open what was newest on this device.
+  static const syncWait = Duration(seconds: 2);
 
   final Api api;
+  final SyncClient sync;
+
+  /// Opens the last video by itself once this completes; null to stay here.
+  final Future<void>? openLastAfter;
+  final Future<bool?> Function() unmetered;
   final void Function(String? message) onSignedOut;
 
   @override
@@ -34,14 +60,98 @@ class _BrowserScreenState extends State<BrowserScreen> {
   /// The folder listing on screen, for "Add current folder's files" in About.
   Listing? _shown;
 
+  /// The user did something here, so nothing may open by itself any more.
+  bool _touched = false;
+
+  WatchStore get _store => widget.sync.store;
+
   @override
   void initState() {
     super.initState();
+    Future<void> ready = Future.value();
     if (!kIsWeb && defaultTargetPlatform == TargetPlatform.android) {
-      final downloads = _downloads = Downloads(widget.api.server);
-      unawaited(downloads.start());
+      final downloads = _downloads = Downloads(widget.api.server, _store);
+      ready = downloads.start();
+      unawaited(ready.then((_) => _identifyDownloads(downloads)));
     }
     _reload();
+    if (widget.openLastAfter case final after?) unawaited(_openLast(after, ready));
+  }
+
+  Future<void> _openLast(Future<void> after, Future<void> downloadsReady) async {
+    final elapsed = Stopwatch()..start();
+    final settings = await PlayerSettings.load();
+    if (settings.onStart == OnStart.startScreen) return;
+    final synced = widget.sync.settled.timeout(BrowserScreen.syncWait, onTimeout: () => null);
+    await Future.wait([after, downloadsReady]);
+    final result = await synced;
+    final unmetered = await widget.unmetered();
+    if (!mounted || _touched || !(ModalRoute.of(context)?.isCurrent ?? true)) return;
+    // Installing an update can take long, and the user can have left the app.
+    if (elapsed.elapsed > const Duration(seconds: 10)) return;
+    final lifecycle = WidgetsBinding.instance.lifecycleState;
+    if (lifecycle != null && lifecycle != AppLifecycleState.resumed && lifecycle != AppLifecycleState.inactive) return;
+    final item = itemToOpen(
+      _store.recent(),
+      onStart: settings.onStart,
+      lastHere: _store.lastItemHere,
+      isSaved: _isSaved,
+      unmetered: unmetered,
+      serverReachable: result != SyncResult.failed,
+    );
+    if (item != null) await _openItem(item, play: false);
+  }
+
+  /// Downloads of older versions do not know their item. A folder that is
+  /// downloaded automatically can be asked for it; for others it has to wait
+  /// until the user opens the folder.
+  Future<void> _identifyDownloads(Downloads downloads) async {
+    final wanted = downloads.unidentified;
+    if (wanted.isEmpty) return;
+    try {
+      final kinds = {for (final r in await widget.api.roots()) r.id: r.kind};
+      for (final MapEntry(:key, :value) in downloads.folders.entries.toList()) {
+        if (!(value as List).any((e) => wanted.contains(e['id']))) continue;
+        final [String rootId, String folder] = (jsonDecode(key) as List).cast<String>();
+        final listing = await widget.api.entries(rootId, path: folder);
+        _store.learn(
+          MediaPlace(rootId, folder, kind: kinds[rootId]),
+          listing.entries.whereType<FileEntry>(),
+          wanted: wanted,
+        );
+      }
+    } catch (error) {
+      // Not needed for anything now; the next start tries again.
+      debugPrint('Could not identify old downloads: ${error.runtimeType}');
+    }
+  }
+
+  Json? _copyOf(WatchItem item) {
+    final copies = _downloads?.index();
+    return copies?[item.file?.fileId] ?? copies?[item.itemId];
+  }
+
+  bool _isSaved(WatchItem item) => _copyOf(item)?['status'] == 'completed';
+
+  Future<void> _openItem(WatchItem item, {bool play = true}) async {
+    final copy = _copyOf(item);
+    final file = item.file ?? (copy == null ? null : asFile({...copy, 'itemId': item.itemId}));
+    if (file == null) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('This video is no longer on the server, or its disk is not available right now.')),
+      );
+      return;
+    }
+    await playFile(
+      context,
+      widget.api,
+      file,
+      _downloads,
+      sync: widget.sync,
+      place: item.place,
+      requireLocal: item.file == null,
+      play: play,
+    );
   }
 
   @override
@@ -54,7 +164,7 @@ class _BrowserScreenState extends State<BrowserScreen> {
     unawaited(downloads.command('snapshot'));
     Navigator.of(context).push(
       MaterialPageRoute<void>(
-        builder: (_) => DownloadsScreen(api: widget.api, downloads: downloads),
+        builder: (_) => DownloadsScreen(api: widget.api, downloads: downloads, sync: widget.sync),
       ),
     );
   }
@@ -63,8 +173,18 @@ class _BrowserScreenState extends State<BrowserScreen> {
     final root = _root;
     _shown = null;
     setState(() {
-      _load = root == null ? widget.api.roots() : widget.api.entries(root.id, path: _folders.join('/'));
+      _load = root == null ? widget.api.roots() : _loadFolder(root, _folders.join('/'));
     });
+  }
+
+  Future<Listing> _loadFolder(MediaRoot root, String path) async {
+    final listing = await widget.api.entries(root.id, path: path);
+    _store.learn(
+      MediaPlace(root.id, listing.path, kind: root.kind),
+      listing.entries.whereType<FileEntry>(),
+      wanted: _downloads?.unidentified ?? const {},
+    );
+    return listing;
   }
 
   void _openRoot(MediaRoot root) {
@@ -89,6 +209,8 @@ class _BrowserScreenState extends State<BrowserScreen> {
 
   Future<void> _signOut() async {
     String? message;
+    // What cannot be sent now waits until the same user signs in again.
+    await widget.sync.sync().timeout(const Duration(seconds: 5), onTimeout: () => SyncResult.failed);
     try {
       await widget.api.logout();
     } catch (error) {
@@ -117,12 +239,33 @@ class _BrowserScreenState extends State<BrowserScreen> {
   /// Long press (Android) or right click (Windows) on a file.
   Future<void> _fileMenu(MediaRoot root, String folder, FileEntry file, Offset position) async {
     final overlay = Overlay.of(context).context.findRenderObject()! as RenderBox;
-    final run = await showMenu<bool>(
+    final itemId = file.itemId;
+    final item = itemId == null ? null : _store.item(itemId);
+    final action = await showMenu<_FileAction>(
       context: context,
       position: RelativeRect.fromRect(position & Size.zero, Offset.zero & overlay.size),
-      items: const [PopupMenuItem(value: true, child: Text('Run engine benchmark'))],
+      items: [
+        // An older server has no items to mark.
+        if (itemId != null) ...[
+          if (!(item?.watched ?? false))
+            const PopupMenuItem(value: _FileAction.markWatched, child: Text('Mark watched')),
+          // Also for a video that was only started.
+          if (item != null && (item.watched || item.ranges.isNotEmpty))
+            const PopupMenuItem(value: _FileAction.markUnwatched, child: Text('Mark unwatched')),
+        ],
+        const PopupMenuItem(value: _FileAction.benchmark, child: Text('Run engine benchmark')),
+      ],
     );
-    if (run == true && mounted) startBenchmark(context, widget.api, [BenchFile.of(root.id, folder, file)]);
+    if (action == null || !mounted) return;
+    switch (action) {
+      case _FileAction.benchmark:
+        startBenchmark(context, widget.api, [BenchFile.of(root.id, folder, file)]);
+      case _FileAction.markWatched || _FileAction.markUnwatched:
+        _store
+          ..remember(itemId!, file, MediaPlace(root.id, folder, kind: root.kind))
+          ..mark(itemId, watched: action == _FileAction.markWatched);
+        unawaited(widget.sync.sync());
+    }
   }
 
   @override
@@ -149,43 +292,79 @@ class _BrowserScreenState extends State<BrowserScreen> {
             IconButton(icon: const Icon(Icons.refresh), tooltip: 'Reload', onPressed: _reload),
             PopupMenuButton<void>(
               itemBuilder: (_) => [
-                // Windows has no touch controls and no metered-network test.
-                if (_downloads != null)
-                  PopupMenuItem(
-                    onTap: () =>
-                        Navigator.of(context)
-                            .push(MaterialPageRoute<void>(builder: (_) => const PlayerSettingsScreen())),
-                    child: const Text('Player settings'),
-                  ),
+                PopupMenuItem(
+                  onTap: () => Navigator.of(context)
+                      .push(MaterialPageRoute<void>(builder: (_) => PlayerSettingsScreen(touch: PlayerHost.supported))),
+                  child: const Text('Settings'),
+                ),
                 PopupMenuItem(onTap: _signOut, child: const Text('Sign out')),
               ],
             ),
           ],
         ),
-        body: FutureBuilder<Object>(
-          future: _load,
-          builder: (context, snapshot) {
-            if (snapshot.hasError) {
-              return _ErrorView(error: snapshot.error!, onRetry: _reload);
-            }
-            final data = snapshot.data;
-            if (snapshot.connectionState != ConnectionState.done || data == null) {
-              return const Center(child: CircularProgressIndicator());
-            }
-            return switch (data) {
-              final List<MediaRoot> roots => _rootList(roots),
-              final Listing listing => _entryList(root!, listing),
-              _ => throw StateError('Unexpected listing $data'),
-            };
-          },
+        body: Listener(
+          onPointerDown: (_) => _touched = true,
+          child: atTop ? _startScreen() : _loaded((data) => _entryList(root, data as Listing)),
         ),
       ),
     );
   }
 
+  /// What [_load] brings, or its progress or error.
+  Widget _loaded(Widget Function(Object data) builder) => FutureBuilder<Object>(
+    future: _load,
+    builder: (context, snapshot) {
+      if (snapshot.hasError) return _ErrorView(error: snapshot.error!, onRetry: _reload);
+      final data = snapshot.data;
+      if (snapshot.connectionState != ConnectionState.done || data == null) {
+        return const Padding(
+          padding: EdgeInsets.all(24),
+          child: Center(child: CircularProgressIndicator()),
+        );
+      }
+      return builder(data);
+    },
+  );
+
+  Widget _startScreen() => ListView(
+    children: [
+      ListenableBuilder(
+        listenable: Listenable.merge([_store, _downloads, widget.sync.result]),
+        builder: (context, _) {
+          final items = itemsToContinue(_store.recent());
+          final saved = _downloads?.rows.where((row) => row['status'] == 'completed').length ?? 0;
+          return Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              if (items.isNotEmpty) ...[
+                _Heading('Continue', note: _syncNote()),
+                ContinueRow(items: items, isSaved: _isSaved, onOpen: _openItem),
+              ],
+              if (_downloads case final downloads?)
+                ListTile(
+                  leading: const Icon(Icons.download_for_offline_outlined),
+                  title: const Text('Downloads'),
+                  subtitle: Text(saved == 1 ? '1 video saved' : '$saved videos saved'),
+                  onTap: () => _showDownloads(downloads),
+                ),
+            ],
+          );
+        },
+      ),
+      const _Heading('Library'),
+      _loaded((data) => _rootList(data as List<MediaRoot>)),
+    ],
+  );
+
+  String? _syncNote() => switch (widget.sync.result.value) {
+    SyncResult.failed => 'Not synced with other devices',
+    SyncResult.unsupported => 'The server is too old to sync this',
+    _ => null,
+  };
+
   Widget _rootList(List<MediaRoot> roots) {
     if (roots.isEmpty) return const Center(child: Text('The server has no media folders.'));
-    return ListView(
+    return Column(
       children: [
         for (final r in roots)
           ListTile(
@@ -202,8 +381,9 @@ class _BrowserScreenState extends State<BrowserScreen> {
     _shown = listing;
     if (listing.entries.isEmpty) return const Center(child: Text('This folder is empty.'));
     final downloads = _downloads;
-    final key = jsonEncode([root.id, listing.path]);
-    final files = listing.entries.whereType<FileEntry>().map(describeFile).toList();
+    final place = MediaPlace(root.id, listing.path, kind: root.kind);
+    final key = folderKey(place);
+    final files = [for (final e in listing.entries.whereType<FileEntry>()) describeFile(e, place)];
     return Column(
       children: [
         if (downloads != null && files.isNotEmpty)
@@ -236,52 +416,96 @@ class _BrowserScreenState extends State<BrowserScreen> {
             ),
           ),
         Expanded(
-          child: ListView.builder(
-            itemCount: listing.entries.length,
-            itemBuilder: (context, i) => switch (listing.entries[i]) {
-              FolderEntry(:final name) => ListTile(
-                leading: const Icon(Icons.folder_outlined),
-                title: Text(name),
-                onTap: () => _openFolder(name),
-              ),
-              final FileEntry file => GestureDetector(
-                onLongPressStart: (d) => _fileMenu(root, listing.path, file, d.globalPosition),
-                onSecondaryTapUp: (d) => _fileMenu(root, listing.path, file, d.globalPosition),
-                child: ListTile(
-                  leading: const Icon(Icons.movie_outlined),
-                  title: Text(file.name),
-                  subtitle: Text(
-                    [formatSize(file.sizeBytes), if (file.duration != null) formatDuration(file.duration!)].join(' · '),
+          child: ListenableBuilder(
+            listenable: Listenable.merge([_store, downloads]),
+            builder: (context, _) {
+              final watch = _store.folder(root.id, listing.path);
+              final copies = downloads?.index() ?? const <String, Json>{};
+              return ListView.builder(
+                itemCount: listing.entries.length,
+                itemBuilder: (context, i) => switch (listing.entries[i]) {
+                  FolderEntry(:final name) => ListTile(
+                    leading: const Icon(Icons.folder_outlined),
+                    title: Text(name),
+                    onTap: () => _openFolder(name),
                   ),
-                  trailing: downloads == null
-                      ? null
-                      : ListenableBuilder(
-                          listenable: downloads,
-                          builder: (context, _) {
-                            final row = downloads.find(file.fileId);
-                            return IconButton(
-                              tooltip: row == null ? 'Download' : 'Show downloads',
-                              icon: Icon(
-                                row == null
-                                    ? Icons.download_outlined
-                                    : row['status'] == 'completed'
-                                    ? Icons.offline_pin
-                                    : Icons.downloading,
-                              ),
-                              onPressed: () {
-                                if (row == null) unawaited(downloads.enqueue([describeFile(file)]));
-                                _showDownloads(downloads);
-                              },
-                            );
-                          },
-                        ),
-                  onTap: () => playFile(context, widget.api, file, downloads, folder: key, listing: files),
-                ),
-              ),
+                  final FileEntry file => GestureDetector(
+                    onLongPressStart: (d) => _fileMenu(root, listing.path, file, d.globalPosition),
+                    onSecondaryTapUp: (d) => _fileMenu(root, listing.path, file, d.globalPosition),
+                    child: _fileTile(
+                      file,
+                      place,
+                      watch: watch[file.itemId ?? WatchStore.provisionalId(file.fileId)],
+                      copy: copies[file.fileId] ?? copies[file.itemId],
+                      files: files,
+                    ),
+                  ),
+                },
+              );
             },
           ),
         ),
       ],
+    );
+  }
+
+  Widget _fileTile(FileEntry file, MediaPlace place, {WatchItem? watch, Json? copy, required List<Json> files}) {
+    final downloads = _downloads;
+    return ListTile(
+      leading: WatchedIcon(watch, otherwise: Icons.movie_outlined),
+      title: Text(file.name),
+      subtitle: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text([formatSize(file.sizeBytes), if (file.duration != null) formatDuration(file.duration!)].join(' · ')),
+          if (watch != null) WatchProgress(watch),
+        ],
+      ),
+      trailing: downloads == null
+          ? null
+          : IconButton(
+              tooltip: copy == null ? 'Download' : 'Show downloads',
+              icon: Icon(
+                copy == null
+                    ? Icons.download_outlined
+                    : copy['status'] == 'completed'
+                    ? Icons.offline_pin
+                    : Icons.downloading,
+              ),
+              onPressed: () {
+                if (copy == null) unawaited(downloads.enqueue([describeFile(file, place)]));
+                _showDownloads(downloads);
+              },
+            ),
+      onTap: () => playFile(context, widget.api, file, downloads, sync: widget.sync, place: place, listing: files),
+    );
+  }
+}
+
+class _Heading extends StatelessWidget {
+  const _Heading(this.title, {this.note});
+
+  final String title;
+  final String? note;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 16, 16, 4),
+      child: Row(
+        children: [
+          Text(title, style: theme.textTheme.titleMedium),
+          if (note != null)
+            Expanded(
+              child: Text(
+                note!,
+                textAlign: TextAlign.end,
+                style: theme.textTheme.bodySmall?.copyWith(color: theme.colorScheme.onSurfaceVariant),
+              ),
+            ),
+        ],
+      ),
     );
   }
 }

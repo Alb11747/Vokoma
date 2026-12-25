@@ -11,13 +11,21 @@ import 'tracks.dart';
 /// frame steps and touch seeks, holding, and track choices. Window actions
 /// (fullscreen, leaving) belong to the screen.
 class PlayerController {
-  PlayerController(this.engine, {TrackPreference? tracks}) : trackPreference = tracks ?? TrackPreference();
+  PlayerController(this.engine, {TrackPreference? tracks, this.onTracksChosen})
+    : trackPreference = tracks ?? TrackPreference();
 
   static const minSpeed = 0.25;
   static const maxSpeed = 4.0;
 
   final PlayerEngine engine;
   final TrackPreference trackPreference;
+
+  /// Called after the user changed [trackPreference].
+  final VoidCallback? onTracksChosen;
+
+  /// Called for every seek before it is sent, also with each place the finger
+  /// passes on the seek bar ([scrubbing]).
+  void Function(Duration from, Duration to, {required bool scrubbing})? onSeek;
 
   /// Where a touch seek is going until it has ended, so the seek bar shows the
   /// new place at once.
@@ -50,6 +58,7 @@ class PlayerController {
         await engine.playOrPause();
         return null;
       case SeekBy(:final offset):
+        onSeek?.call(position, _inside(position + offset), scrubbing: false);
         await engine.seekBy(offset);
         return null;
       case StepFrame(:final forward):
@@ -118,15 +127,25 @@ class PlayerController {
 
   Duration get position => seekTarget.value ?? engine.position;
 
-  /// Seeks to [position]. While a seek runs, only the newest position waits.
-  void touchSeek(Duration position, {SeekMode mode = SeekMode.responsive}) {
-    if (_disposed) return;
+  bool get scrubbing => _scrubResumes != null;
+
+  Duration _inside(Duration position) {
     final end = engine.duration;
-    final target = position < Duration.zero
+    return position < Duration.zero
         ? Duration.zero
         : end > Duration.zero && position > end
         ? end
         : position;
+  }
+
+  /// Seeks to [position]. While a seek runs, only the newest position waits.
+  void touchSeek(Duration position, {SeekMode mode = SeekMode.responsive}) =>
+      _touchSeek(position, mode: mode, scrubbing: false);
+
+  void _touchSeek(Duration position, {required SeekMode mode, required bool scrubbing}) {
+    if (_disposed) return;
+    final target = _inside(position);
+    onSeek?.call(this.position, target, scrubbing: scrubbing);
     _nextSeek = (position: target, mode: mode);
     seekTarget.value = target;
     _seeking ??= _drainSeeks();
@@ -171,13 +190,13 @@ class PlayerController {
     if (engine.playing) unawaited(engine.pause());
   }
 
-  void scrubTo(Duration position) => touchSeek(position, mode: SeekMode.keyframe);
+  void scrubTo(Duration position) => _touchSeek(position, mode: SeekMode.keyframe, scrubbing: true);
 
   void scrubEnd(Duration position) {
     if (_disposed) return;
     final resume = _scrubResumes ?? false;
     _scrubResumes = null;
-    touchSeek(position);
+    _touchSeek(position, mode: SeekMode.responsive, scrubbing: true);
     if (resume) unawaited(engine.play());
   }
 
@@ -216,6 +235,7 @@ class PlayerController {
     final language = switchTarget(engine.tracks);
     if (language == null) return;
     trackPreference.audioLanguage = language;
+    onTracksChosen?.call();
     await _select(chooseTracks(engine.tracks, preference: trackPreference));
   }
 
@@ -229,6 +249,7 @@ class PlayerController {
   Future<void> pickAudio(MediaTrack track) async {
     final language = languageOf(track);
     trackPreference.audioLanguage = language;
+    onTracksChosen?.call();
     await engine.selectTrack(TrackKind.audio, track.id);
     if (trackPreference.subtitles.containsKey(language ?? '')) {
       final subtitle = chooseSubtitle(engine.tracks, track, preference: trackPreference);
@@ -243,6 +264,7 @@ class PlayerController {
       track,
       engine.tracks,
     );
+    onTracksChosen?.call();
     await engine.selectTrack(TrackKind.subtitle, track?.id);
   }
 

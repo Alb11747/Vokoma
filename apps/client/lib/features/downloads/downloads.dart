@@ -6,22 +6,43 @@ import 'package:flutter/services.dart';
 
 import '../../api/api.dart';
 import '../../api/token_store.dart';
+import '../../sync/sync_client.dart';
+import '../../sync/watch_state.dart';
+import '../../sync/watch_store.dart';
 import '../../updates/update_service.dart';
 import '../player/player_screen.dart';
 import '../player/player_settings.dart';
 
 typedef Json = Map<String, dynamic>;
 
-Json describeFile(FileEntry file) => {'id': file.fileId, 'name': file.name, 'size': file.sizeBytes};
+/// What a download keeps about its file. The item and the folder are stored
+/// too, because the server forgets the file when an archive replaces it.
+Json describeFile(FileEntry file, MediaPlace place) => {
+  'id': file.fileId,
+  'name': file.name,
+  'size': file.sizeBytes,
+  'itemId': ?file.itemId,
+  'rootId': place.rootId,
+  'folder': place.folder,
+  'kind': ?place.kind,
+};
 
-FileEntry asFile(Json row) => FileEntry(row['name'], fileId: row['id'], sizeBytes: row['size']);
+FileEntry asFile(Json row) => FileEntry(row['name'], fileId: row['id'], sizeBytes: row['size'], itemId: row['itemId']);
+
+/// The key of a folder's auto-download setting.
+String folderKey(MediaPlace place) => jsonEncode([place.rootId, place.folder]);
 
 /// The server supplies natural order. Cache the listing on opt-in so playing
 /// from Downloads can move the window without even a metadata request.
+/// [existing] holds the ids of files and items that are here already.
 List<Json> nextFiles(List<Json> folder, String? after, int count, Set<String> existing) {
   final index = after == null ? -1 : folder.indexWhere((e) => e['id'] == after);
   if (after != null && index < 0) return [];
-  return folder.skip(index + 1).take(count).where((e) => !existing.contains(e['id'])).toList();
+  return folder
+      .skip(index + 1)
+      .take(count)
+      .where((e) => !existing.contains(e['id']) && !existing.contains(e['itemId']))
+      .toList();
 }
 
 Uri? playbackFile(Json? row) {
@@ -30,9 +51,10 @@ Uri? playbackFile(Json? row) {
 }
 
 class Downloads extends ChangeNotifier {
-  Downloads(this.server);
+  Downloads(this.server, this._store);
 
   final Uri server;
+  final WatchStore _store;
   Json state = {};
   bool _disposed = false;
   Timer? _timer;
@@ -41,7 +63,45 @@ class Downloads extends ChangeNotifier {
   Json get folders => state['folders'] ?? <String, dynamic>{};
   int get count => state['count'] ?? 3;
   bool get wifi => state['wifi'] ?? true;
-  Json? find(String id) => rows.where((row) => row['id'] == id).firstOrNull;
+
+  /// Null for a download of an older version until [WatchStore.learn] has seen
+  /// its folder.
+  String? itemIdOf(Json row) => row['itemId'] ?? _store.itemOfFile(row['id'])?.itemId;
+
+  MediaPlace? placeOf(Json row) {
+    if (row['rootId'] case final String rootId) return MediaPlace(rootId, row['folder'], kind: row['kind']);
+    if (_store.itemOfFile(row['id'])?.place case final place?) return place;
+    for (final MapEntry(:key, :value) in folders.entries) {
+      if ((value as List).any((e) => e['id'] == row['id'])) {
+        final [String rootId, String folder] = (jsonDecode(key) as List).cast<String>();
+        return MediaPlace(rootId, folder);
+      }
+    }
+    return null;
+  }
+
+  /// Files whose item is not known.
+  Set<String> get unidentified => {
+    for (final row in rows)
+      if (itemIdOf(row) == null) row['id'] as String,
+  };
+
+  /// Downloads by the ids of their files and items. After an archive replaced
+  /// a recording, only the item still leads to the copy on the phone.
+  Map<String, Json> index() {
+    final result = <String, Json>{};
+    for (final row in rows) {
+      result[row['id']] = row;
+      final itemId = itemIdOf(row);
+      if (itemId != null && result[itemId]?['status'] != 'completed') result[itemId] = row;
+    }
+    return result;
+  }
+
+  Json? find(FileEntry file) {
+    final all = index();
+    return all[file.fileId] ?? all[file.itemId];
+  }
 
   Future<void> start() async {
     await command('start');
@@ -90,7 +150,7 @@ class Downloads extends ChangeNotifier {
     }
     final files = (folders[key] as List?)?.cast<Json>();
     if (files == null) return;
-    await enqueue(nextFiles(files, after, count, rows.map((row) => row['id'] as String).toSet()));
+    await enqueue(nextFiles(files, after, count, index().keys.toSet()));
   }
 
   @override
@@ -101,14 +161,17 @@ class Downloads extends ChangeNotifier {
   }
 }
 
+/// Opens [file] where the user left it, on whatever device that was.
 Future<void> playFile(
   BuildContext context,
   Api api,
   FileEntry file,
   Downloads? downloads, {
-  String? folder,
+  required SyncClient sync,
+  MediaPlace? place,
   List<Json>? listing,
   bool requireLocal = false,
+  bool play = true,
 }) async {
   final updates = UpdateService.instance;
   if (updates.installing || updates.playerOpen) return;
@@ -117,12 +180,12 @@ Future<void> playFile(
   final release = updates.reservePlayer();
   var handedOff = false;
   try {
+    final store = sync.store;
     Uri? local;
-    String? key = folder;
     if (downloads != null) {
       await downloads.command('snapshot');
       if (!context.mounted) return;
-      final row = downloads.find(file.fileId);
+      final row = downloads.find(file);
       local = playbackFile(row);
       // Missing media (including a removed card) must never silently stream.
       if ((requireLocal || ['missing', 'unavailable'].contains(row?['status'])) && local == null) {
@@ -130,13 +193,20 @@ Future<void> playFile(
             .showSnackBar(const SnackBar(content: Text('Local copy unavailable. Check storage.')));
         return;
       }
-      key ??= downloads.folders.keys
-          .where((k) => (downloads.folders[k] as List).any((e) => e['id'] == file.fileId))
-          .firstOrNull;
-      if (key != null) unawaited(downloads.prefetch(key, after: file.fileId, listing: listing));
+      if (row != null) place ??= downloads.placeOf(row);
+      if (place != null) {
+        unawaited(downloads.prefetch(folderKey(place), after: file.fileId, listing: listing));
+      }
+      // The saved file can be another one than the server has now.
+      if (local != null) file = asFile({...row!, 'itemId': downloads.itemIdOf(row)});
     }
+    final known = store.itemOfFile(file.fileId);
+    place ??= known?.place;
+    final itemId = file.itemId ?? known?.itemId ?? WatchStore.provisionalId(file.fileId);
     final settings = await PlayerSettings.load();
     if (!context.mounted) return;
+    store.remember(itemId, file, place);
+    final start = store.item(itemId)?.resumeAt ?? Duration.zero;
     final route = Navigator.of(context).push(
       MaterialPageRoute<void>(
         builder: (_) => PlayerScreen(
@@ -144,8 +214,11 @@ Future<void> playFile(
           file: file,
           releasePlayback: release,
           settings: settings,
-          // A file from no known folder remembers its tracks alone.
-          folder: key ?? file.fileId,
+          sync: sync,
+          itemId: itemId,
+          place: place,
+          start: start,
+          play: play,
           localFile: local,
         ),
       ),

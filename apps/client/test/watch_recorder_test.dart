@@ -1,0 +1,193 @@
+import 'package:fake_async/fake_async.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
+import 'package:vokoma/api/api.dart';
+import 'package:vokoma/api/token_store.dart';
+import 'package:vokoma/features/player/hotkeys.dart';
+import 'package:vokoma/features/player/player_controller.dart';
+import 'package:vokoma/features/player/watch_recorder.dart';
+import 'package:vokoma/features/player/watch_tracker.dart';
+import 'package:vokoma/sync/sync_client.dart';
+import 'package:vokoma/sync/watch_state.dart';
+import 'package:vokoma/sync/watch_store.dart';
+
+import 'fake_engine.dart';
+import 'fake_server.dart';
+
+void main() {
+  /// Runs [body] with a video of 24 minutes that is open and paused at 60 s.
+  void withVideo(void Function(FakeAsync async, _Video video) body) => fakeAsync((async) {
+    late Api api;
+    final session = MemoryTokenStore()
+      ..session = StoredSession(server: Uri.https('media.example'), refreshToken: 'r', deviceId: 'd');
+    Api.restore(session, client: MockClient((_) async => throw http.ClientException('offline'))).then((a) => api = a!);
+    async.flushMicrotasks();
+    final video = _Video(async, _CountingSync(api, WatchStore.inMemory()));
+    body(async, video);
+    video.recorder.dispose();
+    video.controller.dispose();
+  });
+
+  test('only opening a video saves nothing', () {
+    withVideo((async, video) {
+      async.elapse(const Duration(minutes: 5));
+      video.recorder.saveAndSend();
+      expect(video.item, isNull);
+      expect(video.sync.calls, 0);
+    });
+  });
+
+  test('playing saves every 5 s and sends every 30 s', () {
+    withVideo((async, video) {
+      video.play(seconds: 14);
+      expect(video.item!.position!.ms, inInclusiveRange(69000, 70100));
+      expect(video.sync.calls, 0);
+      video.play(seconds: 17);
+      expect(video.sync.calls, 1);
+      expect(video.item!.ranges.single.kind, RangeKind.played);
+      expect(video.item!.ranges.single.startMs, 60000);
+    });
+  });
+
+  test('a pause saves the exact place and sends it', () {
+    withVideo((async, video) {
+      video.play(seconds: 3);
+      video.engine.pause();
+      expect(video.item!.position!.ms, video.engine.position.inMilliseconds);
+      expect(video.sync.calls, 1);
+      final at = video.item!.position!.at;
+      async.elapse(const Duration(minutes: 5));
+      expect(video.item!.position!.at, at, reason: 'nothing happened since');
+    });
+  });
+
+  test('a seek saves its target at once and sends it when it has settled', () {
+    withVideo((async, video) {
+      video.controller.touchSeek(const Duration(seconds: 90));
+      expect(video.item!.position!.ms, 90000);
+      expect(video.item!.ranges, const [WatchRange(60000, 90000, RangeKind.skimmed, 5)]);
+      async.elapse(const Duration(seconds: 3));
+      expect(video.sync.calls, 0, reason: 'the seek still runs');
+      video.engine.position = const Duration(seconds: 90);
+      video.engine.finishSeek();
+      async.elapse(const Duration(seconds: 1));
+      expect(video.sync.calls, 1);
+    });
+  });
+
+  test('arrow keys report their jumps as well', () {
+    withVideo((async, video) {
+      video.controller.perform(const SeekBy(Duration(seconds: 30)));
+      video.controller.perform(const SeekBy(Duration(seconds: -5000)));
+      expect(video.item!.ranges, const [WatchRange(60000, 90000, RangeKind.skimmed, 5)]);
+      expect(video.item!.position!.ms, 0);
+      async.elapse(const Duration(seconds: 1));
+    });
+  });
+
+  test('scrubbing saves only where it ends and marks nothing', () {
+    withVideo((async, video) {
+      final c = video.controller..scrubStart();
+      for (var s = 100; s < 130; s += 5) {
+        c.scrubTo(Duration(seconds: s));
+      }
+      async.elapse(const Duration(seconds: 12));
+      expect(video.item, isNull);
+      c.scrubEnd(const Duration(seconds: 130));
+      while (video.engine.pendingSeeks.isNotEmpty) {
+        video.engine.finishSeek();
+        async.flushMicrotasks();
+      }
+      video.engine.position = const Duration(seconds: 130);
+      async.elapse(const Duration(seconds: 2));
+      expect(video.item!.position!.ms, 130000);
+      expect(video.item!.ranges, isEmpty);
+    });
+  });
+
+  test('positions while the file is closed are not saved', () {
+    withVideo((async, video) {
+      video.play(seconds: 7);
+      video.recorder.stop();
+      final saved = video.item!.position!.ms;
+      expect(saved, video.engine.position.inMilliseconds);
+      video.engine
+        ..pause()
+        ..position = Duration.zero
+        ..positions.add(Duration.zero);
+      async.elapse(const Duration(seconds: 10));
+      expect(video.item!.position!.ms, saved);
+    });
+  });
+
+  test('an answer from the server does not move the video', () {
+    withVideo((async, video) {
+      video.play(seconds: 6);
+      video.sync.store.apply(
+        {
+          'cursor': 1,
+          'items': [
+            FakeServer.itemJson(
+              const WatchItem(
+                itemId: 'i1',
+                name: 'x',
+                place: MediaPlace('r', '', kind: 'anime'),
+                position: (ms: 900000, at: 99999),
+                ranges: [WatchRange(800000, 900000, RangeKind.played, 99999)],
+              ),
+            ),
+          ],
+          'trackPrefs': <Object>[],
+        },
+        sent: const [],
+        clockOffset: 0,
+      );
+      expect(video.engine.calls, isEmpty);
+      expect(video.engine.position, const Duration(seconds: 66));
+      expect(video.recorder.ranges.value.last.endMs, 900000, reason: 'but the seek bar shows it');
+    });
+  });
+}
+
+class _CountingSync extends SyncClient {
+  _CountingSync(super.api, super.store);
+  int calls = 0;
+  @override
+  Future<SyncResult> sync() async {
+    calls++;
+    return SyncResult.ok;
+  }
+}
+
+class _Video {
+  _Video(this.async, this.sync) {
+    sync.store.now = () => 5;
+    sync.store.remember('i1', const FileEntry('a.mkv', fileId: 'f1', sizeBytes: 1), null);
+    recorder.start();
+  }
+
+  final FakeAsync async;
+  final _CountingSync sync;
+  final engine = FakeEngine()
+    ..duration = const Duration(minutes: 24)
+    ..position = const Duration(seconds: 60);
+  late final controller = PlayerController(engine);
+  late final recorder = WatchRecorder(controller, sync, 'i1', tracker: WatchTracker(clock: () => async.elapsed));
+
+  /// The saved state, null when nothing was saved.
+  WatchItem? get item => switch (sync.store.item('i1')) {
+    final item? when item.position != null => item,
+    _ => null,
+  };
+
+  void play({required int seconds}) {
+    if (!engine.playing) engine.play();
+    for (var i = 0; i < seconds * 10; i++) {
+      engine.positions.add(engine.position);
+      async.elapse(const Duration(milliseconds: 100));
+      engine.position += const Duration(milliseconds: 100);
+    }
+    engine.positions.add(engine.position);
+  }
+}

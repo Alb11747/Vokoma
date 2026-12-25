@@ -340,6 +340,8 @@ class MpvEngine implements PlayerEngine {
   @override
   Stream<bool> get playingStream => _player.stream.playing;
   @override
+  Stream<bool> get seekingStream => _seekingController.stream;
+  @override
   Stream<double> get speedStream => _player.stream.rate;
   @override
   Stream<bool> get mutedStream => _mutedController.stream;

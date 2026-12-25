@@ -66,6 +66,12 @@ class UpdateService extends ChangeNotifier {
   DateTime _nextCheck = DateTime.now();
   final http.Client _http;
 
+  final _startup = Completer<void>();
+
+  /// Completes when a pending update was installed or ruled out at launch. An
+  /// open player prevents that, so nothing may open one by itself before.
+  Future<void> get startupChecked => _startup.future;
+
   void interact() => _interaction = DateTime.now();
 
   Future<void> start() async {
@@ -76,6 +82,7 @@ class UpdateService extends ChangeNotifier {
         directory: Directory('${(await getApplicationSupportDirectory()).path}/updates'),
         version: '${info.version}+${info.buildNumber}',
       );
+      _startup.complete();
       await check();
       _timer = Timer.periodic(const Duration(seconds: 30), (_) async {
         if (!_ready || _busy || installing) return;
@@ -94,6 +101,7 @@ class UpdateService extends ChangeNotifier {
         }
       });
     } catch (error) {
+      if (!_startup.isCompleted) _startup.complete();
       status = 'Updates unavailable: $error';
       notifyListeners();
     }

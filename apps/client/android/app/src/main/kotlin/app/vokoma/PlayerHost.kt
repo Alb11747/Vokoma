@@ -52,6 +52,7 @@ class PlayerHost(private val activity: MainActivity, engine: FlutterEngine) {
                     start()
                     result.success(mapOf("pip" to pip, "unmetered" to unmetered(connectivity.activeNetwork)))
                 }
+                "unmetered" -> result.success(unmetered(connectivity.activeNetwork))
                 "stop" -> { stop(); result.success(null) }
                 "playback" -> {
                     width = call.argument<Int>("width") ?: 16

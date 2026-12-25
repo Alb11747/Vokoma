@@ -117,6 +117,9 @@ abstract interface class PlayerEngine {
   Stream<Duration> get durationStream;
   Stream<EngineState> get stateStream;
   Stream<bool> get playingStream;
+
+  /// True while a seek runs. [positionStream] can already report its target.
+  Stream<bool> get seekingStream;
   Stream<double> get speedStream;
   Stream<bool> get mutedStream;
   Stream<List<MediaTrack>> get tracksStream;

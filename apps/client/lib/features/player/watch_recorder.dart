@@ -1,0 +1,147 @@
+import 'dart:async';
+
+import 'package:flutter/foundation.dart';
+import 'package:sqlite3/common.dart';
+
+import '../../sync/sync_client.dart';
+import '../../sync/watch_state.dart';
+import 'player_controller.dart';
+import 'watch_tracker.dart';
+
+/// Saves where the user is and what was seen while a file is open, and decides
+/// when to send it.
+class WatchRecorder {
+  WatchRecorder(this._controller, this._sync, this.itemId, {this.onError, WatchTracker? tracker})
+    : _tracker = tracker ?? WatchTracker() {
+    final engine = _controller.engine;
+    _controller.onSeek = _onSeek;
+    _subscriptions = [
+      engine.positionStream.listen((position) {
+        if (_recording) _tracker.position(position, playing: engine.playing, speed: engine.speed);
+      }),
+      engine.seekingStream.listen((seeking) => _tracker.seeking = seeking),
+      engine.playingStream.listen(_onPlaying),
+    ];
+    _save = Timer.periodic(saveEvery, (_) => save());
+    _sync.store.addListener(_showRanges);
+    _showRanges();
+  }
+
+  static const saveEvery = Duration(seconds: 5);
+  static const sendEvery = Duration(seconds: 30);
+
+  /// How long after the last seek it counts as settled.
+  static const settleTime = Duration(seconds: 1);
+
+  final PlayerController _controller;
+  final SyncClient _sync;
+  final String itemId;
+  final WatchTracker _tracker;
+
+  /// Told once when saving fails, for example because the storage is full.
+  void Function(Object error)? onError;
+
+  /// What was seen before and now, for the seek bar.
+  final ranges = ValueNotifier<List<WatchRange>>(const []);
+
+  late final List<StreamSubscription<Object?>> _subscriptions;
+  late final Timer _save;
+  Timer? _settle;
+  Timer? _send;
+  bool _recording = false;
+
+  /// Whether the user did anything. Only opening a video, as the app does on
+  /// its start, must not make it the last one played.
+  bool _touched = false;
+  Duration? _saved;
+
+  /// Seen but not saved because of an error.
+  List<SeenRange> _unsaved = const [];
+
+  /// Call when the file is open at its start position. Before that the engine
+  /// reports positions that mean nothing, such as 0.
+  void start() {
+    _tracker.reset();
+    _recording = true;
+    if (_controller.engine.playing) _onPlaying(true);
+  }
+
+  /// Call before the file is closed or opened again. Saves first.
+  void stop() {
+    save();
+    _recording = false;
+  }
+
+  void _onPlaying(bool playing) {
+    if (!_recording) return;
+    _tracker.playingChanged();
+    if (playing) {
+      _touched = true;
+      _send ??= Timer.periodic(sendEvery, (_) => saveAndSend());
+    } else {
+      _send?.cancel();
+      _send = null;
+      saveAndSend();
+    }
+  }
+
+  void _onSeek(Duration from, Duration to, {required bool scrubbing}) {
+    if (!_recording) return;
+    _touched = true;
+    scrubbing ? _tracker.scrub() : _tracker.jump(from, to);
+    // While the finger moves nothing is saved: the user may still go back.
+    if (!scrubbing) save(at: to);
+    _settle?.cancel();
+    _settle = Timer(settleTime, _settled);
+  }
+
+  void _settled() {
+    if (_controller.seekTarget.value != null) {
+      _settle = Timer(settleTime, _settled);
+    } else {
+      saveAndSend();
+    }
+  }
+
+  void save({Duration? at}) {
+    if (!_recording || !_touched || _controller.scrubbing) return;
+    final position = at ?? _controller.position;
+    final seen = [..._unsaved, ..._tracker.take()];
+    if (seen.isEmpty && position == _saved) return;
+    try {
+      _sync.store.saveProgress(itemId, position: position, duration: _controller.engine.duration, seen: seen);
+      _saved = position;
+      _unsaved = const [];
+    } on SqliteException catch (error) {
+      // The video goes on, and the next call tries again.
+      _unsaved = seen;
+      onError?.call(error);
+      onError = null;
+    }
+  }
+
+  void saveAndSend() {
+    save();
+    if (_touched) unawaited(_sync.sync());
+  }
+
+  void _showRanges() {
+    final now = _sync.store.item(itemId)?.ranges ?? const <WatchRange>[];
+    if (!listEquals(now, ranges.value)) ranges.value = now;
+  }
+
+  /// Call before the controller is disposed.
+  void dispose() {
+    saveAndSend();
+    _recording = false;
+    _controller.onSeek = null;
+    _save.cancel();
+    _settle?.cancel();
+    _send?.cancel();
+    for (final s in _subscriptions) {
+      unawaited(s.cancel());
+    }
+    _sync.store.removeListener(_showRanges);
+    ranges.dispose();
+  }
+}

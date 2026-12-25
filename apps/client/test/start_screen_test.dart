@@ -1,0 +1,372 @@
+import 'dart:async';
+import 'dart:convert';
+
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+import 'package:vokoma/api/api.dart';
+import 'package:vokoma/api/token_store.dart';
+import 'package:vokoma/engine/player_engine.dart';
+import 'package:vokoma/features/browser/browser_screen.dart';
+import 'package:vokoma/features/downloads/downloads.dart';
+import 'package:vokoma/features/player/player_screen.dart';
+import 'package:vokoma/features/player/player_settings.dart';
+import 'package:vokoma/main.dart';
+import 'package:vokoma/sync/sync_client.dart';
+import 'package:vokoma/sync/watch_state.dart';
+import 'package:vokoma/sync/watch_store.dart';
+
+import 'fake_engine.dart';
+import 'fake_server.dart';
+
+const place = MediaPlace('r1', 'Season 1', kind: 'anime');
+FileEntry fileOf(String id) => FileEntry('Episode $id.mkv', fileId: 'f-$id', sizeBytes: 100, itemId: id);
+
+void main() {
+  /// Rows of the download queue.
+  var downloads = <Json>[];
+  var folders = <String, Object?>{};
+  final engines = <FakeEngine>[];
+  late WatchStore store;
+  SyncClient? running;
+
+  /// The server's answers by path; a missing one is a lost connection.
+  final answers = <String, FutureOr<Object?> Function()>{};
+  final requested = <String>[];
+
+  setUp(() {
+    SharedPreferences.setMockInitialValues({});
+    PlayerSettings.reset();
+    downloads = [];
+    folders = {};
+    answers.clear();
+    requested.clear();
+    engines.clear();
+    store = WatchStore.inMemory();
+    PlayerScreen.createEngine = () {
+      final engine = FakeEngine()..duration = const Duration(minutes: 24);
+      engines.add(engine);
+      return engine;
+    };
+    final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(
+      SecureTokenStore.channel,
+      (_) async => jsonEncode({'skipped': 0, 'items': downloads, 'folders': folders}),
+    );
+    addTearDown(() => messenger.setMockMethodCallHandler(SecureTokenStore.channel, null));
+  });
+
+  Future<Api> signedIn({String? username}) async {
+    final session = MemoryTokenStore()
+      ..session = StoredSession(
+        server: Uri.https('media.example'),
+        refreshToken: 'r',
+        deviceId: 'd',
+        username: username,
+      );
+    final api = await Api.restore(
+      session,
+      client: MockClient((request) async {
+        final path = request.url.path;
+        if (path == '/api/auth/refresh') {
+          return http.Response(
+            jsonEncode({'accessToken': 'a', 'expiresInSeconds': 900, 'refreshToken': 'r', 'deviceId': 'd'}),
+            200,
+          );
+        }
+        requested.add(path);
+        final answer = answers[path];
+        if (answer == null) throw http.ClientException('offline');
+        final body = await answer();
+        return body == null ? http.Response('', 404) : http.Response(jsonEncode(body), 200);
+      }),
+    );
+    return api!;
+  }
+
+  Json download(String id, {bool old = false}) => {
+    'id': 'f-$id',
+    'name': 'Episode $id.mkv',
+    'size': 100,
+    'bytes': 100,
+    'status': 'completed',
+    'path': '/videos/$id.mkv',
+    if (!old) ...{'itemId': id, 'rootId': 'r1', 'folder': 'Season 1', 'kind': 'anime'},
+  };
+
+  void watched(String id, {int minutes = 5}) => store
+    ..remember(id, fileOf(id), place)
+    ..saveProgress(
+      id,
+      position: Duration(minutes: minutes),
+      duration: const Duration(minutes: 24),
+    );
+
+  Json answer(List<WatchItem> items) => {
+    'serverTime': DateTime.now().millisecondsSinceEpoch,
+    'cursor': 5,
+    'more': false,
+    'items': items.map(FakeServer.itemJson).toList(),
+    'trackPrefs': <Object>[],
+    'ignored': <Object>[],
+  };
+
+  WatchItem fromServer(String id, {int minutes = 10, bool gone = false}) => WatchItem(
+    itemId: id,
+    name: 'Episode $id',
+    place: place,
+    file: gone ? null : fileOf(id),
+    durationMs: 24 * 60000,
+    position: (ms: minutes * 60000, at: DateTime.now().millisecondsSinceEpoch + 1000),
+  );
+
+  Future<void> start(WidgetTester tester, {bool? unmetered = true, bool open = true}) async {
+    final api = await signedIn();
+    final sync = running = SyncClient(api, store);
+    unawaited(sync.sync());
+    await tester.pumpWidget(
+      MaterialApp(
+        home: BrowserScreen(
+          api: api,
+          sync: sync,
+          onSignedOut: (_) => fail('signed out'),
+          openLastAfter: open ? Future.value() : null,
+          unmetered: () async => unmetered,
+        ),
+      ),
+    );
+    for (var i = 0; i < 8; i++) {
+      await tester.pump(const Duration(milliseconds: 100));
+    }
+  }
+
+  Future<void> leave(WidgetTester tester) async {
+    await tester.pumpWidget(const SizedBox.shrink());
+    running?.close();
+    await tester.pump(const Duration(seconds: 1));
+  }
+
+  final player = find.byType(PlayerScreen);
+
+  testWidgets('without a connection Continue and Downloads work', (tester) async {
+    downloads = [download('i1')];
+    watched('i1');
+    await start(tester, unmetered: null, open: false);
+    expect(find.text('Episode i1'), findsOneWidget);
+    expect(find.text('5:00 / 24:00'), findsOneWidget);
+    expect(find.text('1 video saved'), findsOneWidget);
+    expect(find.text('Not synced with other devices'), findsOneWidget);
+    expect(find.text('Try again'), findsOneWidget, reason: 'only the library needs the server');
+    await tester.tap(find.text('Episode i1'));
+    await tester.pumpAndSettle();
+    expect(engines.single.calls.first, 'open Episode i1.mkv 300');
+    expect(engines.single.playing, isTrue);
+    await leave(tester);
+  });
+
+  testWidgets('the app opens the last video paused, at the place from the other device', (tester) async {
+    watched('i1');
+    answers['/api/sync'] = () => answer([fromServer('i2')]);
+    downloads = [download('i2')];
+    await start(tester);
+    expect(player, findsOneWidget);
+    expect(engines.single.calls.first, 'open Episode i2.mkv 600');
+    expect(engines.single.playing, isFalse);
+    // Only looking must not make it the last one played on this device.
+    await tester.pump(const Duration(seconds: 40));
+    expect(store.lastItemHere, 'i1');
+    expect(store.unsent().changes, isEmpty);
+    tester.state<NavigatorState>(find.byType(Navigator)).pop();
+    await tester.pumpAndSettle();
+    expect(find.text('Continue'), findsOneWidget);
+    await leave(tester);
+  });
+
+  testWidgets('a slow server is waited for at most 2 s', (tester) async {
+    watched('i1');
+    downloads = [download('i1')];
+    final never = Completer<Object?>();
+    answers['/api/sync'] = () => never.future;
+    await start(tester);
+    expect(player, findsNothing);
+    await tester.pump(const Duration(seconds: 1));
+    expect(player, findsNothing);
+    await tester.pump(const Duration(milliseconds: 500));
+    await tester.pump();
+    await tester.pump();
+    expect(player, findsOneWidget);
+    // The late answer changes nothing in the open player.
+    never.complete(answer([fromServer('i1', minutes: 20)]));
+    await tester.pump(const Duration(seconds: 1));
+    expect(engines.single.calls.where((c) => c.startsWith('open')), ['open Episode i1.mkv 300']);
+    expect(engines.single.position, const Duration(minutes: 5));
+    await leave(tester);
+  });
+
+  testWidgets('on a metered network the last video is only a card, unless it is saved', (tester) async {
+    SharedPreferences.setMockInitialValues({'player.allowMetered': true});
+    answers['/api/sync'] = () => answer([fromServer('i1')]);
+    await start(tester, unmetered: false);
+    expect(find.text('Episode i1'), findsOneWidget);
+    expect(player, findsNothing);
+    expect(engines, isEmpty);
+    await leave(tester);
+    downloads = [download('i1')];
+    await start(tester, unmetered: false);
+    expect(player, findsOneWidget);
+    await leave(tester);
+  });
+
+  testWidgets('a touch keeps the start screen', (tester) async {
+    watched('i1');
+    downloads = [download('i1')];
+    answers['/api/sync'] = () => Future<Object?>.delayed(const Duration(milliseconds: 1500), () => answer([]));
+    await start(tester);
+    await tester.tapAt(tester.getCenter(find.text('Continue')));
+    await tester.pump(const Duration(seconds: 3));
+    expect(player, findsNothing);
+    await leave(tester);
+  });
+
+  testWidgets('a deleted video says so instead of failing', (tester) async {
+    answers['/api/sync'] = () => answer([fromServer('i1', gone: true)]);
+    await start(tester);
+    expect(player, findsNothing);
+    expect(find.text('No longer on the server'), findsOneWidget);
+    await tester.tap(find.text('Episode i1'));
+    await tester.pump();
+    await tester.pump();
+    expect(find.textContaining('This video is no longer on the server'), findsOneWidget);
+    expect(player, findsNothing);
+    await leave(tester);
+  });
+
+  testWidgets('a download of an older version plays, keeps its place and gets its item later', (tester) async {
+    downloads = [download('i1', old: true)];
+    folders = {
+      '["r1","Season 1"]': [
+        {'id': 'f-i1', 'name': 'Episode i1.mkv', 'size': 100},
+      ],
+    };
+    await start(tester, unmetered: null);
+    await tester.tap(find.text('Downloads'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Episode i1.mkv'));
+    await tester.pumpAndSettle();
+    expect(engines.single.calls.first, 'open Episode i1.mkv 0');
+    engines.single.position = const Duration(minutes: 3);
+    await engines.single.pause();
+    await leave(tester);
+    expect(store.unsent().changes, isEmpty, reason: 'nothing to tell the server yet');
+
+    answers['/api/roots'] = () => {
+      'roots': [
+        {'id': 'r1', 'name': 'Anime', 'kind': 'anime'},
+      ],
+    };
+    answers['/api/roots/r1/entries'] = () => {
+      'path': 'Season 1',
+      'entries': [
+        {'type': 'file', 'name': 'Episode i1.mkv', 'fileId': 'f-i1', 'itemId': 'i1', 'sizeBytes': 100},
+      ],
+    };
+    await start(tester, open: false);
+    expect(store.item('i1')!.position!.ms, 180000);
+    expect(store.unsent().changes.map((c) => c['itemId']).toSet(), {'i1'});
+    expect(find.text('Anime · Season 1'), findsOneWidget);
+    await leave(tester);
+  });
+
+  testWidgets('a saved copy that ends has no connection to lose', (tester) async {
+    watched('i1');
+    downloads = [download('i1')];
+    await start(tester, unmetered: null);
+    final engine = engines.single;
+    engine
+      ..ended = true
+      ..states.add(EngineState.ended);
+    await tester.pump();
+    expect(find.byType(ConnectionLostPanel), findsNothing);
+    await leave(tester);
+  });
+
+  testWidgets('file lists show progress and the watched mark, and the menu changes it', (tester) async {
+    answers['/api/roots'] = () => {
+      'roots': [
+        {'id': 'r1', 'name': 'Anime', 'kind': 'anime'},
+      ],
+    };
+    answers['/api/roots/r1/entries'] = () => {
+      'path': 'Season 1',
+      'entries': [
+        for (final id in ['i1', 'i2'])
+          {'type': 'file', 'name': 'Episode $id.mkv', 'fileId': 'f-$id', 'itemId': id, 'sizeBytes': 100},
+      ],
+    };
+    watched('i1', minutes: 6);
+    await start(tester, open: false);
+    await tester.tap(find.widgetWithText(ListTile, 'Anime'));
+    await tester.pumpAndSettle();
+    final progress = find.byWidgetPredicate((w) => w is LinearProgressIndicator && w.value == 0.25);
+    expect(progress, findsOneWidget);
+    expect(find.bySemanticsLabel('Watched'), findsNothing);
+
+    await tester.longPress(find.text('Episode i2.mkv'));
+    await tester.pumpAndSettle();
+    expect(find.text('Mark unwatched'), findsNothing);
+    await tester.tap(find.text('Mark watched'));
+    await tester.pumpAndSettle();
+    expect(store.item('i2')!.watched, isTrue);
+    expect(find.byIcon(Icons.check_circle), findsOneWidget);
+
+    await tester.longPress(find.text('Episode i2.mkv'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Mark unwatched'));
+    await tester.pumpAndSettle();
+    expect(store.item('i2')!.watched, isFalse);
+    expect(store.unsent().changes.map((c) => c['type']), ['position', 'markWatched', 'markUnwatched']);
+    await leave(tester);
+  });
+
+  testWidgets('after signing out nothing of the last user is shown or sent', (tester) async {
+    final stores = <String?, WatchStore>{};
+    watched('i1');
+    stores['one'] = store;
+    final api = await signedIn(username: 'one');
+    // The server cannot be reached, so the position cannot be sent either.
+    Future<void> show(Api? api) async {
+      await tester.pumpWidget(
+        VokomaApp(
+          key: UniqueKey(),
+          store: MemoryTokenStore(),
+          initialApi: api,
+          updatesChecked: Completer<void>().future,
+          openWatchStore: (api) => stores[api.username] ??= WatchStore.inMemory(),
+        ),
+      );
+      await tester.pump(const Duration(milliseconds: 100));
+      await tester.pump(const Duration(milliseconds: 100));
+    }
+
+    await show(api);
+    expect(find.text('Episode i1'), findsOneWidget);
+    await tester.tap(find.byType(PopupMenuButton<void>));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Sign out'));
+    await tester.pumpAndSettle();
+    expect(find.byType(BrowserScreen), findsNothing);
+    expect(find.text('Episode i1'), findsNothing);
+
+    await show(await signedIn(username: 'two'));
+    expect(find.byType(BrowserScreen), findsOneWidget);
+    expect(find.text('Continue'), findsNothing);
+    expect(stores['two']!.hasUnsent, isFalse);
+
+    await show(await signedIn(username: 'one'));
+    expect(find.text('Episode i1'), findsOneWidget, reason: 'the first user gets everything back');
+    expect(stores['one']!.hasUnsent, isTrue);
+    await leave(tester);
+  });
+}

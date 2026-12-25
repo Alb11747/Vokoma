@@ -1,11 +1,13 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../../../engine/player_engine.dart';
 import '../../../format.dart';
 import '../../../platform/player_host.dart';
+import '../../../sync/watch_state.dart';
 import '../chapters.dart';
 import '../player_controller.dart';
 import '../player_settings.dart';
@@ -24,6 +26,8 @@ class TouchPlayer extends StatefulWidget {
     required this.inPictureInPicture,
     required this.onPictureInPicture,
     required this.onRotate,
+    this.watched,
+    this.showControls = false,
   });
 
   final PlayerController controller;
@@ -37,6 +41,12 @@ class TouchPlayer extends StatefulWidget {
   final VoidCallback? onPictureInPicture;
   final ValueChanged<ScreenRotation> onRotate;
 
+  /// What was seen of the video, for the seek bar.
+  final ValueListenable<List<WatchRange>>? watched;
+
+  /// Start with the controls on screen, for a video that opens paused.
+  final bool showControls;
+
   static const hideAfter = Duration(seconds: 4);
 
   @override
@@ -47,7 +57,7 @@ class _TouchPlayerState extends State<TouchPlayer> implements TouchActions {
   late final _gestures = TouchGestures(this);
   final _subscriptions = <StreamSubscription<Object?>>[];
 
-  bool _controls = false;
+  late bool _controls = widget.showControls;
   bool _controlsBeforeTap = false;
   Timer? _hideTimer;
 
@@ -369,7 +379,7 @@ class _TouchPlayerState extends State<TouchPlayer> implements TouchActions {
   );
 
   Widget _bottom(bool landscape) => ListenableBuilder(
-    listenable: _controller.seekTarget,
+    listenable: Listenable.merge([_controller.seekTarget, widget.watched]),
     builder: (context, _) => StreamBuilder<Duration>(
       stream: _engine.positionStream,
       builder: (context, _) {
@@ -382,6 +392,7 @@ class _TouchPlayerState extends State<TouchPlayer> implements TouchActions {
               position: position,
               duration: _engine.duration,
               chapters: _engine.chapters,
+              watched: widget.watched?.value ?? const [],
               onStart: () {
                 _controller.scrubStart();
                 _hideTimer?.cancel();

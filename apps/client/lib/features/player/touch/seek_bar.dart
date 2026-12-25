@@ -4,17 +4,19 @@ import 'package:flutter/material.dart';
 
 import '../../../engine/player_engine.dart';
 import '../../../format.dart';
+import '../../../sync/watch_state.dart';
 import '../chapters.dart';
 
-/// The seek bar of the touch controls, with the file's chapters as gaps.
-/// Later parts of docs/milestones/PHONE.md add watched ranges to the painter
-/// (2b) and preview images above the finger (4).
+/// The seek bar of the touch controls, with the file's chapters as gaps and
+/// watched parts brighter. Part 4 of docs/milestones/PHONE.md adds preview
+/// images above the finger.
 class SeekBar extends StatefulWidget {
   const SeekBar({
     super.key,
     required this.position,
     required this.duration,
     required this.chapters,
+    this.watched = const [],
     required this.onStart,
     required this.onMove,
     required this.onEnd,
@@ -24,6 +26,7 @@ class SeekBar extends StatefulWidget {
   final Duration position;
   final Duration duration;
   final List<Chapter> chapters;
+  final List<WatchRange> watched;
 
   /// A drag: [onStart], any number of [onMove], then [onEnd].
   final VoidCallback onStart;
@@ -105,6 +108,8 @@ class _SeekBarState extends State<SeekBar> {
                         for (final c in widget.chapters)
                           if (c.start > Duration.zero && c.start < total) c.start.inMicroseconds / total.inMicroseconds,
                     ],
+                    watched: enabled ? widget.watched : const [],
+                    durationMs: total.inMilliseconds,
                     active: _drag != null,
                     color: Theme.of(context).colorScheme.primary,
                   ),
@@ -148,10 +153,19 @@ class _Preview extends StatelessWidget {
 }
 
 class _BarPainter extends CustomPainter {
-  _BarPainter({required this.fraction, required this.gaps, required this.active, required this.color});
+  _BarPainter({
+    required this.fraction,
+    required this.gaps,
+    required this.watched,
+    required this.durationMs,
+    required this.active,
+    required this.color,
+  });
 
   final double fraction;
   final List<double> gaps;
+  final List<WatchRange> watched;
+  final int durationMs;
   final bool active;
   final Color color;
 
@@ -169,13 +183,26 @@ class _BarPainter extends CustomPainter {
     for (var i = 0; i + 1 < edges.length; i++) {
       final from = edges[i] + (i == 0 ? 0 : gap);
       final to = edges[i + 1] - (i + 2 == edges.length ? 0 : gap);
-      segment(from, to, Colors.white38);
-      segment(from, to < played ? to : played, color);
+      segment(from, to, Colors.white24);
+      segment(from, to < played ? to : played, color.withValues(alpha: 0.45));
+      // Skimmed parts count as watched but look a little darker.
+      for (final r in watched) {
+        final start = (r.startMs / durationMs * size.width).clamp(from, to);
+        final end = (r.endMs / durationMs * size.width).clamp(from, to);
+        final alpha = r.kind == RangeKind.played ? 1.0 : 0.75;
+        segment(start, end < played ? end : played, color.withValues(alpha: alpha));
+        segment(start > played ? start : played, end, Colors.white.withValues(alpha: alpha * 0.8));
+      }
     }
     canvas.drawCircle(Offset(played, y), active ? 10 : 7, Paint()..color = color);
   }
 
   @override
   bool shouldRepaint(_BarPainter old) =>
-      old.fraction != fraction || old.active != active || old.color != color || old.gaps.length != gaps.length;
+      old.fraction != fraction ||
+      old.watched != watched ||
+      old.durationMs != durationMs ||
+      old.active != active ||
+      old.color != color ||
+      old.gaps.length != gaps.length;
 }
