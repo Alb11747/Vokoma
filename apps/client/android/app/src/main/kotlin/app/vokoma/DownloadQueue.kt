@@ -73,7 +73,6 @@ class DownloadQueue(
         val state = answer?.optString("state")
         row.put("previewsWait", state == "queued" || state == "running")
         var destination: File? = null
-        if (state == "failed") row.put("previewsDone", true)
         if (state == "ready") {
             val images = answer.optJSONObject("images")
             // The loudness counts in any case, the images once they are here.
@@ -90,7 +89,8 @@ class DownloadQueue(
     }
 
     fun previewsSaved(row: JSONObject) {
-        if (rows.none { it === row }) return
+        // Deleted or exchanged for the original in the meantime.
+        if (rows.none { it === row } || !row.has("images")) return
         row.getJSONObject("previews").put("images", row.remove("images"))
         row.put("previewsDone", true)
         persist(data.toString())

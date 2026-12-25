@@ -356,7 +356,8 @@ class DownloadsTest {
             server.enqueue(answer("ready", 4))
             talk()
 
-            // The server could not read the file. It is not asked again.
+            // The server could not read the file. It tries again after days,
+            // so it is asked again tomorrow.
             enqueue()
             server.enqueue(answer("queued"))
             talk()
@@ -366,7 +367,9 @@ class DownloadsTest {
             queue.command(JSONObject().put("action", "resume").put("id", "g"))
             server.enqueue(answer("failed"))
             talk()
-            assertTrue(queue.withoutPreviews(now + 25 * 3600_000).isEmpty())
+            assertFalse(queue.waitsForServer)
+            assertTrue(queue.withoutPreviews(System.currentTimeMillis()).isEmpty())
+            assertEquals(1, queue.withoutPreviews(now + 25 * 3600_000).size)
         } finally {
             server.shutdown()
         }
