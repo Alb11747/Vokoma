@@ -340,26 +340,31 @@ class _TouchPlayerState extends State<TouchPlayer> implements TouchActions {
     ],
   );
 
-  Widget _playButton() => StreamBuilder<bool>(
-    stream: _engine.playingStream,
-    builder: (context, _) => Stack(
-      alignment: Alignment.center,
-      children: [
-        _Spinner(engine: _engine),
-        IconButton(
-          iconSize: 56,
-          icon: Icon(
-            _engine.state == EngineState.ended
-                ? Icons.replay
-                : _engine.playing
-                ? Icons.pause
-                : Icons.play_arrow,
-            color: Colors.white,
+  // The icon depends on both: seeking back from the end changes only the
+  // state, and pausing while buffering changes only [PlayerEngine.playing].
+  Widget _playButton() => StreamBuilder<EngineState>(
+    stream: _engine.stateStream,
+    builder: (context, _) => StreamBuilder<bool>(
+      stream: _engine.playingStream,
+      builder: (context, _) => Stack(
+        alignment: Alignment.center,
+        children: [
+          _Spinner(engine: _engine),
+          IconButton(
+            iconSize: 56,
+            icon: Icon(
+              _engine.state == EngineState.ended
+                  ? Icons.replay
+                  : _engine.playing
+                  ? Icons.pause
+                  : Icons.play_arrow,
+              color: Colors.white,
+            ),
+            tooltip: _engine.playing ? 'Pause' : 'Play',
+            onPressed: _togglePlay,
           ),
-          tooltip: _engine.playing ? 'Pause' : 'Play',
-          onPressed: _togglePlay,
-        ),
-      ],
+        ],
+      ),
     ),
   );
 

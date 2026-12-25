@@ -33,24 +33,24 @@ class MpvEngine implements PlayerEngine {
     // media_kit's own track list lacks the forced mark and is emptied when a
     // file ends, so both lists are read from mpv, which formats them as JSON.
     unawaited(
-      _native.observeProperty('track-list', (value) async => _tracksController.add(_tracks = parseTracks(value))),
+      _native.observeProperty('track-list', (value) async => _emit(_tracksController, _tracks = parseTracks(value))),
     );
     unawaited(
       _native.observeProperty(
         'chapter-list',
-        (value) async => _chaptersController.add(_chapters = parseChapters(value)),
+        (value) async => _emit(_chaptersController, _chapters = parseChapters(value)),
       ),
     );
     unawaited(
       _native.observeProperty('mute', (value) async {
         _muted = value == 'yes';
-        _mutedController.add(_muted);
+        _emit(_mutedController, _muted);
       }),
     );
     unawaited(
       _native.observeProperty('seeking', (value) async {
         _seeking = value == 'yes';
-        _seekingController.add(_seeking);
+        _emit(_seekingController, _seeking);
       }),
     );
   }
@@ -109,6 +109,9 @@ class MpvEngine implements PlayerEngine {
       await _native.setProperty('cache-on-disk', 'no');
       await _native.setProperty('demuxer-max-bytes', '${64 * 1024 * 1024}');
     }
+    // The lists of the previous file must not pass for those of this one.
+    _emit(_tracksController, _tracks = const []);
+    _emit(_chaptersController, _chapters = const []);
     // media_kit passes httpHeaders to mpv's `http-header-fields` option.
     await _player.open(
       Media(
@@ -202,7 +205,19 @@ class MpvEngine implements PlayerEngine {
   /// to the frame before. Exact in every benchmark run; reverse playback
   /// mode is deliberately not used (docs/ARCHITECTURE.md, section 3).
   @override
-  Future<bool> stepBackward() {
+  Future<bool> stepBackward() async {
+    final ended = _player.state.completed;
+    final shown = await _stepBackward();
+    if (ended && shown) {
+      // See [_seekFromEnd]. A seek could change the frame that is shown, so
+      // the flag is cleared the way media_kit's own seek does it.
+      _native.state = _native.state.copyWith(completed: false);
+      _emitState();
+    }
+    return shown;
+  }
+
+  Future<bool> _stepBackward() {
     Future<bool> step() => _step('frame-back-step', backward: true);
     // On the phone offset 0 was usually faster and more exact than the 3 s
     // that Windows needs, but it can get stuck on a keyframe.
@@ -358,12 +373,17 @@ class MpvEngine implements PlayerEngine {
     await _seekingController.close();
   }
 
+  /// mpv can still report a property while the engine is being disposed.
+  static void _emit<T>(StreamController<T> controller, T value) {
+    if (!controller.isClosed) controller.add(value);
+  }
+
   void _emitState() {
     final s = _player.state;
     final next = engineStateOf(opened: _opened, playing: s.playing, buffering: s.buffering, completed: s.completed);
     if (next == _state) return;
     _state = next;
-    _stateController.add(next);
+    _emit(_stateController, next);
   }
 }
 
@@ -552,7 +572,8 @@ Future<bool> runUntilFrameShown({
       } else if (timedOut) {
         finish(false);
       }
-    }),
+      // The engine was disposed: no frame will come.
+    }, onDone: () => finish(false)),
     positions.listen((p) {
       latest = p;
       if (!isSeeking() && moved()) finish(true);

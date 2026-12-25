@@ -101,6 +101,21 @@ void main() {
     await c.stepsIdle;
   });
 
+  test('leaving drops waiting steps and hides only errors of the disposal', () async {
+    c.step(forward: true);
+    c.step(forward: true);
+    c.dispose();
+    engine.pendingSteps.removeAt(0).completeError(AssertionError('disposed'));
+    await c.stepsIdle;
+    c.step(forward: true);
+    expect(engine.calls, ['forward']);
+
+    final open = PlayerController(engine)..step(forward: true);
+    final idle = open.stepsIdle;
+    engine.pendingSteps.removeAt(0).completeError(StateError('real'));
+    await expectLater(idle, throwsStateError);
+  });
+
   group('touch seeks', () {
     setUp(() {
       engine.duration = const Duration(minutes: 20);

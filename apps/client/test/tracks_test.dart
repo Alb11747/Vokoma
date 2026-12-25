@@ -84,6 +84,23 @@ void main() {
     expect(choose([]), (null, null));
   });
 
+  test('signs without a language are used with English audio, full ones are not', () {
+    final signs = sub('2', title: 'Signs & Songs');
+    expect(choose([audio('1', lang: 'eng'), sub('1', title: 'Full Subtitles'), signs]), ('1', '2'));
+    expect(choose([audio('1', lang: 'eng'), signs, sub('3', lang: 'eng', title: 'Signs')]), ('1', '3'));
+  });
+
+  test('a forced mark on the full track does not hide the real signs track', () {
+    final subtitles = [
+      sub('1', lang: 'eng', title: 'English', isDefault: true, isForced: true),
+      sub('2', lang: 'eng', title: 'Signs & Songs'),
+    ];
+    expect(choose([audio('1', lang: 'eng'), ...subtitles]), ('1', '2'));
+    expect(choose([audio('1', lang: 'jpn'), ...subtitles]), ('1', '1'));
+    expect(describeSubtitle(subtitles[0], subtitles).kind, SubtitleKind.full);
+    expect(choose([audio('1', lang: 'eng'), subtitles[0]]), ('1', '1'), reason: 'alone, the mark is all there is');
+  });
+
   test('subtitle kinds', () {
     SubtitleKind kind(String? title, {bool forced = false}) => subtitleKindOf(sub('1', title: title, isForced: forced));
     for (final t in ['Signs & Songs', 'Signs/Songs [Group]', 'S&S', 'Songs', 'English (Forced)', 'Non-Dialogue']) {
@@ -109,7 +126,7 @@ void main() {
   group('remembered choices', () {
     test('carry over to a file with other track numbers', () {
       final p = TrackPreference()..audioLanguage = 'ja';
-      p.subtitles['ja'] = describeSubtitle(dualAudio[4]);
+      p.subtitles['ja'] = describeSubtitle(dualAudio[4], dualAudio);
       expect(choose(dualAudio, preference: p), ('1', '1'));
       final reordered = [
         audio('1', lang: 'en'),

@@ -84,6 +84,7 @@ class PlayerController {
   /// running, so releasing the key stops stepping at once instead of
   /// draining a backlog. Back steps cost 20–500 ms depending on the file.
   void step({required bool forward, bool isRepeat = false}) {
+    if (_disposed) return;
     if (isRepeat && _stepping != null) return;
     _steps.add(forward);
     _stepping ??= _drainSteps();
@@ -98,6 +99,9 @@ class PlayerController {
         final forward = _steps.removeFirst();
         await (forward ? engine.stepForward() : engine.stepBackward());
       }
+    } catch (_) {
+      // The engine rejects commands once it is disposed.
+      if (!_disposed) rethrow;
     } finally {
       // Cleared in the same synchronous run as the final empty check, so a
       // step queued later always starts a new drain.
@@ -107,6 +111,7 @@ class PlayerController {
 
   void dispose() {
     _disposed = true;
+    _steps.clear();
     _nextSeek = null;
     seekTarget.dispose();
   }
@@ -234,7 +239,10 @@ class PlayerController {
   /// Shows [track], or none, and remembers it for the current audio language.
   Future<void> pickSubtitle(MediaTrack? track) async {
     final audio = selected(engine.tracks, TrackKind.audio);
-    trackPreference.subtitles[(audio == null ? null : languageOf(audio)) ?? ''] = describeSubtitle(track);
+    trackPreference.subtitles[(audio == null ? null : languageOf(audio)) ?? ''] = describeSubtitle(
+      track,
+      engine.tracks,
+    );
     await engine.selectTrack(TrackKind.subtitle, track?.id);
   }
 

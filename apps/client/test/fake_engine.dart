@@ -27,7 +27,13 @@ class FakeEngine implements PlayerEngine {
   @override
   List<Chapter> chapters = const [];
   @override
-  EngineState get state => playing ? EngineState.playing : EngineState.paused;
+  EngineState get state => ended
+      ? EngineState.ended
+      : playing
+      ? EngineState.playing
+      : EngineState.paused;
+  bool ended = false;
+  final states = StreamController<EngineState>.broadcast(sync: true);
 
   void finishStep() => pendingSteps.removeAt(0).complete(true);
   void finishSeek() => pendingSeeks.removeAt(0).complete();
@@ -93,7 +99,7 @@ class FakeEngine implements PlayerEngine {
   @override
   Stream<bool> get playingStream => _playing.stream;
   @override
-  Stream<EngineState> get stateStream => _playing.stream.map((_) => state);
+  Stream<EngineState> get stateStream => states.stream;
   @override
   Stream<Duration> get positionStream => positions.stream;
   @override
