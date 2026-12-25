@@ -330,7 +330,7 @@ test("version 2 keeps devices and files, and gives every file its item", (t) => 
   backup.close();
 });
 
-test("version 3 adds jobs and keeps what users did", (t) => {
+test("versions 3 and 4 add jobs and keeps what users did", (t) => {
   const { path } = fixture(t);
   let db = openDatabase(path, migrations.slice(0, 2));
   db.exec(`
@@ -349,12 +349,14 @@ test("version 3 adds jobs and keeps what users did", (t) => {
   db.close();
 
   db = openDatabase(path);
-  assert.equal(version(db), 3);
+  assert.equal(version(db), migrations.length);
   assert.deepEqual(content(), before);
   db.exec(`
     INSERT INTO job(id,kind,file_id,state,created_at) VALUES ('j','copy','f','queued',1);
     INSERT INTO job(id,kind,file_id,state,created_at) VALUES ('k','other','f','queued',1);
     INSERT INTO copy_request(job_id,device_id,requested_at) VALUES ('j','d',1);`);
+  db.exec(`
+    INSERT INTO preview(job_id,used_at) VALUES ('k',1);`);
   assert.throws(() =>
     db.exec(
       "INSERT INTO job(id,kind,file_id,state,created_at) VALUES ('l','copy','f','queued',1)",
@@ -362,6 +364,8 @@ test("version 3 adds jobs and keeps what users did", (t) => {
   );
   db.exec("DELETE FROM job WHERE id='j'");
   assert.deepEqual(db.prepare("SELECT * FROM copy_request").all(), []);
+  db.exec("DELETE FROM job WHERE id='k'");
+  assert.deepEqual(db.prepare("SELECT * FROM preview").all(), []);
   db.close();
   const backup = new DatabaseSync(`${path}.bak`);
   assert.equal(version(backup), 2);

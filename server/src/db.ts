@@ -57,11 +57,19 @@ function addItems(db: DatabaseSync) {
 const jobSchema = `
   CREATE TABLE job (id TEXT PRIMARY KEY, kind TEXT NOT NULL, file_id TEXT NOT NULL REFERENCES media_file(id), state TEXT NOT NULL CHECK(state IN ('queued','running','ready','failed')), created_at INTEGER NOT NULL, finished_at INTEGER, error TEXT, source TEXT, size INTEGER, UNIQUE(kind,file_id));
   CREATE TABLE copy_request (job_id TEXT NOT NULL REFERENCES job(id) ON DELETE CASCADE, device_id TEXT NOT NULL REFERENCES device(id), requested_at INTEGER NOT NULL, saved_at INTEGER, PRIMARY KEY(job_id,device_id)) WITHOUT ROWID;`;
+/**
+ * What a job of the kind "preview" found out: `result` is the answer for
+ * devices, except for what is in `job`. `used_at` decides what goes first when
+ * space runs out.
+ */
+const previewSchema = `
+  CREATE TABLE preview (job_id TEXT PRIMARY KEY REFERENCES job(id) ON DELETE CASCADE, used_at INTEGER NOT NULL, result TEXT) WITHOUT ROWID;`;
 // Array position + 1 is the version. Never edit an applied migration; append one.
 export const migrations: readonly ((db: DatabaseSync) => void)[] = [
   (db) => db.exec(schema),
   addItems,
   (db) => db.exec(jobSchema),
+  (db) => db.exec(previewSchema),
 ];
 
 export function openDatabase(path: string, steps = migrations) {

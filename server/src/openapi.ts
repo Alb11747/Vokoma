@@ -17,6 +17,7 @@ const app = await buildApp(
       keepHoursAfterDownload: 24,
       keepDays: 7,
     },
+    previews: { maxTotalGB: 10, minFreeGB: 20 },
     roots: [],
   },
   { contractOnly: true },
@@ -27,6 +28,7 @@ try {
   const contents = [
     doc.paths?.["/api/files/{fileId}/content"],
     doc.paths?.["/api/copies/{copyId}/content"],
+    doc.paths?.["/api/previews/{previewId}/content"],
   ];
   // GET and HEAD share one operation object; patch it once.
   for (const route of new Set(contents.flatMap((c) => [c?.get, c?.head]))) {

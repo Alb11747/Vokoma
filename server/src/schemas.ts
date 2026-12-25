@@ -77,6 +77,32 @@ export const copySchema = z.object({
   error: z.string().nullable().describe("A sentence to show to the user."),
 });
 export type CopyStatus = z.infer<typeof copySchema>;
+export const previewsSchema = z.object({
+  previewId: z.string(),
+  state: z.enum(["queued", "running", "ready", "failed"]),
+  images: z
+    .object({
+      intervalMs: z.number().int(),
+      count: z.number().int(),
+      width: z.number().int(),
+      height: z.number().int(),
+      columns: z.number().int(),
+      rows: z.number().int(),
+      sizeBytes: z.number().int(),
+      offsets: z.array(z.number().int()),
+    })
+    .nullable()
+    .describe(
+      "Image n shows the time from n times `intervalMs`, counted like positions. Later times show the last one. The images are in JPEG sheets of `columns` times `rows`, row by row, which start at `offsets` in the content. Every image is stretched to `width` times `height`, whatever the shape of the video. Null until ready, and for a file without video.",
+    ),
+  loudness: z
+    .array(z.number().nullable())
+    .nullable()
+    .describe(
+      "Integrated loudness in LUFS of each audio track, in the order of the file. Null for a silent track. The whole list is null until ready.",
+    ),
+});
+export type PreviewsStatus = z.infer<typeof previewsSchema>;
 export const listingSchema = z.object({
   path: z.string(),
   entries: z.array(
