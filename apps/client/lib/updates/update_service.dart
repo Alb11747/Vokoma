@@ -396,8 +396,11 @@ class UpdateService extends ChangeNotifier {
         _attempted = false;
         return;
       }
-      applyError = 'Update install failed: $error';
-      rethrow;
+      status = 'The update could not be installed.';
+      final reason = error is PlatformException ? error.message ?? error.code : '$error';
+      applyError = reason.contains('Signing certificate mismatch')
+          ? 'It is signed with another key than the installed app. Android does not allow that.'
+          : reason;
     } finally {
       installing = false;
     }
