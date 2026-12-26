@@ -336,9 +336,10 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     _recorder
       ..saveAndSend(at: position)
       ..stop(at: position);
-    // At its end the engine has already stopped by itself.
-    final ended = _engine.state == EngineState.ended;
-    final playing = _controller.suspend() || (ended && _wasPlaying);
+    // For the engine a broken connection can be the end, where it stops by
+    // itself. A video that is really over stays stopped.
+    final cutOff = lost && _engine.state == EngineState.ended && _wasPlaying;
+    final playing = _controller.suspend() || cutOff;
     _opening++;
     _pending = null;
     // An open menu would hide the question.
