@@ -266,4 +266,145 @@ void main() {
     skip: _missing() != null,
     timeout: const Timeout(Duration(seconds: 30)),
   );
+
+  testWidgets(
+    'seeks and steps run one after the other and never reach another file',
+    (tester) async {
+      final engine = await _engine(tester);
+      await tester.runAsync(() async {
+        final bytes = _wav(seconds: 1200);
+        final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+        // What lies after 800 s is held back.
+        var late = Completer<void>();
+        server.listen((request) async {
+          final from = int.parse(RegExp(r'bytes=(\d+)-').firstMatch(request.headers.value('range') ?? 'bytes=0-')![1]!);
+          final response = request.response
+            ..statusCode = HttpStatus.partialContent
+            ..bufferOutput = false
+            ..contentLength = bytes.length - from
+            ..headers.set('accept-ranges', 'bytes')
+            ..headers.set('content-range', 'bytes $from-${bytes.length - 1}/${bytes.length}');
+          try {
+            if (from > 800 * 16000) await late.future;
+            for (var at = from; at < bytes.length; at += 200000) {
+              response.add(Uint8List.sublistView(bytes, at, at + 200000 > bytes.length ? bytes.length : at + 200000));
+              await response.flush();
+              await Future<void>.delayed(const Duration(milliseconds: 20));
+            }
+            await response.close();
+          } on Object {
+            // mpv has hung up, as it does at every seek.
+          }
+        });
+        final uri = Uri.http('127.0.0.1:${server.port}', '/a.wav');
+        Future<void> open(Uri uri) async {
+          await engine.open(uri, play: false);
+          if (engine.tracks.isEmpty) await engine.tracksStream.firstWhere((t) => t.isNotEmpty);
+          await Future<void>.delayed(const Duration(milliseconds: 300));
+        }
+
+        await engine.setProperty('ao', 'null');
+        await open(uri);
+
+        final ended = <String>[];
+        Future<void> note(String name, Future<Object?> command) => command.whenComplete(() => ended.add(name));
+        var all = Future.wait([
+          note('near', engine.seekAndSettle(const Duration(seconds: 400))),
+          note('far', engine.seekAndSettle(const Duration(seconds: 1000))),
+          note('step', engine.stepForward()),
+        ]);
+        await Future<void>.delayed(const Duration(milliseconds: 1500));
+        expect(ended.join(' '), 'near');
+        late.complete();
+        await all.timeout(const Duration(seconds: 10));
+        expect(ended.join(' '), 'near far step');
+
+        // One runs and two wait when another file is opened.
+        late = Completer();
+        await open(uri);
+        all = Future.wait([
+          engine.seekAndSettle(const Duration(seconds: 1100)),
+          engine.seekAndSettle(const Duration(seconds: 200)),
+          engine.stepBackward(),
+        ]);
+        await Future<void>.delayed(const Duration(milliseconds: 300));
+        await open(uri.replace(path: '/b.wav'));
+        await all.timeout(const Duration(seconds: 2));
+        await Future<void>.delayed(const Duration(milliseconds: 500));
+        expect((await engine.currentPosition()).inMilliseconds, 0);
+        late.complete();
+        await engine.dispose();
+        await server.close(force: true);
+      });
+    },
+    skip: _missing() != null,
+    timeout: const Timeout(Duration(seconds: 30)),
+  );
+
+  testWidgets(
+    'a seek that mpv skips ends',
+    (tester) async {
+      final engine = await _engine(tester);
+      await tester.runAsync(() async {
+        final bytes = _wav(seconds: 1200);
+        final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+        final end = Completer<void>();
+        // Without ranges mpv cannot seek beyond what it has.
+        server.listen((request) async {
+          request.response
+            ..bufferOutput = false
+            ..headers.set('accept-ranges', 'none')
+            ..add(Uint8List.sublistView(bytes, 0, 400000));
+          await request.response.flush();
+          await end.future;
+          await request.response.close().catchError((Object _) {});
+        });
+        await engine.setProperty('ao', 'null');
+        await engine.open(Uri.http('127.0.0.1:${server.port}', '/a.wav'), play: false);
+        if (engine.tracks.isEmpty) await engine.tracksStream.firstWhere((t) => t.isNotEmpty);
+        await Future<void>.delayed(const Duration(milliseconds: 500));
+        final clock = Stopwatch()..start();
+        expect(await engine.seekAndWait(const Duration(seconds: 1000), relative: false), isFalse);
+        expect(clock.elapsed, greaterThan(MpvEngine.askAfter), reason: 'it was not refused');
+        expect(clock.elapsed, lessThan(const Duration(seconds: 3)));
+        end.complete();
+        await engine.dispose();
+        await server.close(force: true);
+      });
+    },
+    skip: _missing() != null,
+    timeout: const Timeout(Duration(seconds: 30)),
+  );
+
+  // The output that media_kit sets here never works in a test. On an emulator
+  // without OpenGL it is the same, and only the first file could be opened.
+  testWidgets(
+    'every file opens without a working video output',
+    (tester) async {
+      final engine = await _engine(tester);
+      await tester.runAsync(() async {
+        var failures = 0;
+        engine.failedStream.listen((_) => failures++);
+        await engine.setProperty('ao', 'null');
+        final output = await engine.getProperty('vo');
+        for (var i = 0; i < 3; i++) {
+          await engine.open(
+            File('test/fixtures/black.mkv').absolute.uri,
+            play: false,
+            start: const Duration(seconds: 2),
+          );
+          if (engine.tracks.isEmpty) await engine.tracksStream.firstWhere((t) => t.isNotEmpty);
+          await engine.play();
+          await engine.positionStream
+              .firstWhere((p) => p > const Duration(milliseconds: 2300))
+              .timeout(const Duration(seconds: 5));
+          expect((failures, engine.tracks.length), (0, 2));
+          expect(await engine.getProperty('vo'), output, reason: 'it can work the next time');
+        }
+        await engine.dispose();
+      });
+    },
+    skip: _missing() != null,
+    timeout: const Timeout(Duration(seconds: 30)),
+  );
 }

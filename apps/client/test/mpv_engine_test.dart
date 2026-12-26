@@ -123,18 +123,38 @@ void main() {
     late bool isSeeking;
     late Duration current;
     late bool sent;
+    late bool replaced;
     bool? result;
 
-    void start(FrameCommand kind, {Duration from = const Duration(seconds: 10), bool seekingAtStart = false}) {
+    /// The questions whether mpv is seeking, for the test to answer.
+    late List<Completer<bool>> questions;
+
+    void start(
+      FrameCommand kind, {
+      Duration from = const Duration(seconds: 10),
+      bool seekingAtStart = false,
+      bool accepted = true,
+    }) {
       positions = StreamController<Duration>.broadcast(sync: true);
       seeking = StreamController<bool>.broadcast(sync: true);
       isSeeking = seekingAtStart;
       current = from;
       sent = false;
+      replaced = false;
+      questions = [];
       result = null;
       runUntilFrameShown(
         kind: kind,
-        send: () async => sent = true,
+        send: () async {
+          sent = true;
+          return accepted;
+        },
+        replaced: () => replaced,
+        askSeeking: () {
+          questions.add(Completer());
+          return questions.last.future;
+        },
+        askAfter: const Duration(milliseconds: 500),
         positions: positions.stream,
         position: () => current,
         seeking: seeking.stream,
@@ -274,7 +294,72 @@ void main() {
         start(FrameCommand.seek);
         async.flushMicrotasks();
         move(20000);
-        async.elapse(const Duration(seconds: 3));
+        async.elapse(const Duration(milliseconds: 500));
+        questions.last.complete(false);
+        async.flushMicrotasks();
+        expect((questions.length, result), (2, null), reason: 'one answer can come before mpv looked at the seek');
+        questions.last.complete(false);
+        async.elapse(Duration.zero);
+        expect(result, isFalse);
+      });
+    });
+
+    test('a seek that a busy mpv starts late stays open', () {
+      fakeAsync((async) {
+        start(FrameCommand.seek);
+        async.elapse(const Duration(seconds: 20));
+        expect((questions.length, result), (1, null), reason: 'no answer, no end');
+        questions.last.complete(false);
+        async.flushMicrotasks();
+        seek(true); // before the second answer
+        questions.last.complete(false);
+        async.elapse(const Duration(seconds: 20));
+        expect(result, isNull);
+        seek(false);
+        async.flushMicrotasks();
+        expect(result, isTrue);
+      });
+    });
+
+    test('a seek held back by another one is asked about again after that', () {
+      fakeAsync((async) {
+        start(FrameCommand.seek);
+        async.elapse(const Duration(milliseconds: 500));
+        questions.last.complete(true);
+        async.elapse(const Duration(seconds: 20));
+        expect((questions.length, result), (1, null));
+        seek(false); // the other one, whose start was before
+        async.flushMicrotasks();
+        questions.last.complete(false);
+        async.flushMicrotasks();
+        questions.last.complete(false);
+        async.elapse(Duration.zero);
+        expect((questions.length, result), (3, false));
+      });
+    });
+
+    test('a refused seek ends at once', () {
+      fakeAsync((async) {
+        start(FrameCommand.seek, accepted: false);
+        async.flushMicrotasks();
+        expect((questions.length, result), (0, false));
+      });
+    });
+
+    test('nothing is sent to a file that was opened while it waited, and what runs ends', () {
+      fakeAsync((async) {
+        start(FrameCommand.forward, seekingAtStart: true);
+        async.flushMicrotasks();
+        replaced = true;
+        seek(false);
+        async.flushMicrotasks();
+        expect((sent, result), (false, false));
+
+        start(FrameCommand.backward);
+        async.flushMicrotasks();
+        replaced = true;
+        seek(false);
+        async.flushMicrotasks();
         expect(result, isFalse);
       });
     });

@@ -37,6 +37,14 @@ class PlayerController {
   /// place at once. Without a connection it stays.
   final seekTarget = ValueNotifier<Duration?>(null);
 
+  /// Called when a seek ended far from where it should. When mpv cannot reach
+  /// the target it goes on where it was, without an error. [seekTarget] still
+  /// has the target.
+  VoidCallback? onSeekMissed;
+
+  /// More than keyframes are apart.
+  static const _missedBy = Duration(seconds: 30);
+
   /// Loudness of the audio tracks in the order of the file, or null if unknown.
   /// The gain belongs to a track and must not change while it plays, so a new
   /// value counts from the next [applyTracks] or change of the track.
@@ -182,6 +190,8 @@ class PlayerController {
       for (var next = _nextSeek; next != null; next = _nextSeek) {
         _nextSeek = null;
         await engine.seekAndSettle(next.position, mode: next.mode);
+        if (_disposed || _nextSeek != null) continue;
+        if ((engine.position - next.position).abs() > _missedBy) onSeekMissed?.call();
       }
     } catch (_) {
       // The engine rejects commands once it is disposed.
