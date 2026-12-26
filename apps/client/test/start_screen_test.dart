@@ -492,6 +492,23 @@ void main() {
       await io(tester);
     });
 
+    testWidgets('does not play a finished video again when the network becomes metered', (tester) async {
+      final engine = await stream(tester);
+      engine
+        ..position = const Duration(minutes: 24)
+        ..positions.add(const Duration(minutes: 24))
+        ..playing = false
+        ..ended = true
+        ..states.add(EngineState.ended);
+      phone(tester).onNetwork(false);
+      await tester.pump();
+      await tester.tap(find.text('Stream this time'));
+      await io(tester);
+      expect((opened(), engine.playing), (2, false));
+      await leave(tester);
+      await io(tester);
+    });
+
     testWidgets('and silent, is opened again once and not in a loop', (tester) async {
       answers['/api/files/f-i1'] = () => <String, Object?>{};
       await stream(tester);
