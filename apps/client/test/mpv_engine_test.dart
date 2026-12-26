@@ -125,12 +125,7 @@ void main() {
     late bool sent;
     bool? result;
 
-    void start(
-      FrameCommand kind, {
-      Duration from = const Duration(seconds: 10),
-      bool seekingAtStart = false,
-      Duration minMove = Duration.zero,
-    }) {
+    void start(FrameCommand kind, {Duration from = const Duration(seconds: 10), bool seekingAtStart = false}) {
       positions = StreamController<Duration>.broadcast(sync: true);
       seeking = StreamController<bool>.broadcast(sync: true);
       isSeeking = seekingAtStart;
@@ -145,7 +140,6 @@ void main() {
         seeking: seeking.stream,
         isSeeking: () => isSeeking,
         timeout: const Duration(seconds: 3),
-        minMove: minMove,
       ).then((s) => result = s);
     }
 
@@ -258,16 +252,30 @@ void main() {
       });
     });
 
-    test('a seek during playback completes on a jump, not on ticks', () {
+    test('a seek ends with its own events, not with the late position of the one before', () {
       fakeAsync((async) {
-        start(FrameCommand.seek, minMove: const Duration(seconds: 1));
+        start(FrameCommand.seek);
         async.flushMicrotasks();
-        move(10016);
+        move(20000); // where the seek before landed
         async.flushMicrotasks();
         expect(result, isNull);
-        move(20000);
+        seek(true);
+        move(30000);
+        async.flushMicrotasks();
+        expect(result, isNull);
+        seek(false);
         async.flushMicrotasks();
         expect(result, isTrue);
+      });
+    });
+
+    test('a seek that mpv does not carry out ends, too', () {
+      fakeAsync((async) {
+        start(FrameCommand.seek);
+        async.flushMicrotasks();
+        move(20000);
+        async.elapse(const Duration(seconds: 3));
+        expect(result, isFalse);
       });
     });
 

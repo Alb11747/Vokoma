@@ -45,7 +45,7 @@ class MpvEngine implements PlayerEngine {
       _native.ctx,
       onError: (property) => _emit(_errorController, 'The player did not accept a setting ($property).'),
       onSeeking: (seeking) => _emit(_seekingController, _seeking = seeking),
-      onFailed: () => _emit(_failedController, null),
+      onFailed: _onFailed,
     );
     // media_kit's own track list lacks the forced mark and is emptied when a
     // file ends, so both lists are read from mpv, which formats them as JSON.
@@ -110,7 +110,7 @@ class MpvEngine implements PlayerEngine {
   final _videoSizeController = StreamController<Size?>.broadcast();
   final _seekingController = StreamController<bool>.broadcast();
   final _positionController = StreamController<Duration>.broadcast();
-  final _failedController = StreamController<void>.broadcast();
+  final _failedController = StreamController<Uri>.broadcast();
   final _errorController = StreamController<String>.broadcast();
   List<MediaTrack> _tracks = const [];
   List<Chapter> _chapters = const [];
@@ -134,6 +134,19 @@ class MpvEngine implements PlayerEngine {
   String _output = '';
   ({double gain, bool night}) _loudness = (gain: 0, night: false);
 
+  /// The last call of [open]. mpv can report the failure of a file when the
+  /// next one is being opened already, so each has its number in mpv: [_entry],
+  /// null until it is known. Failures that come before are kept.
+  int _openings = 0;
+  late Uri _uri;
+  int? _entry;
+  final _failedEntries = <int>{};
+
+  void _onFailed(int entry) {
+    _failedEntries.add(entry);
+    if (entry == _entry) _emit(_failedController, _uri);
+  }
+
   @override
   Future<void> open(
     Uri uri, {
@@ -142,6 +155,10 @@ class MpvEngine implements PlayerEngine {
     bool play = true,
     Duration start = Duration.zero,
   }) async {
+    final opening = ++_openings;
+    _uri = uri;
+    _entry = null;
+    _failedEntries.clear();
     final name = fileName ?? uri.path;
     _isMpegTs = isMpegTs(name);
     _demuxerSeekOffset = hrSeekDemuxerOffsetFor(name);
@@ -173,6 +190,10 @@ class MpvEngine implements PlayerEngine {
     );
     _opened = true;
     _emitState();
+    final entry = int.tryParse(await _get('playlist/0/id'));
+    if (opening != _openings) return;
+    _entry = entry;
+    if (_failedEntries.contains(entry)) _emit(_failedController, uri);
   }
 
   /// Android has no font lookup that libass can use, so subtitles without
@@ -190,15 +211,11 @@ class MpvEngine implements PlayerEngine {
   /// Leaves the end of the file. Only media_kit's own seek clears its
   /// "completed" flag. While that is set, playing would reload the file, and
   /// a seek of ours would be undone by it.
-  Future<bool> _seekFromEnd(Duration position) async {
-    if (!_player.state.completed) return false;
-    await _player.seek(position < Duration.zero ? Duration.zero : position);
-    return true;
-  }
+  Future<void> _seekFromEnd(Duration position) => _player.seek(position < Duration.zero ? Duration.zero : position);
 
   @override
   Future<void> play() async {
-    await _seekFromEnd(Duration.zero);
+    if (_player.state.completed) await _seekFromEnd(Duration.zero);
     await _player.play();
   }
 
@@ -207,19 +224,18 @@ class MpvEngine implements PlayerEngine {
 
   @override
   Future<void> playOrPause() async {
-    await _seekFromEnd(Duration.zero);
+    if (_player.state.completed) await _seekFromEnd(Duration.zero);
     await _player.playOrPause();
   }
 
   @override
   Future<void> seekAndSettle(Duration position, {SeekMode mode = SeekMode.responsive}) async {
-    if (await _seekFromEnd(position)) return;
     await _untilShown(
       FrameCommand.seek,
-      seekCommand(position, relative: false, mode: _resolve(mode)),
+      () => _player.state.completed
+          ? _seekFromEnd(position)
+          : _native.command(seekCommand(position, relative: false, mode: _resolve(mode))),
       noSignTimeout: settleTimeout,
-      // Playback moves the position by itself; only a jump is a sign then.
-      minMove: _player.state.playing ? const Duration(seconds: 1) : Duration.zero,
     );
   }
 
@@ -268,29 +284,27 @@ class MpvEngine implements PlayerEngine {
   }
 
   Future<bool> _step(String command, {required bool backward}) =>
-      _untilShown(backward ? FrameCommand.backward : FrameCommand.forward, [command]);
+      _untilShown(backward ? FrameCommand.backward : FrameCommand.forward, () => _native.command([command]));
 
   /// Benchmark only; expects the engine paused (see [runUntilFrameShown]).
   @override
   Future<bool> seekAndWait(Duration time, {required bool relative, SeekMode mode = SeekMode.exact}) async =>
-      _untilShown(FrameCommand.seek, seekCommand(time, relative: relative, mode: _resolve(mode)));
+      _untilShown(
+        FrameCommand.seek,
+        () => _native.command(seekCommand(time, relative: relative, mode: _resolve(mode))),
+      );
 
-  Future<bool> _untilShown(
-    FrameCommand kind,
-    List<String> command, {
-    Duration? noSignTimeout,
-    Duration minMove = Duration.zero,
-  }) => runUntilFrameShown(
-    kind: kind,
-    send: () => _native.command(command),
-    positions: positionStream,
-    position: () => _position,
-    seeking: _seekingController.stream,
-    isSeeking: () => _seeking,
-    timeout: stepTimeout,
-    noSignTimeout: noSignTimeout,
-    minMove: minMove,
-  );
+  Future<bool> _untilShown(FrameCommand kind, Future<void> Function() send, {Duration? noSignTimeout}) =>
+      runUntilFrameShown(
+        kind: kind,
+        send: send,
+        positions: positionStream,
+        position: () => _position,
+        seeking: _seekingController.stream,
+        isSeeking: () => _seeking,
+        timeout: stepTimeout,
+        noSignTimeout: noSignTimeout,
+      );
 
   @override
   Future<Duration> currentPosition() async {
@@ -437,7 +451,7 @@ class MpvEngine implements PlayerEngine {
   @override
   Stream<Size?> get videoSizeStream => _videoSizeController.stream;
   @override
-  Stream<void> get failedStream => _failedController.stream;
+  Stream<Uri> get failedStream => _failedController.stream;
   @override
   Stream<String> get errorStream => _errorController.stream;
 
@@ -636,20 +650,21 @@ enum FrameCommand { forward, backward, seek }
 /// shown: true when mpv signalled it, false when [timeout] released it.
 ///
 /// Completion belongs to this command. [positions] and [seeking] must come in
-/// the order in which they happened. A lone false can belong to an earlier
-/// seek, and a step can show its frame without a seek, so:
+/// the order in which they happened, except that a position can come after the
+/// false of its seek. A lone false can belong to an earlier seek, and a step
+/// can show its frame without a seek, so:
 /// - A seek that is still running first is waited for (up to [timeout]);
 ///   its end would otherwise look like ours, and mpv drops a back step sent
 ///   into it.
 /// - A back step or seek is done on a `seeking` true-to-false transition
 ///   whose true arrived after [send] was called.
-/// - Any command is also done when the position, re-read on every position
-///   event and whenever `seeking` clears, has moved outside a seek: for a
-///   back step it must be earlier than the start, so playback still ticking
-///   forward cannot complete it; a seek ([FrameCommand.seek]) accepts any
-///   move of at least [minMove].
-/// [minMove] is how far the position must move to count, for seeks during
-/// playback. [noSignTimeout] replaces [timeout] for the wait after sending.
+///   Closing the file also ends a seek.
+/// - A step is also done when the position, re-read on every position event
+///   and whenever `seeking` clears, has moved outside a seek: for a back step
+///   it must be earlier than the start, so playback still ticking forward
+///   cannot complete it. That says nothing about a [FrameCommand.seek]: the
+///   move can be the late one of the seek before it.
+/// [noSignTimeout] replaces [timeout] for the wait after sending.
 /// After that timeout without completion the command counts as having moved
 /// nothing (first or last frame, or a stuck step) and completes false,
 /// unless mpv is still seeking; then the end of that seek decides, so the
@@ -664,7 +679,6 @@ Future<bool> runUntilFrameShown({
   required bool Function() isSeeking,
   required Duration timeout,
   Duration? noSignTimeout,
-  Duration minMove = Duration.zero,
 }) async {
   if (isSeeking()) {
     await Future.any([seeking.firstWhere((s) => !s, orElse: () => false), Future<void>.delayed(timeout)]);
@@ -676,8 +690,12 @@ Future<bool> runUntilFrameShown({
   Duration? latest;
   bool moved() {
     final p = latest;
-    if (p == null) return false;
-    return kind == FrameCommand.backward ? p < from : p != from && (p - from).abs() >= minMove;
+    return p != null &&
+        switch (kind) {
+          FrameCommand.backward => p < from,
+          FrameCommand.forward => p != from,
+          FrameCommand.seek => false,
+        };
   }
 
   void finish(bool signalled) {

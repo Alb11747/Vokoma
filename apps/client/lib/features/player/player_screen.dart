@@ -133,6 +133,10 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
   /// unless playback is held back.
   ({Duration position, bool play, String? audio, String? subtitle, _Hold why})? _blocked;
 
+  /// What the engine was told to open for [_opening], null before that. Each
+  /// time a stream has another address, so a failure of the last one is known.
+  Uri? _uri;
+
   /// Set until an opened file has its tracks and plays.
   ({Duration position, bool play})? _pending;
 
@@ -172,7 +176,11 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
         if (_engine.state != EngineState.ended) _wasPlaying = playing;
       }),
     );
-    _subscriptions.add(_engine.failedStream.listen((_) => _block(_broken ? _Hold.lost : _Hold.failed)));
+    _subscriptions.add(
+      _engine.failedStream.listen((uri) {
+        if (uri == _uri) _block(_broken ? _Hold.lost : _Hold.failed);
+      }),
+    );
     if (widget.localFile == null) {
       _watchTimer = Timer.periodic(ConnectionWatch.interval, (_) => _checkConnection());
       _retryTimer = Timer.periodic(_retryEvery, (_) => _reopenWhenBack());
@@ -276,6 +284,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     final opening = ++_opening;
     bool outdated() => !mounted || opening != _opening;
     _pending = (position: position, play: play);
+    _uri = null;
     final previews = _previews.ask();
     try {
       if (widget.localFile == null) {
@@ -298,6 +307,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
       // How the engine seeks depends on the format, and a saved copy can have
       // another one than its original.
       final name = widget.localFile?.pathSegments.last ?? widget.file.name;
+      _uri = uri;
       await _engine.open(uri, httpHeaders: headers, fileName: name, play: false, start: position);
       _controller.opened(position);
       // Goes on with the next file, or ends with the engine, if this one

@@ -160,7 +160,7 @@ void main() {
       await tester.runAsync(() async {
         final bytes = _wav(seconds: 1200);
         final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
-        final data = Completer<void>();
+        var data = Completer<void>();
         server.listen((request) async {
           final from = int.parse(RegExp(r'bytes=(\d+)-').firstMatch(request.headers.value('range') ?? 'bytes=0-')![1]!);
           final response = request.response
@@ -190,7 +190,33 @@ void main() {
         expect((engine.position.inSeconds, over), (1000, false));
         data.complete();
         await seek.timeout(const Duration(seconds: 10));
-        expect(engine.position.inSeconds, 1000);
+        expect(engine.position.inMilliseconds, closeTo(1000000, 200));
+
+        // The same from the end of the file, where media_kit has to seek.
+        await engine.seekAndSettle(const Duration(milliseconds: 1199500));
+        final ended = engine.stateStream.firstWhere((s) => s == EngineState.ended);
+        await engine.play();
+        await ended.timeout(const Duration(seconds: 5));
+        data = Completer();
+        over = false;
+        final back = engine.seekAndSettle(const Duration(seconds: 500)).whenComplete(() => over = true);
+        await Future<void>.delayed(const Duration(seconds: 1));
+        expect((engine.state == EngineState.ended, over), (false, false));
+        data.complete();
+        await back.timeout(const Duration(seconds: 10));
+        expect(engine.position.inMilliseconds, closeTo(500000, 200));
+
+        // Quick ones, some of which mpv may merge, all end.
+        await Future.wait([for (var i = 0; i < 5; i++) engine.seekAndSettle(Duration(seconds: 600 + i))])
+            .timeout(const Duration(seconds: 10));
+        expect(engine.position.inMilliseconds, closeTo(604000, 200));
+        // So does one whose file is replaced.
+        data = Completer();
+        final gone = engine.seekAndSettle(const Duration(seconds: 100));
+        await Future<void>.delayed(const Duration(milliseconds: 200));
+        data.complete();
+        await engine.open(Uri.http('127.0.0.1:${server.port}', '/b.wav'), play: false);
+        await gone.timeout(const Duration(seconds: 10));
         await engine.dispose();
         await server.close(force: true);
       });
@@ -218,8 +244,23 @@ void main() {
         final failed = engine.failedStream.first;
         await engine.open((File('${folder.path}/b.mkv')..writeAsStringSync('no video ' * 5000)).uri, play: false);
         await failed.timeout(const Duration(seconds: 5));
-        await engine.dispose();
         expect(failures, 1);
+
+        // The next file is opened before the failure of this one was told. When
+        // mpv knows it depends on a callback, so some waits hit the moment.
+        var next = false;
+        final late = engine.failedStream.where((_) => next).length;
+        for (var wait = 0; wait < 24; wait += 2) {
+          next = false;
+          await engine.open(File('${folder.path}/b.mkv').uri, play: false);
+          await Future<void>.delayed(Duration(milliseconds: wait));
+          sleep(const Duration(milliseconds: 60));
+          next = true;
+          await engine.open(good.uri, play: false);
+          if (engine.tracks.isEmpty) await engine.tracksStream.firstWhere((t) => t.isNotEmpty);
+        }
+        await engine.dispose();
+        expect(await late, 0);
       });
     },
     skip: _missing() != null,
