@@ -95,4 +95,13 @@ void main() {
     expect(result.complete, isFalse);
     expect(result.written, lessThan(server.content.length));
   });
+
+  test('knows whether the server answers and how much it sent', () async {
+    final body = await bytesOf(await get(proxy.uriFor('f1'), headers: proxy.playerHeaders));
+    expect(body, isNotEmpty);
+    expect((proxy.broken, proxy.received), (false, body.length));
+    await server.close();
+    expect((await get(proxy.uriFor('f1'), headers: proxy.playerHeaders)).statusCode, 502);
+    expect((proxy.broken, proxy.received), (true, body.length));
+  });
 }

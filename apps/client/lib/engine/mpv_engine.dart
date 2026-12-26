@@ -58,7 +58,8 @@ class MpvEngine implements PlayerEngine {
         if (value != null) _emit(_mutedController, _muted = value == 'yes');
       })
       ..observe('seeking', (value) {
-        if (value != null) _emit(_seekingController, _seeking = value == 'yes');
+        // Null without a file: closing one also ends a seek that was stuck.
+        _emit(_seekingController, _seeking = value == 'yes');
       });
     for (final property in _seekFacts.keys) {
       client.observe(property, (value) => _seekFacts[property] = value ?? '');
