@@ -100,7 +100,9 @@ Positions count from the start of the file as mpv reports it, which is 0 also fo
 
 **Items of downloads.** A download stores its item and folder, and is found by its item after an archive replaced the file on the server. Downloads of versions without this get theirs when their folder is listed: at the start for folders with auto-download, otherwise when the user opens the folder. Until then their state is kept under the file's id and not sent.
 
-**Lost connections.** The engine reports a broken connection as the end of the file. Pressing play would start at the beginning, so the player shows "Connection lost" instead when a stream ends more than 10 s early, and goes on at the same place.
+**Lost connections.** The engine reports a broken connection in one of two ways. A stream that ends more than 10 s early is one. In the other, mpv says nothing: after a seek without a connection it stays at the target, "buffering", and hardly ever asks again, also when the network is back. `ConnectionWatch` notices that. It counts how long the player has waited without a byte from the media proxy and without moving: 3 s if there is no network or the last request failed, else 20 s. A slow connection still brings bytes, so it never counts as lost.
+
+The player then says that there is no connection and closes the proxy. It opens the file again, at the place the user wanted and paused if it was paused, as soon as Android reports a network or the server answers. The second happens only once at the same place, so a file that always gets stuck there is not opened in a loop; "Try again" is always there. On mobile data the question comes first.
 
 **Subtitles on Android.** libass finds no system fonts there, so subtitles without embedded fonts were invisible. The engine links the system's Roboto into a folder of its own for libass. Roboto has no Japanese characters, so Japanese text needs embedded fonts.
 

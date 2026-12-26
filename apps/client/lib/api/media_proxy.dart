@@ -30,6 +30,14 @@ class MediaProxy {
   final String _secret;
   final HttpClient _client;
 
+  /// Bytes of the file that the server has sent so far.
+  int get received => _received;
+  int _received = 0;
+
+  /// Whether the last request to the server failed or its answer broke off.
+  bool get broken => _broken;
+  bool _broken = false;
+
   static Future<MediaProxy> start(Api api) async {
     final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
     final random = Random.secure();
@@ -72,6 +80,7 @@ class MediaProxy {
       // The player sees a failed request and reports a playback error. The
       // cause (no network, server down) is not something the proxy can fix.
       debugPrint('MediaProxy: request failed: $error');
+      _broken = true;
       _fail(response, HttpStatus.badGateway);
     }
   }
@@ -86,6 +95,8 @@ class MediaProxy {
       upstream = await _send(request, target, token);
     }
 
+    // A proxy in front of the server answers while the server restarts.
+    _broken = upstream.statusCode >= HttpStatus.internalServerError;
     final response = request.response
       ..statusCode = upstream.statusCode
       ..contentLength = upstream.contentLength;
@@ -99,7 +110,17 @@ class MediaProxy {
       // addStream ends early and cancels its subscription to the upstream
       // response, which closes that connection, so the server stops sending
       // the rest of the file (covered by a test).
-      await response.addStream(upstream);
+      await response.addStream(
+        upstream
+            .map((bytes) {
+              _received += bytes.length;
+              return bytes;
+            })
+            .handleError((Object error, StackTrace stack) {
+              _broken = true;
+              Error.throwWithStackTrace(error, stack);
+            }),
+      );
       await response.close();
     } on Object {
       // The player is gone; there is no one left to report to.

@@ -15,6 +15,11 @@ class PlayerController {
   PlayerController(this.engine, {TrackPreference? tracks, this.onTracksChosen})
     : trackPreference = tracks ?? TrackPreference() {
     _positions = engine.positionStream.listen((position) {
+      // Only playback moves the position in small steps; a seek can report its
+      // target long before it is there, or without ever getting there.
+      final step = position - (_lastPosition ?? position);
+      if (engine.playing && step > Duration.zero && step < const Duration(seconds: 1)) _unreached = null;
+      _lastPosition = position;
       // A 0 can also be left from before the engine went to the start position.
       if (position > Duration.zero || _openedAt == Duration.zero) _openedAt = null;
     });
@@ -54,6 +59,14 @@ class PlayerController {
   /// and the engine says 0 until then.
   Duration? _openedAt;
 
+  Duration? _lastPosition;
+
+  /// The target of the last seek, until playback has gone on from it.
+  Duration? _unreached;
+
+  /// Where the user wants to be, also if the connection broke during a seek.
+  Duration get wantedPosition => _unreached ?? position;
+
   Duration _tapBase = Duration.zero;
   Duration _tapTotal = Duration.zero;
 
@@ -80,6 +93,7 @@ class PlayerController {
         final target = _inside(position + offset);
         onSeek?.call(position, target, scrubbing: false);
         if (_openedAt != null) _openedAt = target;
+        _unreached = target;
         await engine.seekBy(offset);
         return null;
       case StepFrame(:final forward):
@@ -150,7 +164,10 @@ class PlayerController {
   Duration get position => seekTarget.value ?? _openedAt ?? engine.position;
 
   /// Call right after the engine opened a file at [start].
-  void opened(Duration start) => _openedAt = start;
+  void opened(Duration start) {
+    _openedAt = start;
+    _unreached = null;
+  }
 
   bool get scrubbing => _scrubResumes != null;
 
@@ -172,6 +189,7 @@ class PlayerController {
     final target = _inside(position);
     onSeek?.call(this.position, target, scrubbing: scrubbing);
     if (_openedAt != null) _openedAt = target;
+    _unreached = target;
     _nextSeek = (position: target, mode: mode);
     seekTarget.value = target;
     _seeking ??= _drainSeeks();

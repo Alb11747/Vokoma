@@ -436,6 +436,82 @@ void main() {
       await io(tester);
     });
 
+    PlayerHostEvents phone(WidgetTester tester) => tester.state(player) as PlayerHostEvents;
+    int opened() => engines.single.calls.where((c) => c.startsWith('open')).length;
+    final panel = find.byType(ConnectionLostPanel);
+
+    /// Seeks from 7:00 to 7:10 without a network. The seek never ends.
+    Future<FakeEngine> loseWhileSeeking(WidgetTester tester, {bool playing = true}) async {
+      final engine = await stream(tester);
+      engine
+        ..position = const Duration(minutes: 7)
+        ..positions.add(const Duration(minutes: 7));
+      if (!playing) await engine.pause();
+      phone(tester)
+        ..onNetwork(null)
+        ..onSeekRequested(forward: true);
+      await tester.pump();
+      expect(panel, findsNothing);
+      for (var i = 0; i < 5; i++) {
+        await tester.pump(const Duration(seconds: 1));
+      }
+      expect(find.text('No connection'), findsOneWidget);
+      expect(saved(), 430000);
+      return engine;
+    }
+
+    for (final playing in [true, false]) {
+      testWidgets('and gone during a seek, goes on there by itself, ${playing ? 'playing' : 'paused'}', (tester) async {
+        final engine = await loseWhileSeeking(tester, playing: playing);
+        phone(tester).onNetwork(true);
+        engine.finishSeek();
+        await io(tester);
+        expect(panel, findsNothing);
+        expect(engine.calls.lastWhere((c) => c.startsWith('open')), 'open Episode i1.mkv 430');
+        expect(engine.playing, playing);
+        await leave(tester);
+        await io(tester);
+      });
+    }
+
+    testWidgets('and back as mobile data, asks before anything is streamed', (tester) async {
+      final engine = await loseWhileSeeking(tester);
+      answers['/api/files/f-i1'] = () => <String, Object?>{};
+      requested.clear();
+      phone(tester).onNetwork(false);
+      engine.finishSeek();
+      await tester.pump(const Duration(seconds: 11));
+      expect(find.text('Stream on mobile data?'), findsOneWidget);
+      expect(opened(), 1);
+      expect(requested.where((r) => r.contains('/files/')), isEmpty);
+      await tester.tap(find.text('Stream this time'));
+      await io(tester);
+      expect((opened(), engine.playing), (2, true));
+      await leave(tester);
+      await io(tester);
+    });
+
+    testWidgets('and silent, is opened again once and not in a loop', (tester) async {
+      answers['/api/files/f-i1'] = () => <String, Object?>{};
+      await stream(tester);
+      await tester.pump(const Duration(seconds: 1));
+      for (var i = 0; i < 15; i++) {
+        await tester.pump(const Duration(seconds: 1));
+      }
+      expect((opened(), panel.evaluate().length), (1, 0), reason: 'the server may be slow');
+      for (var i = 0; i < 8; i++) {
+        await tester.pump(const Duration(seconds: 1));
+      }
+      await io(tester);
+      expect((opened(), panel.evaluate().length), (2, 0));
+      for (var i = 0; i < 90; i++) {
+        await tester.pump(const Duration(seconds: 1));
+      }
+      expect((opened(), panel.evaluate().length), (2, 1));
+      await leave(tester);
+      await io(tester);
+    });
+
     testWidgets('and is opened again, does not get louder after it was heard', (tester) async {
       PlayerScreen.createEngine = () {
         final engine = FakeEngine(audio: true)..duration = const Duration(minutes: 24);
