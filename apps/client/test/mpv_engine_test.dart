@@ -128,6 +128,7 @@ void main() {
 
     /// The questions whether mpv is seeking, for the test to answer.
     late List<Completer<bool>> questions;
+    late int asked;
 
     void start(
       FrameCommand kind, {
@@ -295,8 +296,11 @@ void main() {
         async.flushMicrotasks();
         move(20000);
         async.elapse(const Duration(milliseconds: 500));
+        asked = questions.length;
         questions.last.complete(false);
-        async.flushMicrotasks();
+        async.elapse(const Duration(milliseconds: 99));
+        expect(questions, hasLength(asked), reason: 'mpv could still be in the same pass');
+        async.elapse(const Duration(milliseconds: 1));
         expect((questions.length, result), (2, null), reason: 'one answer can come before mpv looked at the seek');
         questions.last.complete(false);
         async.elapse(Duration.zero);
@@ -309,8 +313,11 @@ void main() {
         start(FrameCommand.seek);
         async.elapse(const Duration(seconds: 20));
         expect((questions.length, result), (1, null), reason: 'no answer, no end');
+        asked = questions.length;
         questions.last.complete(false);
-        async.flushMicrotasks();
+        async.elapse(const Duration(milliseconds: 99));
+        expect(questions, hasLength(asked), reason: 'mpv could still be in the same pass');
+        async.elapse(const Duration(milliseconds: 1));
         seek(true); // before the second answer
         questions.last.complete(false);
         async.elapse(const Duration(seconds: 20));
@@ -330,8 +337,11 @@ void main() {
         expect((questions.length, result), (1, null));
         seek(false); // the other one, whose start was before
         async.flushMicrotasks();
+        asked = questions.length;
         questions.last.complete(false);
-        async.flushMicrotasks();
+        async.elapse(const Duration(milliseconds: 99));
+        expect(questions, hasLength(asked), reason: 'mpv could still be in the same pass');
+        async.elapse(const Duration(milliseconds: 1));
         questions.last.complete(false);
         async.elapse(Duration.zero);
         expect((questions.length, result), (3, false));
