@@ -277,6 +277,27 @@ void main() {
       expect(requests, isEmpty, reason: 'nothing is downloaded again');
     });
 
+    test('coming back during a check installs after it, unless a player is open then', () async {
+      await manifest();
+      for (final playing in [false, true]) {
+        calls.clear();
+        allowed = false;
+        await pending();
+        final service = make();
+        await initialize(service);
+        final check = service.check();
+        allowed = true;
+        await service.installAfterPermission();
+        expect(calls, isEmpty, reason: 'the check is running');
+        if (playing) service.reservePlayer();
+        await check;
+        for (var i = 0; i < 50 && (calls.isEmpty || service.installing); i++) {
+          await Future<void>.delayed(const Duration(milliseconds: 10));
+        }
+        expect(calls, playing ? isEmpty : ['install']);
+      }
+    });
+
     test('a check explains it as soon as the update is there', () async {
       await manifest();
       final service = make();

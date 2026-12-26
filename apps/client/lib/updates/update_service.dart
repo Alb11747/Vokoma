@@ -75,6 +75,10 @@ class UpdateService extends ChangeNotifier {
   late SharedPreferences _preferences;
   late Directory _directory;
   Timer? _timer;
+
+  /// The user came back from Android's setting. Not lost while something else
+  /// is running.
+  bool _installRequested = false;
   DateTime _nextCheck = DateTime.now();
   final http.Client _http;
 
@@ -108,7 +112,7 @@ class UpdateService extends ChangeNotifier {
             status = 'Update failed: $error';
             notifyListeners();
           } finally {
-            _busy = false;
+            _finish();
           }
         }
       });
@@ -139,8 +143,7 @@ class UpdateService extends ChangeNotifier {
     } catch (error) {
       applyError = 'Pending update failed: $error';
     } finally {
-      _busy = false;
-      notifyListeners();
+      _finish();
     }
   }
 
@@ -242,9 +245,15 @@ class UpdateService extends ChangeNotifier {
     } catch (error) {
       status = 'Update failed: $error';
     } finally {
-      _busy = false;
-      notifyListeners();
+      _finish();
     }
+  }
+
+  /// Ends what set [_busy], and then does what the user asked for meanwhile.
+  void _finish() {
+    _busy = false;
+    notifyListeners();
+    if (_installRequested) unawaited(installAfterPermission());
   }
 
   Future<bool> _mayInstallPackages() async => _platform != 'android' || await _androidCanInstall();
@@ -272,7 +281,9 @@ class UpdateService extends ChangeNotifier {
 
   @visibleForTesting
   Future<void> installAfterPermission() async {
+    _installRequested = true;
     if (!_ready || _busy || installing) return;
+    _installRequested = false;
     _busy = true;
     try {
       // The user has asked for it, so neither the policy nor the time counts.
@@ -280,8 +291,7 @@ class UpdateService extends ChangeNotifier {
     } catch (error) {
       status = 'Update failed: $error';
     } finally {
-      _busy = false;
-      notifyListeners();
+      _finish();
     }
   }
 
