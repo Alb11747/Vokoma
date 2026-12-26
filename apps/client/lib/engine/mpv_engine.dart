@@ -5,7 +5,6 @@ import 'dart:math';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
-import 'package:media_kit/generated/libmpv/bindings.dart' show mpv_error;
 import 'package:media_kit/media_kit.dart';
 import 'package:media_kit_video/media_kit_video.dart';
 import 'package:path_provider/path_provider.dart';
@@ -45,10 +44,7 @@ class MpvEngine implements PlayerEngine {
       _native.mpv,
       _native.ctx,
       onError: (property) => _emit(_errorController, 'The player did not accept a setting ($property).'),
-      onSeeking: (seeking) {
-        _emit(_seekingController, _seeking = seeking);
-        if (!seeking) _restoreOutput();
-      },
+      onSeeking: (seeking) => _emit(_seekingController, _seeking = seeking),
       onFailed: _onFailed,
     );
     // media_kit's own track list lacks the forced mark and is emptied when a
@@ -145,66 +141,11 @@ class MpvEngine implements PlayerEngine {
   int _openings = 0;
   late Uri _uri;
   int? _entry;
-  final _failedEntries = <int, int>{};
+  final _failedEntries = <int>{};
 
-  /// Opens the file of the last [open] again.
-  late Future<void> Function({required bool play}) _load;
-
-  void _onFailed(int entry, int error) {
-    _failedEntries[entry] = error;
-    if (entry == _entry) _reportFailure(error);
-  }
-
-  /// mpv gives a file up if the video output does not work while it is being
-  /// loaded. The first file does not notice, because media_kit sets the output
-  /// later; every other one would fail, as on an emulator without OpenGL. So it
-  /// is loaded like the first one: without an output, which is set after that.
-  /// If it fails then, mpv goes on with the sound alone. The error code differs
-  /// between versions of mpv, so this is tried for every file that could be
-  /// read.
-  void _reportFailure(int error) {
-    final unreadable = const [mpv_error.MPV_ERROR_LOADING_FAILED, mpv_error.MPV_ERROR_UNKNOWN_FORMAT].contains(error);
-    if (unreadable || _triedWithoutOutput) return _emit(_failedController, _uri);
-    _triedWithoutOutput = true;
-    unawaited(_loadWithoutOutput());
-  }
-
-  bool _triedWithoutOutput = false;
-
-  /// mpv's `vo` while a file is loaded without one.
-  String? _output;
-
-  Future<void> _loadWithoutOutput() async {
-    final replaced = _replaced();
-    try {
-      final output = await _get('vo');
-      if (replaced()) return;
-      _output = output;
-      await _set('vo', 'null');
-      if (replaced()) return;
-      await _load(play: _player.state.playing);
-      await _findEntry();
-    } on StateError {
-      // The engine was closed.
-    }
-  }
-
-  /// Once the first frame is there, or the file has failed for good.
-  void _restoreOutput() {
-    final output = _output;
-    if (output == null || _disposed) return;
-    _output = null;
-    unawaited(_set('vo', output));
-  }
-
-  /// Learns the number of the file that was just loaded.
-  Future<void> _findEntry() async {
-    final replaced = _replaced();
-    _entry = null;
-    final entry = int.tryParse(await _get('playlist/0/id'));
-    if (replaced()) return;
-    _entry = entry;
-    if (_failedEntries[entry] case final error?) _reportFailure(error);
+  void _onFailed(int entry) {
+    _failedEntries.add(entry);
+    if (entry == _entry) _emit(_failedController, _uri);
   }
 
   @override
@@ -215,11 +156,10 @@ class MpvEngine implements PlayerEngine {
     bool play = true,
     Duration start = Duration.zero,
   }) async {
-    _openings++;
+    final opening = ++_openings;
     _uri = uri;
     _entry = null;
     _failedEntries.clear();
-    _triedWithoutOutput = false;
     final name = fileName ?? uri.path;
     _isMpegTs = isMpegTs(name);
     _demuxerSeekOffset = hrSeekDemuxerOffsetFor(name);
@@ -240,8 +180,8 @@ class MpvEngine implements PlayerEngine {
     _emit(_tracksController, _tracks = const []);
     _emit(_chaptersController, _chapters = const []);
     _emit(_positionController, _position = Duration.zero);
-    _load = ({required play}) => _player.open(
-      // media_kit passes httpHeaders to mpv's `http-header-fields` option.
+    // media_kit passes httpHeaders to mpv's `http-header-fields` option.
+    await _player.open(
       Media(
         uri.scheme == 'file' ? uri.toFilePath() : uri.toString(),
         httpHeaders: httpHeaders,
@@ -249,10 +189,14 @@ class MpvEngine implements PlayerEngine {
       ),
       play: play,
     );
-    await _load(play: play);
     _opened = true;
     _emitState();
-    await _findEntry();
+    // Another file can have been opened meanwhile, and the entry is then its.
+    if (opening != _openings) return;
+    final entry = int.tryParse(await _get('playlist/0/id'));
+    if (opening != _openings) return;
+    _entry = entry;
+    if (_failedEntries.contains(entry)) _emit(_failedController, uri);
   }
 
   /// Android has no font lookup that libass can use, so subtitles without
@@ -754,6 +698,10 @@ EngineState engineStateOf({
 /// What a command waited on by [runUntilFrameShown] does.
 enum FrameCommand { forward, backward, seek }
 
+/// Long enough for mpv to go on with its loop, so that it does not answer both
+/// questions of [runUntilFrameShown] in the same pass.
+const _betweenQuestions = Duration(milliseconds: 100);
+
 /// Sends a frame step or seek with [send] and completes once its frame is
 /// shown: true when mpv signalled it, false when [timeout] released it.
 ///
@@ -780,7 +728,7 @@ enum FrameCommand { forward, backward, seek }
 ///   busy and has not come to it. [askSeeking] tells, because mpv answers from
 ///   the loop that also starts seeks. One answer is not enough: mpv answers all
 ///   questions that came during a long command before it looks at the seek. A
-///   second question, sent after the first answer, comes after that. While
+///   second question, [_betweenQuestions] after the first answer, comes after that. While
 ///   another seek runs, mpv may hold this one back; it asks again after that.
 /// [send] completes false if the command was refused.
 @visibleForTesting
@@ -828,7 +776,9 @@ Future<bool> runUntilFrameShown({
     try {
       while (askAgain && !sawSeek && !done.isCompleted) {
         askAgain = false;
-        if (await askSeeking() || await askSeeking()) continue;
+        if (await askSeeking()) continue;
+        await Future<void>.delayed(_betweenQuestions);
+        if (await askSeeking()) continue;
         // Events that came before the answer are still being delivered.
         await Future<void>.delayed(Duration.zero);
         if (!sawSeek) finish(false);

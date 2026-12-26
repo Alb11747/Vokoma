@@ -375,36 +375,4 @@ void main() {
     skip: _missing() != null,
     timeout: const Timeout(Duration(seconds: 30)),
   );
-
-  // The output that media_kit sets here never works in a test. On an emulator
-  // without OpenGL it is the same, and only the first file could be opened.
-  testWidgets(
-    'every file opens without a working video output',
-    (tester) async {
-      final engine = await _engine(tester);
-      await tester.runAsync(() async {
-        var failures = 0;
-        engine.failedStream.listen((_) => failures++);
-        await engine.setProperty('ao', 'null');
-        final output = await engine.getProperty('vo');
-        for (var i = 0; i < 3; i++) {
-          await engine.open(
-            File('test/fixtures/black.mkv').absolute.uri,
-            play: false,
-            start: const Duration(seconds: 2),
-          );
-          if (engine.tracks.isEmpty) await engine.tracksStream.firstWhere((t) => t.isNotEmpty);
-          await engine.play();
-          await engine.positionStream
-              .firstWhere((p) => p > const Duration(milliseconds: 2300))
-              .timeout(const Duration(seconds: 5));
-          expect((failures, engine.tracks.length), (0, 2));
-          expect(await engine.getProperty('vo'), output, reason: 'it can work the next time');
-        }
-        await engine.dispose();
-      });
-    },
-    skip: _missing() != null,
-    timeout: const Timeout(Duration(seconds: 30)),
-  );
 }

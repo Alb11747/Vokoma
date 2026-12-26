@@ -110,7 +110,7 @@ The player then says that there is no connection and closes the proxy. It opens 
 
 **Metered networks.** `PlayerHost.kt` reports the default network with the same test as Wi-Fi-only downloads (`allowed` in `DownloadQueue.kt`), so Ethernet also counts as metered. When streaming is not allowed, the player closes the media proxy, because a paused mpv keeps reading ahead, and opens the file again at the same place once it is allowed. On Android the read-ahead is 64 MB in memory. media_kit's default is a disk cache without a limit, which copied a whole 312 MB test file within about two minutes. Windows still uses that default.
 
-**Emulator.** On an emulator without the needed OpenGL support mpv shows no picture (`eglCreateContext` errors in logcat). mpv also gives up every file that it loads with an output that does not work. The first one escapes that, because media_kit sets the output later, but opening again after a lost connection failed. `MpvEngine` therefore loads such a file once more without an output and sets it afterwards. The sound then plays as on the first opening.
+**Emulator.** On an emulator without the needed OpenGL support mpv shows no picture (`eglCreateContext` errors in logcat), and opening a file again in the same player, as after a lost connection, always fails: mpv gives up a file that it loads with a video output that does not work. The first file escapes that only because media_kit sets the output after loading it. To test such flows there, pass `vo: 'null'` to `VideoControllerConfiguration` in a local build.
 
 **libmpv.** On Windows, `windows/libmpv.cmake` downloads the official mpv
 0.42.0 libmpv release (hash-checked) and installs it over media_kit's bundled

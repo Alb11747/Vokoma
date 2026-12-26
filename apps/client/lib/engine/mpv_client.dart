@@ -54,9 +54,8 @@ class MpvClient {
   final void Function(bool seeking) onSeeking;
 
   /// A file could not be loaded or has nothing that can be played. [entry] is
-  /// its `playlist/N/id`; it need not be the file that is open now. [error] is
-  /// one of `mpv_error`.
-  final void Function(int entry, int error) onFailed;
+  /// its `playlist/N/id`; it need not be the file that is open now.
+  final void Function(int entry) onFailed;
 
   NativeCallable<Void Function(Pointer<Void>)>? _wakeup;
   Timer? _timer;
@@ -187,12 +186,10 @@ class MpvClient {
         case mpv_event_id.MPV_EVENT_PLAYBACK_RESTART:
           scheduleMicrotask(() => onSeeking(false));
         case mpv_event_id.MPV_EVENT_END_FILE:
-          final mpv_event_end_file(:reason, :error, playlist_entry_id: entry) = event.data
-              .cast<mpv_event_end_file>()
-              .ref;
+          final mpv_event_end_file(:reason, playlist_entry_id: entry) = event.data.cast<mpv_event_end_file>().ref;
           scheduleMicrotask(() {
             onSeeking(false);
-            if (reason == mpv_end_file_reason.MPV_END_FILE_REASON_ERROR) onFailed(entry, error);
+            if (reason == mpv_end_file_reason.MPV_END_FILE_REASON_ERROR) onFailed(entry);
           });
         case mpv_event_id.MPV_EVENT_SET_PROPERTY_REPLY || mpv_event_id.MPV_EVENT_COMMAND_REPLY:
           _requests.remove(id)?.complete((error: event.error, value: null));
