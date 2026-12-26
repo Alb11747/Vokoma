@@ -234,7 +234,9 @@ class UpdateService extends ChangeNotifier {
       await File('${_directory.path}/update.json.sig').writeAsBytes(signature, flush: true);
       await File('${_directory.path}/update.json').writeAsBytes(bytes, flush: true);
       await for (final old in _directory.list()) {
-        if (old is File && old.path != file.path && (old.path.endsWith('.nupkg') || old.path.endsWith('.apk'))) {
+        // By name: on Windows the listed paths have other separators.
+        final name = old.uri.pathSegments.last;
+        if (old is File && name != asset.name && (name.endsWith('.nupkg') || name.endsWith('.apk'))) {
           await old.delete();
         }
       }

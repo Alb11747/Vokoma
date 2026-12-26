@@ -167,6 +167,26 @@ void main() {
     expect(installs, 0);
     expect(await File('${directory.path}/update.json').exists(), isFalse);
   });
+  test('after a check the new package is there and older ones are gone', () async {
+    await manifest();
+    for (final (platform, name) in [('android', 'Vokoma.apk'), ('windows', 'Vokoma-full.nupkg')]) {
+      final old = File('${directory.path}/old-$name');
+      await old.writeAsString('old');
+      final service = UpdateService(
+        client: client(),
+        publicKey: public,
+        platform: platform,
+        windowsError: () async => null,
+        androidCanInstall: () async => true,
+      );
+      addTearDown(service.dispose);
+      await initialize(service);
+      await service.check();
+      expect(service.status, startsWith('Ready'));
+      expect(await File('${directory.path}/$name').readAsBytes(), payload);
+      expect(await old.exists(), isFalse);
+    }
+  });
   test('pending metadata from the old channel is ignored at startup', () async {
     await manifest(channel: 'stable', version: '0.2.0');
     await pending();
