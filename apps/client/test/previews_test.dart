@@ -16,6 +16,23 @@ import 'package:vokoma/features/player/touch/seek_bar.dart';
 
 import 'fake_server.dart';
 
+/// Ends an aborted request with an error, as the real clients do.
+class AbortingClient extends MockClient {
+  AbortingClient(super.fn);
+
+  static int aborted = 0;
+
+  @override
+  Future<http.StreamedResponse> send(http.BaseRequest request) => Future.any([
+    super.send(request),
+    if (request case http.Abortable(:final abortTrigger?))
+      abortTrigger.then((_) {
+        aborted++;
+        throw http.RequestAbortedException(request.url);
+      }),
+  ]);
+}
+
 /// Sheets of 2 x 2 images of 8 x 4, each in one colour.
 Future<List<Uint8List>> _sheets(int count) async => [
   for (var i = 0; i < count; i++)
@@ -64,11 +81,12 @@ void main() {
   setUp(() async {
     requests.clear();
     hang = false;
+    AbortingClient.aborted = 0;
     final session = MemoryTokenStore()
       ..session = StoredSession(server: Uri.https('media.example'), refreshToken: 'r', deviceId: 'd');
     api = (await Api.restore(
       session,
-      client: MockClient((request) async {
+      client: AbortingClient((request) async {
         final path = request.url.path;
         if (path == '/api/auth/refresh') {
           return json({'accessToken': 'a', 'expiresInSeconds': 900, 'refreshToken': 'r', 'deviceId': 'd'});
@@ -255,14 +273,14 @@ void main() {
     await tester.runAsync(previews.ask);
     await tester.pump();
     expect(picture, findsOneWidget);
-    // A sheet that cannot be read is no picture, not an empty box.
+    // The picture stays when the next one cannot be loaded.
     await settle(tester);
     answer = (_) => null;
     await finger.moveTo(bar.centerLeft);
     await tester.pump();
     await settle(tester);
     await tester.pump();
-    expect(picture, findsNothing);
+    expect(picture, findsOneWidget);
     await finger.up();
     await tester.pumpWidget(const SizedBox.shrink());
     previews.dispose();
@@ -368,5 +386,44 @@ void main() {
     await settle(tester);
     expect(previews.frame(at(0))!.image, isNotNull);
     previews.dispose();
+  });
+
+  testWidgets('a network that may not be used stops what is running and what waits', (tester) async {
+    await make(tester);
+    answer = normal;
+    var allowed = true;
+    final previews = Previews(api, 'f', mayLoad: () => allowed);
+    await tester.runAsync(previews.ask);
+    hang = true;
+    previews
+      ..frame(at(0))
+      ..frame(at(50));
+    await tester.pump();
+    expect((requests.length, AbortingClient.aborted), (2, 0), reason: 'one sheet runs, one waits');
+    hang = false;
+    allowed = false;
+    previews.networkChanged();
+    await settle(tester);
+    expect((requests.length, AbortingClient.aborted), (2, 1));
+    allowed = true;
+    previews
+      ..retry()
+      ..frame(at(50));
+    await settle(tester);
+    expect(previews.frame(at(50))!.image, isNotNull);
+    previews.dispose();
+  });
+
+  testWidgets('a late or unwanted request is aborted, not only forgotten', (tester) async {
+    await make(tester);
+    hang = true;
+    final previews = Previews(api, 'f', mayLoad: () => true);
+    unawaited(previews.ask());
+    await tester.pump(const Duration(seconds: 21));
+    expect(AbortingClient.aborted, 1);
+    await later(tester);
+    previews.dispose();
+    await tester.pump();
+    expect(AbortingClient.aborted, 2);
   });
 }

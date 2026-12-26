@@ -174,9 +174,9 @@ class _PreviewState extends State<_Preview> {
   }
 
   /// The exact picture, or the last one while that is on its way.
-  _FramePainter _painter(PreviewFrame frame) {
-    final image = frame.image;
-    if (image != null) {
+  _FramePainter _painter(PreviewFrame? frame) {
+    final image = frame?.image;
+    if (frame != null && image != null) {
       if (!(_last?.isCloneOf(image) ?? false)) {
         _last?.dispose();
         _last = image.clone();
@@ -208,7 +208,8 @@ class _PreviewState extends State<_Preview> {
           listenable: previews,
           builder: (context, _) {
             final frame = previews.frame(widget.position);
-            if (frame == null) return label;
+            // Nor does the last one go when the next cannot be loaded.
+            if (frame == null && _last == null) return label;
             // The server stretches every image to one size.
             final shape = widget.shape ?? 16 / 9;
             final width = min(_space.width, _space.height * shape);
