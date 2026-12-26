@@ -68,6 +68,11 @@ class Previews extends ChangeNotifier {
   /// How often the server is asked while it makes the previews.
   static const askEvery = Duration(seconds: 20);
 
+  /// A request on a connection that is gone may never end, and only one of each
+  /// kind runs at a time, so no picture would come after it.
+  static const _askTimeout = Duration(seconds: 20);
+  static const _loadTimeout = Duration(seconds: 30);
+
   /// Decoded sheets need 6 MB each.
   static const _keep = 6;
 
@@ -118,7 +123,7 @@ class Previews extends ChangeNotifier {
     if (_disposed || _finished || _complete) return;
     if (mayLoad()) {
       try {
-        final json = await _api.previews(_fileId);
+        final json = await _api.previews(_fileId).timeout(_askTimeout);
         if (_disposed) return;
         final state = json['state'];
         if (state == 'ready') _use(json);
@@ -155,8 +160,12 @@ class Previews extends ChangeNotifier {
     return (image: null, place: place);
   }
 
-  /// Forgets what could not be loaded. The next scrub tries again.
-  void retry() => _failed.clear();
+  /// Call when a scrub starts. Tries again what could not be loaded, and does
+  /// not wait for the next [askEvery]: the server may be ready by now.
+  void retry() {
+    _failed.clear();
+    if (_images == null) unawaited(ask());
+  }
 
   /// One sheet at a time, and always the one under the finger, so a sweep over
   /// hours of video does not load everything it passes.
@@ -201,7 +210,7 @@ class Previews extends ChangeNotifier {
 
   Future<Uint8List> _read(int start, int end) async {
     final file = imageFile;
-    if (file == null) return _api.previewBytes(_id!, start, end);
+    if (file == null) return _api.previewBytes(_id!, start, end).timeout(_loadTimeout);
     final reader = await file.open();
     try {
       await reader.setPosition(start);

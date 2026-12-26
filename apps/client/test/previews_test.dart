@@ -1,9 +1,11 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
@@ -33,6 +35,7 @@ void main() {
   /// What the server answers; null is a lost connection.
   http.Response? Function(http.Request request)? answer;
   final requests = <String>[];
+  var hang = false;
 
   Map<String, Object?> ready({String id = 'p1'}) => {
     'previewId': id,
@@ -60,6 +63,7 @@ void main() {
 
   setUp(() async {
     requests.clear();
+    hang = false;
     final session = MemoryTokenStore()
       ..session = StoredSession(server: Uri.https('media.example'), refreshToken: 'r', deviceId: 'd');
     api = (await Api.restore(
@@ -71,6 +75,7 @@ void main() {
         }
         expectSync(request.headers['Authorization'], 'Bearer a');
         requests.add('${request.method} $path ${request.headers['Range'] ?? ''}'.trim());
+        if (hang) return Completer<http.Response>().future;
         return answer!(request) ?? (throw http.ClientException('offline'));
       }),
     ))!;
@@ -260,6 +265,108 @@ void main() {
     expect(picture, findsNothing);
     await finger.up();
     await tester.pumpWidget(const SizedBox.shrink());
+    previews.dispose();
+  });
+
+  testWidgets('the last picture stays, dimmed, until the right one is there', (tester) async {
+    await make(tester);
+    answer = normal;
+    final previews = Previews(api, 'f', mayLoad: () => true);
+    await tester.runAsync(previews.ask);
+    final key = GlobalKey();
+    await tester.pumpWidget(
+      MaterialApp(
+        home: RepaintBoundary(
+          key: key,
+          child: ColoredBox(
+            color: Colors.black,
+            child: Center(
+              child: SeekBar(
+                position: Duration.zero,
+                duration: at(100),
+                chapters: const [],
+                previews: previews,
+                shape: 4 / 3,
+                onStart: () {},
+                onMove: (_) {},
+                onEnd: (_) {},
+                onSeek: (_) {},
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    final picture = find.byWidgetPredicate((w) => w is CustomPaint && w.size == const Size(144, 108));
+
+    /// The colour in the middle of the picture.
+    Future<(int, int)> shown() async {
+      final spot = tester.getCenter(picture);
+      return (await tester.runAsync(() async {
+        final image = await (key.currentContext!.findRenderObject()! as RenderRepaintBoundary).toImage();
+        final data = (await image.toByteData())!;
+        final offset = (spot.dy.round() * image.width + spot.dx.round()) * 4;
+        image.dispose();
+        return (data.getUint8(offset), data.getUint8(offset + 1));
+      }))!;
+    }
+
+    final bar = tester.getRect(find.byType(SeekBar));
+    final finger = await tester.startGesture(bar.centerLeft);
+    await finger.moveTo(bar.centerLeft + const Offset(30, 0));
+    await finger.moveTo(bar.centerLeft + Offset(bar.width * 0.95, 0));
+    await tester.pump();
+    final (red, green) = await shown();
+    expect((red > 30, red == green), (true, true), reason: 'a box that can be seen on black');
+    await settle(tester);
+    // Every sheet has one colour: the third one 100 red, the second one 50.
+    expect(await shown(), (100, 0));
+
+    await finger.moveTo(bar.center);
+    await tester.pump();
+    final (dimmed, _) = await shown();
+    expect(dimmed, inExclusiveRange(50, 80));
+    await settle(tester);
+    expect(await shown(), (50, 0));
+    await finger.up();
+    await tester.pumpWidget(const SizedBox.shrink());
+    previews.dispose();
+  });
+
+  testWidgets('a scrub asks at once instead of waiting for the next round', (tester) async {
+    await make(tester);
+    answer = (_) => json({'previewId': 'p', 'state': 'queued', 'images': null, 'loudness': null});
+    final previews = Previews(api, 'f', mayLoad: () => true);
+    await previews.ask();
+    answer = normal;
+    previews.retry();
+    await tester.pump();
+    expect(previews.frame(at(0)), isNotNull);
+    expect(requests.where((r) => r.startsWith('POST')), hasLength(2));
+    await settle(tester);
+    previews.dispose();
+  });
+
+  testWidgets('a request that never ends does not stop all later ones', (tester) async {
+    await make(tester);
+    hang = true;
+    answer = normal;
+    final previews = Previews(api, 'f', mayLoad: () => true);
+    unawaited(previews.ask());
+    await tester.pump();
+    hang = false;
+    await tester.pump(const Duration(seconds: 21));
+    await later(tester);
+    expect(previews.loudness, isNotNull);
+    hang = true;
+    expect(previews.frame(at(0))!.image, isNull);
+    await tester.pump(const Duration(seconds: 31));
+    hang = false;
+    previews
+      ..retry()
+      ..frame(at(0));
+    await settle(tester);
+    expect(previews.frame(at(0))!.image, isNotNull);
     previews.dispose();
   });
 }
