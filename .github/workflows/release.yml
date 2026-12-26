@@ -91,6 +91,9 @@ jobs:
           channel: stable
           flutter-version-file: apps/client/pubspec.yaml
           cache: true
+      # For test/mpv_core_test.dart.
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libmpv2
+        if: runner.os == 'Linux'
       - run: flutter pub get --enforce-lockfile
       - run: dart format --output=none --set-exit-if-changed lib test && flutter analyze && flutter test
       - name: Build Android (debug-signed for dry runs, unsigned for production signing)

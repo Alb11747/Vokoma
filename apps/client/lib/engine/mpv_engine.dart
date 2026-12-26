@@ -9,6 +9,7 @@ import 'package:media_kit/media_kit.dart';
 import 'package:media_kit_video/media_kit_video.dart';
 import 'package:path_provider/path_provider.dart';
 
+import 'mpv_client.dart';
 import 'player_engine.dart';
 
 /// [PlayerEngine] on libmpv through media_kit. The only code in the app that
@@ -31,30 +32,38 @@ class MpvEngine implements PlayerEngine {
       _player.stream.buffering.listen((_) => _emitState()),
       _player.stream.completed.listen((_) => _emitState()),
       _player.stream.height.listen((_) => _videoSizeController.add(videoSize)),
+      _player.stream.error.listen((message) => _emit(_errorController, message)),
     ]);
+    _client = _connect();
+  }
+
+  Future<MpvClient> _connect() async {
+    await _native.waitForPlayerInitialization;
+    await _native.waitForVideoControllerInitializationIfAttached;
+    final client = MpvClient(
+      _native.mpv,
+      _native.ctx,
+      onError: (property) => _emit(_errorController, 'The player did not accept a setting ($property).'),
+    );
     // media_kit's own track list lacks the forced mark and is emptied when a
     // file ends, so both lists are read from mpv, which formats them as JSON.
-    unawaited(
-      _native.observeProperty('track-list', (value) async => _emit(_tracksController, _tracks = parseTracks(value))),
-    );
-    unawaited(
-      _native.observeProperty(
-        'chapter-list',
-        (value) async => _emit(_chaptersController, _chapters = parseChapters(value)),
-      ),
-    );
-    unawaited(
-      _native.observeProperty('mute', (value) async {
-        _muted = value == 'yes';
-        _emit(_mutedController, _muted);
-      }),
-    );
-    unawaited(
-      _native.observeProperty('seeking', (value) async {
-        _seeking = value == 'yes';
-        _emit(_seekingController, _seeking);
-      }),
-    );
+    client
+      ..observeEvery('track-list', (value) {
+        if (value.isNotEmpty) _emit(_tracksController, _tracks = parseTracks(value));
+      })
+      ..observeEvery('chapter-list', (value) {
+        if (value.isNotEmpty) _emit(_chaptersController, _chapters = parseChapters(value));
+      })
+      ..observe('mute', (value) {
+        if (value != null) _emit(_mutedController, _muted = value == 'yes');
+      })
+      ..observe('seeking', (value) {
+        if (value != null) _emit(_seekingController, _seeking = value == 'yes');
+      });
+    for (final property in _seekFacts.keys) {
+      client.observe(property, (value) => _seekFacts[property] = value ?? '');
+    }
+    return client;
   }
 
   /// Loads libmpv. Call once before creating an engine.
@@ -73,6 +82,20 @@ class MpvEngine implements PlayerEngine {
   late final VideoController _video;
   NativePlayer get _native => _player.platform as NativePlayer;
 
+  /// For all properties. Never use media_kit's `setProperty`, `getProperty` or
+  /// `observeProperty`: they can stop the user interface; see [MpvClient].
+  late final Future<MpvClient> _client;
+
+  Future<void> _set(String property, String value) async => (await _client).set(property, value);
+  Future<String> _get(String property) async => (await _client).get(property);
+
+  @visibleForTesting
+  Future<void> setProperty(String property, String value) => _set(property, value);
+
+  /// What [_resolve] needs to know of the open file. Kept up to date, so a
+  /// seek does not have to ask and wait for a busy mpv.
+  final _seekFacts = {'hwdec-current': '', 'video-format': '', 'video-params/w': '', 'video-params/h': ''};
+
   final _subscriptions = <StreamSubscription<Object?>>[];
   final _stateController = StreamController<EngineState>.broadcast();
   final _mutedController = StreamController<bool>.broadcast();
@@ -80,6 +103,7 @@ class MpvEngine implements PlayerEngine {
   final _chaptersController = StreamController<List<Chapter>>.broadcast();
   final _videoSizeController = StreamController<Size?>.broadcast();
   final _seekingController = StreamController<bool>.broadcast();
+  final _errorController = StreamController<String>.broadcast();
   List<MediaTrack> _tracks = const [];
   List<Chapter> _chapters = const [];
   bool _opened = false;
@@ -96,6 +120,9 @@ class MpvEngine implements PlayerEngine {
 
   /// The audio session with the effect, or null where there is none.
   Future<int?>? _effect;
+
+  /// mpv's sound output, empty while none is open. Observed with [_effect].
+  String _output = '';
   ({double gain, bool night}) _loudness = (gain: 0, night: false);
 
   @override
@@ -113,14 +140,14 @@ class MpvEngine implements PlayerEngine {
       await _useSystemFont();
       await (_effect ??= _startEffect());
     }
-    await _native.setProperty('hr-seek-demuxer-offset', _demuxerSeekOffset);
+    await _set('hr-seek-demuxer-offset', _demuxerSeekOffset);
     if (Platform.isAndroid) {
       // media_kit turns mpv's disk cache on, and that has no size limit: mpv
       // copied a whole test file to the phone as fast as the network allowed,
       // also on mobile data. In memory it reads at most this far ahead, about
       // a minute of a 1080p60 stream.
-      await _native.setProperty('cache-on-disk', 'no');
-      await _native.setProperty('demuxer-max-bytes', '${64 * 1024 * 1024}');
+      await _set('cache-on-disk', 'no');
+      await _set('demuxer-max-bytes', '${64 * 1024 * 1024}');
     }
     // The lists of the previous file must not pass for those of this one.
     _emit(_tracksController, _tracks = const []);
@@ -146,8 +173,8 @@ class MpvEngine implements PlayerEngine {
     final folder = Directory('${(await getApplicationSupportDirectory()).path}/subtitle-fonts');
     final link = Link('${folder.path}/Roboto-Regular.ttf');
     if (!await link.exists()) await link.create('/system/fonts/Roboto-Regular.ttf', recursive: true);
-    await _native.setProperty('sub-fonts-dir', folder.path);
-    await _native.setProperty('sub-font', 'Roboto');
+    await _set('sub-fonts-dir', folder.path);
+    await _set('sub-font', 'Roboto');
   }
 
   /// Leaves the end of the file. Only media_kit's own seek clears its
@@ -177,13 +204,13 @@ class MpvEngine implements PlayerEngine {
   @override
   Future<void> seekTo(Duration position, {SeekMode mode = SeekMode.exact}) async {
     if (await _seekFromEnd(position)) return;
-    await _native.command(seekCommand(position, relative: false, mode: await _resolve(mode)));
+    await _native.command(seekCommand(position, relative: false, mode: _resolve(mode)));
   }
 
   @override
   Future<void> seekBy(Duration offset, {SeekMode mode = SeekMode.exact}) async {
     if (await _seekFromEnd(position + offset)) return;
-    await _native.command(seekCommand(offset, relative: true, mode: await _resolve(mode)));
+    await _native.command(seekCommand(offset, relative: true, mode: _resolve(mode)));
   }
 
   @override
@@ -191,23 +218,22 @@ class MpvEngine implements PlayerEngine {
     if (await _seekFromEnd(position)) return;
     await _untilShown(
       FrameCommand.seek,
-      seekCommand(position, relative: false, mode: await _resolve(mode)),
+      seekCommand(position, relative: false, mode: _resolve(mode)),
       noSignTimeout: settleTimeout,
       // Playback moves the position by itself; only a jump is a sign then.
       minMove: _player.state.playing ? const Duration(seconds: 1) : Duration.zero,
     );
   }
 
-  Future<SeekMode> _resolve(SeekMode mode) async {
+  SeekMode _resolve(SeekMode mode) {
     if (mode != SeekMode.responsive) return mode;
-    if (_isMpegTs) return SeekMode.keyframe;
-    final hwdec = await _native.getProperty('hwdec-current');
+    final hwdec = _seekFacts['hwdec-current']!;
     return responsiveSeekMode(
-      mpegTs: false,
-      codec: await _native.getProperty('video-format'),
+      mpegTs: _isMpegTs,
+      codec: _seekFacts['video-format']!,
       hardware: hwdec.isNotEmpty && hwdec != 'no',
-      width: int.tryParse(await _native.getProperty('video-params/w')) ?? 0,
-      height: int.tryParse(await _native.getProperty('video-params/h')) ?? 0,
+      width: int.tryParse(_seekFacts['video-params/w']!) ?? 0,
+      height: int.tryParse(_seekFacts['video-params/h']!) ?? 0,
     );
   }
 
@@ -238,7 +264,7 @@ class MpvEngine implements PlayerEngine {
     return stepBackWithRetry(
       step: step,
       position: currentPosition,
-      setOffset: (offset) => _native.setProperty('hr-seek-demuxer-offset', offset),
+      setOffset: (offset) => _set('hr-seek-demuxer-offset', offset),
       normalOffset: _demuxerSeekOffset,
     );
   }
@@ -249,7 +275,7 @@ class MpvEngine implements PlayerEngine {
   /// Benchmark only; expects the engine paused (see [runUntilFrameShown]).
   @override
   Future<bool> seekAndWait(Duration time, {required bool relative, SeekMode mode = SeekMode.exact}) async =>
-      _untilShown(FrameCommand.seek, seekCommand(time, relative: relative, mode: await _resolve(mode)));
+      _untilShown(FrameCommand.seek, seekCommand(time, relative: relative, mode: _resolve(mode)));
 
   Future<bool> _untilShown(
     FrameCommand kind,
@@ -270,7 +296,7 @@ class MpvEngine implements PlayerEngine {
 
   @override
   Future<Duration> currentPosition() async {
-    final seconds = double.tryParse(await _native.getProperty('time-pos'));
+    final seconds = double.tryParse(await _get('time-pos'));
     return seconds == null ? _player.state.position : Duration(microseconds: (seconds * 1e6).round());
   }
 
@@ -278,7 +304,7 @@ class MpvEngine implements PlayerEngine {
   Future<EngineDiagnostics> diagnostics() async {
     // getProperty returns '' for a property mpv does not have right now.
     Future<String?> get(String name) async {
-      final value = await _native.getProperty(name);
+      final value = await _get(name);
       return value.isEmpty ? null : value;
     }
 
@@ -305,14 +331,14 @@ class MpvEngine implements PlayerEngine {
   @override
   Future<void> overrideDemuxerSeekOffset(Duration? offset) {
     _offsetOverridden = offset != null;
-    return _native.setProperty('hr-seek-demuxer-offset', offset == null ? _demuxerSeekOffset : _seconds(offset));
+    return _set('hr-seek-demuxer-offset', offset == null ? _demuxerSeekOffset : _seconds(offset));
   }
 
   @override
   Future<void> setSpeed(double speed) => _player.setRate(speed);
 
   @override
-  Future<void> setMuted(bool muted) => _native.setProperty('mute', muted ? 'yes' : 'no');
+  Future<void> setMuted(bool muted) => _set('mute', muted ? 'yes' : 'no');
 
   /// media_kit's libmpv for Android has no limiter or compressor filter; its
   /// variant with all filters is GPL. Android has both as an effect that is
@@ -324,10 +350,13 @@ class MpvEngine implements PlayerEngine {
     try {
       session = await _effects.invokeMethod<int>('start');
       if (session != null) {
-        await _native.setProperty('audiotrack-session-id', '$session');
-        await _native.setProperty('ao', 'audiotrack,opensles');
+        await _set('audiotrack-session-id', '$session');
+        await _set('ao', 'audiotrack,opensles');
         // Once the output is open, or when it changes, it can be another one.
-        await _native.observeProperty('current-ao', (_) => _applyLoudness());
+        (await _client).observe('current-ao', (value) {
+          _output = value ?? '';
+          if (value != null) unawaited(_applyLoudness());
+        });
       }
       return session;
     } catch (error) {
@@ -347,21 +376,20 @@ class MpvEngine implements PlayerEngine {
   Future<void> _applyLoudness() async {
     if (_disposed) return;
     final (:gain, :night) = _loudness;
-    if (!Platform.isAndroid) return _native.setProperty('af', loudnessFilter(gain: gain, night: night));
+    if (!Platform.isAndroid) return _set('af', loudnessFilter(gain: gain, night: night));
     final session = await _effect;
     if (_disposed) return;
     // mpv falls back to `opensles` by itself, which the effect cannot reach.
-    // The property is empty while no output is open.
-    var effective = session != null && ['', 'audiotrack'].contains(await _native.getProperty('current-ao'));
+    var effective = session != null && ['', 'audiotrack'].contains(_output);
     if (effective) {
       effective = (await _effects.invokeMethod<bool>('set', {'session': session, 'gain': gain, 'night': night}))!;
     }
     // Louder than the file would clip without a limiter.
-    await _native.setProperty('volume', effective ? '100' : volumeFor(gain));
+    await _set('volume', effective ? '100' : volumeFor(gain));
   }
 
   @override
-  Future<void> selectTrack(TrackKind kind, String? id) => _native.setProperty(switch (kind) {
+  Future<void> selectTrack(TrackKind kind, String? id) => _set(switch (kind) {
     TrackKind.video => 'vid',
     TrackKind.audio => 'aid',
     TrackKind.subtitle => 'sid',
@@ -411,7 +439,7 @@ class MpvEngine implements PlayerEngine {
   @override
   Stream<Size?> get videoSizeStream => _videoSizeController.stream;
   @override
-  Stream<String> get errorStream => _player.stream.error;
+  Stream<String> get errorStream => _errorController.stream;
 
   @override
   Widget buildView({BoxFit fit = BoxFit.contain}) =>
@@ -427,6 +455,9 @@ class MpvEngine implements PlayerEngine {
       await s.cancel();
     }
     await _player.dispose();
+    // After media_kit's last command, and before it ends mpv 5 s later, which
+    // would wait for this client.
+    await (await _client).close();
     if (await _effect case final session?) await _effects.invokeMethod<void>('stop', {'session': session});
     await _stateController.close();
     await _mutedController.close();
@@ -434,6 +465,7 @@ class MpvEngine implements PlayerEngine {
     await _chaptersController.close();
     await _videoSizeController.close();
     await _seekingController.close();
+    await _errorController.close();
   }
 
   /// mpv can still report a property while the engine is being disposed.
