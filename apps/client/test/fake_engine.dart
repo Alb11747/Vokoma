@@ -71,10 +71,6 @@ class FakeEngine implements PlayerEngine {
       calls.add('gain ${gain.toStringAsFixed(1)}${night ? ' night' : ''}');
 
   @override
-  Future<void> seekBy(Duration offset, {SeekMode mode = SeekMode.exact}) async =>
-      calls.add('seekBy ${offset.inSeconds} ${mode.name}');
-
-  @override
   Future<void> seekAndSettle(Duration position, {SeekMode mode = SeekMode.responsive}) {
     calls.add('settle ${position.inSeconds} ${mode.name}');
     final c = Completer<void>();
@@ -84,7 +80,14 @@ class FakeEngine implements PlayerEngine {
 
   final tracksOpened = StreamController<List<MediaTrack>>.broadcast(sync: true);
   final errors = StreamController<String>.broadcast(sync: true);
+  final failures = StreamController<void>.broadcast(sync: true);
   bool disposed = false;
+
+  /// Holds [dispose] back, as an engine that waits for data.
+  Future<void>? busy;
+
+  /// What was opened last.
+  Uri? uri;
 
   /// False for a slow connection: the tracks are known, the position is not.
   bool reportsStart = true;
@@ -103,6 +106,7 @@ class FakeEngine implements PlayerEngine {
   }) async {
     calls.add('open $fileName ${start.inSeconds}');
     ended = false;
+    this.uri = uri;
     position = reportsStart ? start : Duration.zero;
     tracks = const [];
     if (!opens) return;
@@ -113,7 +117,13 @@ class FakeEngine implements PlayerEngine {
   }
 
   @override
-  Future<void> dispose() async => disposed = true;
+  Future<void> dispose() async {
+    await busy;
+    disposed = true;
+  }
+
+  @override
+  Stream<void> get failedStream => failures.stream;
   @override
   Stream<String> get errorStream => errors.stream;
   @override

@@ -73,10 +73,9 @@ class WatchRecorder {
     if (_controller.engine.playing) _onPlaying(true);
   }
 
-  /// Call before the file is closed or opened again. Saves first, [at] the
-  /// given place if the engine is not where the user wants to be.
-  void stop({Duration? at}) {
-    save(at: at);
+  /// Call before the file is closed or opened again. Saves first.
+  void stop() {
+    save();
     _recording = false;
     _stopTimers();
   }
@@ -139,8 +138,8 @@ class WatchRecorder {
     }
   }
 
-  void saveAndSend({Duration? at}) {
-    save(at: at);
+  void saveAndSend() {
+    save();
     if (_touched) unawaited(_sync.sync());
   }
 

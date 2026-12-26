@@ -77,11 +77,9 @@ abstract interface class PlayerEngine {
   Future<void> pause();
   Future<void> playOrPause();
 
-  Future<void> seekTo(Duration position, {SeekMode mode = SeekMode.exact});
-  Future<void> seekBy(Duration offset, {SeekMode mode = SeekMode.exact});
-
-  /// Seeks like [seekTo] and completes once that seek has ended, also during
-  /// playback, so touch seeking never sends one seek into another.
+  /// Seeks and completes once the frame there is shown, also during playback,
+  /// so no seek is ever sent into another. Without data it stays open; opening
+  /// another file ends it.
   Future<void> seekAndSettle(Duration position, {SeekMode mode = SeekMode.responsive});
 
   /// One frame forward; pauses playback. True once the new frame is shown,
@@ -131,13 +129,17 @@ abstract interface class PlayerEngine {
   Stream<List<Chapter>> get chaptersStream;
   Stream<Size?> get videoSizeStream;
 
+  /// The open file cannot be played: it could not be loaded, or nothing in it
+  /// can be decoded. A connection that breaks later does not count.
+  Stream<void> get failedStream;
+
   /// Human-readable playback errors (failed open, network, decoder).
   Stream<String> get errorStream;
 
   // The members below serve the in-app engine benchmark
   // (lib/features/benchmark). Normal playback does not use them.
 
-  /// Seeks like [seekTo] or [seekBy] and completes like [stepBackward]: true
+  /// Seeks to or, if [relative], by [time] and completes like [stepBackward]: true
   /// once the new frame is shown, false after the engine's timeout.
   Future<bool> seekAndWait(Duration time, {required bool relative, SeekMode mode = SeekMode.exact});
 
