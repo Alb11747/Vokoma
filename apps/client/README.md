@@ -23,6 +23,8 @@ flutter build apk --release     # Local/PR builds are debug-signed; never distri
 flutter build windows --release # Windows (needs Windows and Visual Studio)
 ```
 
+`test/mpv_core_test.dart` runs `MpvEngine` with a real libmpv (`apt install libmpv2`, or its path in `LIBMPV_LIBRARY_PATH`). It is skipped on Windows, and on a Linux machine without libmpv. CI always runs it.
+
 CI (`.github/workflows/client.yml`) runs the same checks on pull requests and
 builds both platforms as workflow artifacts. The APK is signed with the Android
 debug key; do not distribute it. Release builds use the existing CI keystore secrets.
@@ -57,6 +59,8 @@ secret in its `Authorization` header, through mpv's header option. The proxy
 checks the secret, adds the current access token (refreshing on 401) and
 streams the server's response back with backpressure. Tokens never reach mpv or
 any URL.
+
+**Calls into mpv.** `MpvEngine` reads, sets and observes mpv's properties only through `MpvClient`, never with media_kit's `setProperty`, `getProperty` or `observeProperty`. Those run on the thread of the user interface and wait until mpv is done. Changing the subtitles of a paused stream then froze the app until their data had arrived, because the libmpv for Android retries without a pause until it has them. That wait still exists, in mpv's own thread: until it is over, mpv does nothing else, but the app stays usable.
 
 **Frame stepping.** `,` uses mpv's seek-based `frame-back-step`, which is exact.
 Each key press steps once; while the key is held, a repeat is taken only when

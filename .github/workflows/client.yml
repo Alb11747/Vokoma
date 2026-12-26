@@ -41,6 +41,8 @@ jobs:
           cache: true
       - run: node --test tools/release/release.test.mjs
         working-directory: .
+      # For test/mpv_core_test.dart.
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libmpv2
       - run: flutter pub get --enforce-lockfile
       - run: dart format --output=none --set-exit-if-changed lib test
       - run: flutter analyze
