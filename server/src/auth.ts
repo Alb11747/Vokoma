@@ -7,6 +7,10 @@ import { HttpError } from "./errors.js";
 import { concurrencyLimit } from "./concurrency.js";
 const hash = (token: string) =>
   createHash("sha256").update(token).digest("hex");
+// A device stays signed in until it signs out or is revoked: this is one
+// person's player, and a phone left in a drawer must still work. Nothing reads
+// the column any more, but it is NOT NULL and older servers check it.
+const never = Date.UTC(9999, 0);
 export class Auth {
   private key: Uint8Array;
   // argon2 verification is memory-hard; cap parallel work on the server.
@@ -50,13 +54,7 @@ export class Auth {
       .prepare(
         "INSERT INTO device(id,name,platform,refresh_hash,refresh_expires) VALUES (?,?,?,?,?)",
       )
-      .run(
-        id,
-        input.deviceName,
-        input.platform,
-        hash(refresh),
-        now + 30 * 86400_000,
-      );
+      .run(id, input.deviceName, input.platform, hash(refresh), never);
     return this.tokens(id, refresh);
   }
   async tokens(id: string, refreshToken: string) {
@@ -72,30 +70,26 @@ export class Auth {
   }
   async refresh(token: string) {
     // The successor is derived from the presented token, so a client that lost the
-    // response can retry with the previous token for 60 s and receive the same new
-    // token. Only hashes are stored. A retry never extends the grace period.
+    // response can retry with the previous token and receive the same new token.
+    // That works until the new token is used, however long the client was offline:
+    // a time limit here would sign it out for good. Only hashes are stored.
     const refresh = createHmac("sha256", this.key)
       .update("refresh:" + token)
       .digest("base64url");
-    const now = Date.now();
-    const expires = now + 30 * 86400_000;
     // One atomic update ensures simultaneous refreshes cannot both rotate a token.
     const rotated = this.db
       .prepare(
-        `UPDATE device SET previous_refresh_hash=refresh_hash, previous_refresh_until=?, refresh_hash=?, refresh_expires=?
-         WHERE refresh_hash=? AND revoked=0 AND refresh_expires>? RETURNING id`,
+        `UPDATE device SET previous_refresh_hash=refresh_hash, refresh_hash=?
+         WHERE refresh_hash=? AND revoked=0 RETURNING id`,
       )
-      .get(now + 60_000, hash(refresh), expires, hash(token), now) as
-      { id: string } | undefined;
+      .get(hash(refresh), hash(token)) as { id: string } | undefined;
     const row =
       rotated ??
       (this.db
         .prepare(
-          `UPDATE device SET refresh_expires=?
-           WHERE previous_refresh_hash=? AND refresh_hash=? AND previous_refresh_until>? AND revoked=0 AND refresh_expires>? RETURNING id`,
+          "SELECT id FROM device WHERE previous_refresh_hash=? AND refresh_hash=? AND revoked=0",
         )
-        .get(expires, hash(token), hash(refresh), now, now) as
-        { id: string } | undefined);
+        .get(hash(token), hash(refresh)) as { id: string } | undefined);
     if (!row)
       throw new HttpError(401, "invalid_token", "Invalid refresh token");
     return this.tokens(row.id, refresh);
