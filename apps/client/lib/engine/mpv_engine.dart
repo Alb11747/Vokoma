@@ -92,6 +92,8 @@ class MpvEngine implements PlayerEngine {
 
   @visibleForTesting
   Future<void> setProperty(String property, String value) => _set(property, value);
+  @visibleForTesting
+  Future<String> getProperty(String property) => _get(property);
 
   /// What [_resolve] needs to know of the open file. Kept up to date, so a
   /// seek does not have to ask and wait for a busy mpv.

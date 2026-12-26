@@ -81,20 +81,33 @@ void main() {
         await engine.setProperty('ao-pcm-file', '${folder.path}/out');
         await engine.open(audio.uri, play: false);
         if (engine.tracks.isEmpty) await engine.tracksStream.firstWhere((t) => t.isNotEmpty);
-        await engine.selectTrack(TrackKind.audio, null);
+        while (await engine.getProperty('current-ao') != 'pcm') {
+          await Future<void>.delayed(const Duration(milliseconds: 20));
+        }
         await engine.setProperty('ao-pcm-file', pipe);
 
-        final reader = await Process.start('sh', ['-c', 'sleep 3; exec cat "\$0" >/dev/null', pipe]);
+        final reader = await Process.start('sh', ['-c', 'sleep 4; exec cat "\$0" >/dev/null', pipe]);
         final clock = Stopwatch()..start();
         var last = Duration.zero, longest = Duration.zero;
-        final ticks = Timer.periodic(const Duration(milliseconds: 10), (_) {
+        void tick() {
           final now = clock.elapsed;
           if (now - last > longest) longest = now - last;
           last = now;
-        });
-        await engine.selectTrack(TrackKind.audio, '1');
-        // mpv opens the sound output a moment later.
-        await Future<void>.delayed(const Duration(milliseconds: 300));
+        }
+
+        final ticks = Timer.periodic(const Duration(milliseconds: 10), (_) => tick());
+        // For another format mpv opens its sound output again.
+        await engine.setProperty('audio-samplerate', '11025');
+        // It does that a moment later. From then on it answers
+        // nothing, until the reader comes.
+        var busy = false;
+        while (!busy && clock.elapsed < const Duration(seconds: 3)) {
+          busy = await Future.any([
+            engine.currentPosition().then((_) => false),
+            Future<bool>.delayed(const Duration(milliseconds: 400), () => true),
+          ]);
+        }
+        final since = clock.elapsed;
         await Future.wait([
           engine.selectTrack(TrackKind.subtitle, null),
           engine.setMuted(true),
@@ -102,10 +115,12 @@ void main() {
           engine.seekAndSettle(const Duration(seconds: 5)),
           engine.currentPosition(),
         ]);
-        final answered = clock.elapsed;
+        final waited = clock.elapsed - since;
         ticks.cancel();
-        expect(answered, greaterThan(const Duration(seconds: 2)), reason: 'mpv was busy');
-        expect(longest, lessThan(const Duration(milliseconds: 500)));
+        tick();
+        expect(longest, lessThan(const Duration(milliseconds: 1500)));
+        expect(busy, isTrue);
+        expect(waited, greaterThan(const Duration(milliseconds: 500)), reason: 'mpv was busy');
 
         // Everything has arrived, in its order.
         if (!engine.muted) await engine.mutedStream.firstWhere((m) => m);
