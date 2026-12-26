@@ -155,6 +155,7 @@ class _BrowserScreenState extends State<BrowserScreen> {
       place: item.place,
       requireLocal: item.file == null,
       play: play,
+      onDownloads: _onDownloads,
     );
   }
 
@@ -163,6 +164,15 @@ class _BrowserScreenState extends State<BrowserScreen> {
     _downloads?.dispose();
     super.dispose();
   }
+
+  /// For the player, which closes itself first. Null where nothing can be
+  /// downloaded.
+  VoidCallback? get _onDownloads => switch (_downloads) {
+    final downloads? => () {
+      if (mounted) _showDownloads(downloads);
+    },
+    null => null,
+  };
 
   void _showDownloads(Downloads downloads) {
     unawaited(downloads.command('snapshot'));
@@ -519,7 +529,16 @@ class _BrowserScreenState extends State<BrowserScreen> {
                 }
               },
             ),
-      onTap: () => playFile(context, widget.api, file, downloads, sync: widget.sync, place: place, listing: files),
+      onTap: () => playFile(
+        context,
+        widget.api,
+        file,
+        downloads,
+        sync: widget.sync,
+        place: place,
+        listing: files,
+        onDownloads: _onDownloads,
+      ),
     );
   }
 }
