@@ -11,6 +11,7 @@ import 'package:vokoma/api/token_store.dart';
 import 'package:vokoma/engine/player_engine.dart';
 import 'package:vokoma/features/browser/browser_screen.dart';
 import 'package:vokoma/features/downloads/downloads.dart';
+import 'package:vokoma/features/downloads/downloads_screen.dart';
 import 'package:vokoma/features/player/player_screen.dart';
 import 'package:vokoma/features/player/player_settings.dart';
 import 'package:vokoma/main.dart';
@@ -508,6 +509,62 @@ void main() {
         await tester.pump(const Duration(seconds: 1));
       }
       expect((opened(), panel.evaluate().length), (2, 1));
+      await leave(tester);
+      await io(tester);
+    });
+
+    testWidgets('and missing from the start, offers the downloads', (tester) async {
+      PlayerScreen.createEngine = () {
+        final engine = FakeEngine()..opens = false;
+        engines.add(engine);
+        return engine;
+      };
+      watched('i1');
+      await start(tester, open: false);
+      await tester.tap(find.text('Episode i1'));
+      await io(tester);
+      phone(tester).onNetwork(null);
+      final engine = engines.single..errors.add('Failed to open http://127.0.0.1:4242/files/f-i1.');
+      for (var i = 0; i < 5; i++) {
+        await tester.pump(const Duration(seconds: 1));
+      }
+      expect(find.byType(SnackBar), findsNothing);
+      expect(find.text("This video isn't downloaded"), findsOneWidget);
+      expect(find.text('Connect to the internet to watch it.'), findsOneWidget);
+
+      engine.opens = true;
+      phone(tester).onNetwork(true);
+      await io(tester);
+      expect((panel.evaluate().length, engine.playing), (0, true));
+
+      // With a network, an error is shown, but in plain words.
+      engine.errors.add('Failed to open http://127.0.0.1:4242/files/f-i1.');
+      await tester.pump();
+      expect(find.text('This video could not be loaded.'), findsOneWidget);
+      expect(find.textContaining('127.0.0.1'), findsNothing);
+      await leave(tester);
+      await io(tester);
+    });
+
+    testWidgets('and missing from the start, leads to the downloads', (tester) async {
+      PlayerScreen.createEngine = () {
+        final engine = FakeEngine()..opens = false;
+        engines.add(engine);
+        return engine;
+      };
+      watched('i1');
+      await start(tester, open: false);
+      await tester.tap(find.text('Episode i1'));
+      await io(tester);
+      phone(tester).onNetwork(null);
+      for (var i = 0; i < 5; i++) {
+        await tester.pump(const Duration(seconds: 1));
+      }
+      await tester.tap(find.descendant(of: panel, matching: find.text('Downloads')));
+      await io(tester);
+      await io(tester);
+      expect(player, findsNothing);
+      expect(find.byType(DownloadsScreen), findsOneWidget);
       await leave(tester);
       await io(tester);
     });

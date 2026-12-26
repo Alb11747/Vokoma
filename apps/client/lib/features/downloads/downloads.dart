@@ -237,6 +237,7 @@ Future<void> playFile(
   List<Json>? listing,
   bool requireLocal = false,
   bool play = true,
+  VoidCallback? onDownloads,
 }) async {
   final updates = UpdateService.instance;
   if (updates.installing || updates.playerOpen) return;
@@ -291,6 +292,7 @@ Future<void> playFile(
           localFile: local,
           savedPreviews: saved?['previews'],
           previewFile: previewFile(saved),
+          onDownloads: onDownloads,
         ),
       ),
     );

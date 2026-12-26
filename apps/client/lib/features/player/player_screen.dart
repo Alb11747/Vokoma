@@ -40,6 +40,7 @@ class PlayerScreen extends StatefulWidget {
     this.localFile,
     this.savedPreviews,
     this.previewFile,
+    this.onDownloads,
   });
 
   @visibleForTesting
@@ -51,6 +52,9 @@ class PlayerScreen extends StatefulWidget {
   /// the file with their images.
   final Map<String, dynamic>? savedPreviews;
   final File? previewFile;
+
+  /// Shows the downloads, after the player has closed.
+  final VoidCallback? onDownloads;
   final Api api;
   final FileEntry file;
   final VoidCallback releasePlayback;
@@ -88,7 +92,10 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     _controller,
     widget.sync,
     widget.itemId,
-    onError: (error) => _showError('Could not save the position: $error'),
+    onError: (error) {
+      debugPrint('Could not save the position: $error');
+      _showError('Could not save the position.');
+    },
   );
   late final _gate = StreamGate(streaming: widget.localFile == null, alwaysAllow: widget.settings.allowMetered);
   late final _previews = Previews(
@@ -120,6 +127,9 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
   /// The phone has no network. Elsewhere this is not known.
   bool _offline = false;
 
+  /// Whether the video could be opened at least once.
+  bool _opened = false;
+
   /// Whether playback was wanted before the engine reported the end.
   bool _wasPlaying = false;
 
@@ -143,7 +153,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
-    _subscriptions.addAll([_engine.errorStream.listen(_showError), _engine.stateStream.listen(_onState)]);
+    _subscriptions.addAll([_engine.errorStream.listen(_onEngineError), _engine.stateStream.listen(_onState)]);
     _subscriptions.add(
       _engine.playingStream.listen((playing) {
         _heard |= playing;
@@ -280,6 +290,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
         await _engine.tracksStream.firstWhere((t) => t.isNotEmpty, orElse: () => const []);
       }
       if (outdated()) return;
+      _opened = true;
       // The gain must be there before the first sound. Usually the answer came
       // while the file was opened; a slow one is left for the next time.
       if (_controller.loudness == null) {
@@ -299,7 +310,8 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
       _recorder.start();
       if (resume) await _engine.play();
     } catch (error) {
-      _showError('Could not open the file: $error');
+      debugPrint('Could not open the file: $error');
+      if (!outdated()) _showError('Could not open this video.');
     }
   }
 
@@ -417,6 +429,16 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     }
   }
 
+  /// The engine's messages can contain the address of the media proxy, the id
+  /// of the file or a path.
+  void _onEngineError(String message) {
+    debugPrint('Player: $message');
+    // [_checkConnection] shows it in plain words, unless it was only short.
+    if (_broken) return;
+    final internal = message.contains(widget.file.fileId) || message.contains(RegExp(r'://|127\.0\.0\.1|[/\\]\w'));
+    _showError(internal ? 'This video could not be loaded.' : message);
+  }
+
   void _showError(String message) {
     // Without a connection the engine reports errors that the user expects.
     if (!mounted || _blocked != null) return;
@@ -528,7 +550,19 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
                 child: _Osd(engine: _engine, message: _osd!),
               ),
             if (_blocked case final blocked? when blocked.lost && _gate.allowed)
-              ConnectionLostPanel(small: _inPip, onRetry: _unblock)
+              ConnectionLostPanel(
+                small: _inPip,
+                opened: _opened,
+                offline: _offline,
+                onRetry: _unblock,
+                onDownloads: switch (widget.onDownloads) {
+                  final show? when !_opened => () {
+                    Navigator.of(context).pop();
+                    show();
+                  },
+                  _ => null,
+                },
+              )
             else if (_blocked != null)
               MeteredNetworkPanel(
                 small: _inPip,
@@ -589,13 +623,32 @@ class MeteredNetworkPanel extends StatelessWidget {
 
 /// Covers the player while a stream has no connection.
 class ConnectionLostPanel extends StatelessWidget {
-  const ConnectionLostPanel({super.key, required this.small, required this.onRetry});
+  const ConnectionLostPanel({
+    super.key,
+    required this.small,
+    required this.opened,
+    required this.offline,
+    required this.onRetry,
+    this.onDownloads,
+  });
 
   final bool small;
+
+  /// Whether the video was open before.
+  final bool opened;
+
+  /// Whether the phone has no network at all.
+  final bool offline;
   final VoidCallback onRetry;
+  final VoidCallback? onDownloads;
 
   @override
   Widget build(BuildContext context) {
+    final (title, text) = opened
+        ? ('No connection', 'Your place is saved. The video goes on when the connection is back.')
+        : offline
+        ? ("This video isn't downloaded", 'Connect to the internet to watch it.')
+        : ('No connection to the server', "This video isn't downloaded, and the server does not answer.");
     return Material(
       color: Colors.black87,
       child: Center(
@@ -606,14 +659,12 @@ class ConnectionLostPanel extends StatelessWidget {
                 child: Column(
                   mainAxisSize: MainAxisSize.min,
                   children: [
-                    Text('No connection', style: Theme.of(context).textTheme.titleLarge),
+                    Text(title, style: Theme.of(context).textTheme.titleLarge, textAlign: TextAlign.center),
                     const SizedBox(height: 8),
-                    const Text(
-                      'Your place is saved. The video goes on when the connection is back.',
-                      textAlign: TextAlign.center,
-                    ),
+                    Text(text, textAlign: TextAlign.center),
                     const SizedBox(height: 16),
                     FilledButton(onPressed: onRetry, child: const Text('Try again')),
+                    if (onDownloads != null) TextButton(onPressed: onDownloads, child: const Text('Downloads')),
                     TextButton(onPressed: () => Navigator.of(context).maybePop(), child: const Text('Back')),
                   ],
                 ),
