@@ -256,7 +256,7 @@ void main() {
     });
   });
 
-  test('a retried refresh within the grace period gets the same new token', () async {
+  test('a retried refresh gets the same new token', () async {
     final api = await login();
     final spent = store.session!.refreshToken;
     server.expireAccessTokens();
@@ -267,6 +267,22 @@ void main() {
     final retried = (await Api.restore(store))!;
     expect((await retried.roots()).length, 1);
     expect(store.session!.refreshToken, rotated);
+  });
+
+  test('two windows that share a session do not sign each other out', () async {
+    final first = await login();
+    final second = (await Api.restore(store))!;
+    var signedOut = 0;
+    first.onSignedOut = () => signedOut++;
+    // The second window rotates twice, so the token of the first is spent.
+    for (var i = 0; i < 2; i++) {
+      server.expireAccessTokens();
+      await second.roots();
+    }
+    server.expireAccessTokens();
+    expect((await first.roots()).length, 1);
+    expect(signedOut, 0);
+    expect(store.session!.refreshToken, server.validRefresh);
   });
 
   test('tokens only ever travel in headers', () async {

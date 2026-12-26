@@ -351,6 +351,16 @@ test("refresh rotates, the previous token works until the new one is used, and l
     next.refreshToken,
   );
   assert.equal((await refresh(next.refreshToken)).statusCode, 200);
+  // Written for older servers, which do check it.
+  const after = openDatabase(path.join(config.dataDirectory, "vokoma.sqlite"));
+  try {
+    const row = after
+      .prepare("SELECT refresh_expires FROM device WHERE id=?")
+      .get(first.deviceId) as { refresh_expires: number };
+    assert.ok(row.refresh_expires > Date.UTC(9000, 0));
+  } finally {
+    after.close();
+  }
   assert.equal(
     (
       await app.inject({

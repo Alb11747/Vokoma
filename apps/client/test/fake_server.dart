@@ -31,10 +31,9 @@ class FakeServer {
   int logoutCalls = 0;
   int _counter = 0;
 
-  // Like the real server, a retry with the previous refresh token within 60 s
-  // of rotating it gets the same new refresh token (and a new access token).
+  // Like the real server, a retry with the previous refresh token gets the same
+  // new refresh token (and a new access token) until that one is used.
   String? _previousRefresh;
-  DateTime _previousRefreshUntil = DateTime(0);
 
   /// Every request: method, full URI, Authorization and Accept-Encoding.
   final requests = <({String method, Uri uri, String? auth, String? acceptEncoding})>[];
@@ -128,11 +127,10 @@ class FakeServer {
       final presented = body['refreshToken'];
       if (presented == validRefresh && presented != null) {
         _previousRefresh = presented as String;
-        _previousRefreshUntil = DateTime.now().add(const Duration(seconds: 60));
         return _json(res, 200, _grant());
       }
-      // validRefresh is null once the device is revoked, which ends the grace.
-      if (presented == _previousRefresh && validRefresh != null && DateTime.now().isBefore(_previousRefreshUntil)) {
+      // validRefresh is null once the device is revoked, which ends both.
+      if (presented == _previousRefresh && validRefresh != null) {
         return _json(res, 200, _grant(refresh: validRefresh));
       }
       return _error(res, 401, 'invalid_token');
