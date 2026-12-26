@@ -5,6 +5,7 @@ import 'dart:math';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:media_kit/generated/libmpv/bindings.dart' show mpv_error;
 import 'package:media_kit/media_kit.dart';
 import 'package:media_kit_video/media_kit_video.dart';
 import 'package:path_provider/path_provider.dart';
@@ -44,7 +45,10 @@ class MpvEngine implements PlayerEngine {
       _native.mpv,
       _native.ctx,
       onError: (property) => _emit(_errorController, 'The player did not accept a setting ($property).'),
-      onSeeking: (seeking) => _emit(_seekingController, _seeking = seeking),
+      onSeeking: (seeking) {
+        _emit(_seekingController, _seeking = seeking);
+        if (!seeking) _restoreOutput();
+      },
       onFailed: _onFailed,
     );
     // media_kit's own track list lacks the forced mark and is emptied when a
@@ -78,9 +82,10 @@ class MpvEngine implements PlayerEngine {
   /// is waited for to the end; see [runUntilFrameShown].
   static const stepTimeout = Duration(seconds: 3);
 
-  /// The same for [seekAndSettle]. Short, because a keyframe seek that lands
-  /// on the frame already shown may give no sign at all.
-  static const settleTimeout = Duration(milliseconds: 500);
+  /// How long a seek may show no sign before mpv is asked whether it skipped
+  /// it, as it does in a stream that cannot seek. mpv holds a seek back for at
+  /// most 0.3 s (`execute_queued_seek`).
+  static const askAfter = Duration(milliseconds: 500);
 
   late final Player _player;
   late final VideoController _video;
@@ -131,7 +136,7 @@ class MpvEngine implements PlayerEngine {
   Future<int?>? _effect;
 
   /// mpv's sound output, empty while none is open. Observed with [_effect].
-  String _output = '';
+  String _audioOutput = '';
   ({double gain, bool night}) _loudness = (gain: 0, night: false);
 
   /// The last call of [open]. mpv can report the failure of a file when the
@@ -140,11 +145,66 @@ class MpvEngine implements PlayerEngine {
   int _openings = 0;
   late Uri _uri;
   int? _entry;
-  final _failedEntries = <int>{};
+  final _failedEntries = <int, int>{};
 
-  void _onFailed(int entry) {
-    _failedEntries.add(entry);
-    if (entry == _entry) _emit(_failedController, _uri);
+  /// Opens the file of the last [open] again.
+  late Future<void> Function({required bool play}) _load;
+
+  void _onFailed(int entry, int error) {
+    _failedEntries[entry] = error;
+    if (entry == _entry) _reportFailure(error);
+  }
+
+  /// mpv gives a file up if the video output does not work while it is being
+  /// loaded. The first file does not notice, because media_kit sets the output
+  /// later; every other one would fail, as on an emulator without OpenGL. So it
+  /// is loaded like the first one: without an output, which is set after that.
+  /// If it fails then, mpv goes on with the sound alone. The error code differs
+  /// between versions of mpv, so this is tried for every file that could be
+  /// read.
+  void _reportFailure(int error) {
+    final unreadable = const [mpv_error.MPV_ERROR_LOADING_FAILED, mpv_error.MPV_ERROR_UNKNOWN_FORMAT].contains(error);
+    if (unreadable || _triedWithoutOutput) return _emit(_failedController, _uri);
+    _triedWithoutOutput = true;
+    unawaited(_loadWithoutOutput());
+  }
+
+  bool _triedWithoutOutput = false;
+
+  /// mpv's `vo` while a file is loaded without one.
+  String? _output;
+
+  Future<void> _loadWithoutOutput() async {
+    final replaced = _replaced();
+    try {
+      final output = await _get('vo');
+      if (replaced()) return;
+      _output = output;
+      await _set('vo', 'null');
+      if (replaced()) return;
+      await _load(play: _player.state.playing);
+      await _findEntry();
+    } on StateError {
+      // The engine was closed.
+    }
+  }
+
+  /// Once the first frame is there, or the file has failed for good.
+  void _restoreOutput() {
+    final output = _output;
+    if (output == null || _disposed) return;
+    _output = null;
+    unawaited(_set('vo', output));
+  }
+
+  /// Learns the number of the file that was just loaded.
+  Future<void> _findEntry() async {
+    final replaced = _replaced();
+    _entry = null;
+    final entry = int.tryParse(await _get('playlist/0/id'));
+    if (replaced()) return;
+    _entry = entry;
+    if (_failedEntries[entry] case final error?) _reportFailure(error);
   }
 
   @override
@@ -155,10 +215,11 @@ class MpvEngine implements PlayerEngine {
     bool play = true,
     Duration start = Duration.zero,
   }) async {
-    final opening = ++_openings;
+    _openings++;
     _uri = uri;
     _entry = null;
     _failedEntries.clear();
+    _triedWithoutOutput = false;
     final name = fileName ?? uri.path;
     _isMpegTs = isMpegTs(name);
     _demuxerSeekOffset = hrSeekDemuxerOffsetFor(name);
@@ -179,8 +240,8 @@ class MpvEngine implements PlayerEngine {
     _emit(_tracksController, _tracks = const []);
     _emit(_chaptersController, _chapters = const []);
     _emit(_positionController, _position = Duration.zero);
-    // media_kit passes httpHeaders to mpv's `http-header-fields` option.
-    await _player.open(
+    _load = ({required play}) => _player.open(
+      // media_kit passes httpHeaders to mpv's `http-header-fields` option.
       Media(
         uri.scheme == 'file' ? uri.toFilePath() : uri.toString(),
         httpHeaders: httpHeaders,
@@ -188,12 +249,10 @@ class MpvEngine implements PlayerEngine {
       ),
       play: play,
     );
+    await _load(play: play);
     _opened = true;
     _emitState();
-    final entry = int.tryParse(await _get('playlist/0/id'));
-    if (opening != _openings) return;
-    _entry = entry;
-    if (_failedEntries.contains(entry)) _emit(_failedController, uri);
+    await _findEntry();
   }
 
   /// Android has no font lookup that libass can use, so subtitles without
@@ -211,11 +270,47 @@ class MpvEngine implements PlayerEngine {
   /// Leaves the end of the file. Only media_kit's own seek clears its
   /// "completed" flag. While that is set, playing would reload the file, and
   /// a seek of ours would be undone by it.
-  Future<void> _seekFromEnd(Duration position) => _player.seek(position < Duration.zero ? Duration.zero : position);
+  Future<void> _seekFromEnd(Duration position) {
+    _leavingEnd = true;
+    return _player.seek(position < Duration.zero ? Duration.zero : position).whenComplete(() => _leavingEnd = false);
+  }
+
+  /// Whether a [_seekFromEnd] is on its way, so that the flag is about to go.
+  bool _leavingEnd = false;
+
+  /// Play at the end starts from the beginning, unless a seek is leaving the
+  /// end already. It waits only until mpv has the seek, not for its data, or a
+  /// stalled one would block it. The seek still takes its turn, so that the
+  /// next command does not take its events for its own.
+  Future<void> _restartFromEnd() async {
+    if (!_player.state.completed || _leavingEnd) return;
+    final sent = _seekFromEnd(Duration.zero);
+    _inTurn(() => _untilShown(FrameCommand.seek, () => sent.then((_) => true))).ignore();
+    await sent;
+  }
+
+  /// The end of the newest command in [_inTurn].
+  Future<void> _lastTurn = Future.value();
+
+  /// Runs seeks and frame steps one after the other, so that every event of
+  /// mpv belongs to the only one that is running. Those that still wait when
+  /// another file is opened end with false and are not sent.
+  Future<bool> _inTurn(Future<bool> Function() run) {
+    final replaced = _replaced();
+    final turn = _lastTurn.then<bool>((_) => replaced() ? false : run());
+    _lastTurn = turn.then((_) {}, onError: (_) {});
+    return turn;
+  }
+
+  /// Tells from now on whether another file was opened or the engine closed.
+  bool Function() _replaced() {
+    final opening = _openings;
+    return () => _disposed || opening != _openings;
+  }
 
   @override
   Future<void> play() async {
-    if (_player.state.completed) await _seekFromEnd(Duration.zero);
+    await _restartFromEnd();
     await _player.play();
   }
 
@@ -224,19 +319,23 @@ class MpvEngine implements PlayerEngine {
 
   @override
   Future<void> playOrPause() async {
-    if (_player.state.completed) await _seekFromEnd(Duration.zero);
+    await _restartFromEnd();
     await _player.playOrPause();
   }
 
   @override
   Future<void> seekAndSettle(Duration position, {SeekMode mode = SeekMode.responsive}) async {
-    await _untilShown(
-      FrameCommand.seek,
-      () => _player.state.completed
-          ? _seekFromEnd(position)
-          : _native.command(seekCommand(position, relative: false, mode: _resolve(mode))),
-      noSignTimeout: settleTimeout,
-    );
+    await _inTurn(() async {
+      final shown = await _untilShown(
+        FrameCommand.seek,
+        () => _player.state.completed
+            ? _seekFromEnd(position).then((_) => true)
+            : _command(seekCommand(position, relative: false, mode: _resolve(mode))),
+      );
+      // mpv may have told only the target so far.
+      if (shown) _emit(_positionController, _position = await currentPosition());
+      return shown;
+    });
   }
 
   SeekMode _resolve(SeekMode mode) {
@@ -252,13 +351,15 @@ class MpvEngine implements PlayerEngine {
   }
 
   @override
-  Future<bool> stepForward() => _step('frame-step', backward: false);
+  Future<bool> stepForward() => _inTurn(() => _step('frame-step', backward: false));
 
   /// Seek-based back step: mpv seeks to the previous keyframe and decodes up
   /// to the frame before. Exact in every benchmark run; reverse playback
   /// mode is deliberately not used (docs/ARCHITECTURE.md, section 3).
   @override
-  Future<bool> stepBackward() async {
+  Future<bool> stepBackward() => _inTurn(_stepBackwardAlsoFromEnd);
+
+  Future<bool> _stepBackwardAlsoFromEnd() async {
     final ended = _player.state.completed;
     final shown = await _stepBackward();
     if (ended && shown) {
@@ -275,36 +376,43 @@ class MpvEngine implements PlayerEngine {
     // On the phone offset 0 was usually faster and more exact than the 3 s
     // that Windows needs, but it can get stuck on a keyframe.
     if (!Platform.isAndroid || !_isMpegTs || _offsetOverridden) return step();
+    // A file that is opened meanwhile brings its own offset.
+    final replaced = _replaced();
     return stepBackWithRetry(
-      step: step,
+      step: () async => !replaced() && await step(),
       position: currentPosition,
-      setOffset: (offset) => _set('hr-seek-demuxer-offset', offset),
+      setOffset: (offset) async => replaced() ? null : _set('hr-seek-demuxer-offset', offset),
       normalOffset: _demuxerSeekOffset,
     );
   }
 
   Future<bool> _step(String command, {required bool backward}) =>
-      _untilShown(backward ? FrameCommand.backward : FrameCommand.forward, () => _native.command([command]));
+      _untilShown(backward ? FrameCommand.backward : FrameCommand.forward, () async {
+        await _command([command]);
+        return true;
+      });
+
+  Future<bool> _command(List<String> args) async => (await _client).command(args);
 
   /// Benchmark only; expects the engine paused (see [runUntilFrameShown]).
   @override
-  Future<bool> seekAndWait(Duration time, {required bool relative, SeekMode mode = SeekMode.exact}) async =>
-      _untilShown(
-        FrameCommand.seek,
-        () => _native.command(seekCommand(time, relative: relative, mode: _resolve(mode))),
-      );
+  Future<bool> seekAndWait(Duration time, {required bool relative, SeekMode mode = SeekMode.exact}) async => _inTurn(
+    () => _untilShown(FrameCommand.seek, () => _command(seekCommand(time, relative: relative, mode: _resolve(mode)))),
+  );
 
-  Future<bool> _untilShown(FrameCommand kind, Future<void> Function() send, {Duration? noSignTimeout}) =>
-      runUntilFrameShown(
-        kind: kind,
-        send: send,
-        positions: positionStream,
-        position: () => _position,
-        seeking: _seekingController.stream,
-        isSeeking: () => _seeking,
-        timeout: stepTimeout,
-        noSignTimeout: noSignTimeout,
-      );
+  /// Only for [_inTurn].
+  Future<bool> _untilShown(FrameCommand kind, Future<bool> Function() send) => runUntilFrameShown(
+    kind: kind,
+    send: send,
+    replaced: _replaced(),
+    askSeeking: () async => await _get('seeking') == 'yes',
+    askAfter: askAfter,
+    positions: positionStream,
+    position: () => _position,
+    seeking: _seekingController.stream,
+    isSeeking: () => _seeking,
+    timeout: stepTimeout,
+  );
 
   @override
   Future<Duration> currentPosition() async {
@@ -366,7 +474,7 @@ class MpvEngine implements PlayerEngine {
         await _set('ao', 'audiotrack,opensles');
         // Once the output is open, or when it changes, it can be another one.
         (await _client).observe('current-ao', (value) {
-          _output = value ?? '';
+          _audioOutput = value ?? '';
           if (value != null) unawaited(_applyLoudness());
         });
       }
@@ -392,7 +500,7 @@ class MpvEngine implements PlayerEngine {
     final session = await _effect;
     if (_disposed) return;
     // mpv falls back to `opensles` by itself, which the effect cannot reach.
-    var effective = session != null && ['', 'audiotrack'].contains(_output);
+    var effective = session != null && ['', 'audiotrack'].contains(_audioOutput);
     if (effective) {
       effective = (await _effects.invokeMethod<bool>('set', {'session': session, 'gain': gain, 'night': night}))!;
     }
@@ -658,30 +766,39 @@ enum FrameCommand { forward, backward, seek }
 ///   into it.
 /// - A back step or seek is done on a `seeking` true-to-false transition
 ///   whose true arrived after [send] was called.
-///   Closing the file also ends a seek.
+///   Closing the file also ends a seek, and [replaced] anything.
 /// - A step is also done when the position, re-read on every position event
 ///   and whenever `seeking` clears, has moved outside a seek: for a back step
 ///   it must be earlier than the start, so playback still ticking forward
 ///   cannot complete it. That says nothing about a [FrameCommand.seek]: the
 ///   move can be the late one of the seek before it.
-/// [noSignTimeout] replaces [timeout] for the wait after sending.
-/// After that timeout without completion the command counts as having moved
-/// nothing (first or last frame, or a stuck step) and completes false,
-/// unless mpv is still seeking; then the end of that seek decides, so the
-/// next command is not sent into it.
+/// - After [timeout] a step without completion counts as having moved nothing
+///   (first or last frame, or a stuck step) and completes false, unless mpv is
+///   still seeking; then the end of that seek decides, so the next command is
+///   not sent into it.
+/// - A seek that shows no sign for [askAfter] may have been skipped, or mpv is
+///   busy and has not come to it. [askSeeking] tells, because mpv answers from
+///   the loop that also starts seeks. One answer is not enough: mpv answers all
+///   questions that came during a long command before it looks at the seek. A
+///   second question, sent after the first answer, comes after that. While
+///   another seek runs, mpv may hold this one back; it asks again after that.
+/// [send] completes false if the command was refused.
 @visibleForTesting
 Future<bool> runUntilFrameShown({
   required FrameCommand kind,
-  required Future<void> Function() send,
+  required Future<bool> Function() send,
+  required bool Function() replaced,
+  required Future<bool> Function() askSeeking,
+  required Duration askAfter,
   required Stream<Duration> positions,
   required Duration Function() position,
   required Stream<bool> seeking,
   required bool Function() isSeeking,
   required Duration timeout,
-  Duration? noSignTimeout,
 }) async {
   if (isSeeking()) {
     await Future.any([seeking.firstWhere((s) => !s, orElse: () => false), Future<void>.delayed(timeout)]);
+    if (replaced()) return false;
   }
   final from = position();
   final done = Completer<bool>();
@@ -702,14 +819,37 @@ Future<bool> runUntilFrameShown({
     if (!done.isCompleted) done.complete(signalled);
   }
 
+  var asking = false;
+  var askAgain = false;
+  Future<void> ask() async {
+    askAgain = true;
+    if (asking) return;
+    asking = true;
+    try {
+      while (askAgain && !sawSeek && !done.isCompleted) {
+        askAgain = false;
+        if (await askSeeking() || await askSeeking()) continue;
+        // Events that came before the answer are still being delivered.
+        await Future<void>.delayed(Duration.zero);
+        if (!sawSeek) finish(false);
+      }
+    } on StateError {
+      finish(false); // The engine was closed.
+    } finally {
+      asking = false;
+    }
+  }
+
   final subscriptions = [
     seeking.listen((s) {
-      if (s) {
+      if (replaced()) {
+        finish(false);
+      } else if (s) {
         sawSeek = true;
       } else if ((sawSeek && kind != FrameCommand.forward) || moved()) {
         finish(true);
       } else if (timedOut) {
-        finish(false);
+        kind == FrameCommand.seek ? unawaited(ask()) : finish(false);
       }
       // The engine was disposed: no frame will come.
     }, onDone: () => finish(false)),
@@ -727,15 +867,19 @@ Future<bool> runUntilFrameShown({
   }
 
   try {
-    await send();
+    if (!await send()) finish(false);
   } catch (_) {
     cleanUp();
     rethrow;
   }
   // From here on: a busy mpv takes the command late.
-  timer = Timer(noSignTimeout ?? timeout, () {
+  timer = Timer(kind == FrameCommand.seek ? askAfter : timeout, () {
     timedOut = true;
-    if (!isSeeking()) finish(false);
+    if (kind == FrameCommand.seek) {
+      unawaited(ask());
+    } else if (!isSeeking()) {
+      finish(false);
+    }
   });
   return done.future.whenComplete(cleanUp);
 }

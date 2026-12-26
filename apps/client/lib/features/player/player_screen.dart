@@ -178,9 +178,14 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     );
     _subscriptions.add(
       _engine.failedStream.listen((uri) {
-        if (uri == _uri) _block(_broken ? _Hold.lost : _Hold.failed);
+        // A stream that has played before is not damaged.
+        if (uri == _uri) _block(_broken || _opened && widget.localFile == null ? _Hold.lost : _Hold.failed);
       }),
     );
+    // While the finger moves, [_checkConnection] waits, too.
+    _controller.onSeekMissed = () {
+      if (_broken && _blocked == null && !_controller.scrubbing) _block(_Hold.lost);
+    };
     if (widget.localFile == null) {
       _watchTimer = Timer.periodic(ConnectionWatch.interval, (_) => _checkConnection());
       _retryTimer = Timer.periodic(_retryEvery, (_) => _reopenWhenBack());

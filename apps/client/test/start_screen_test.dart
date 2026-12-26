@@ -477,6 +477,30 @@ void main() {
       });
     }
 
+    testWidgets('and gone, keeps the target of a seek that ended where it began', (tester) async {
+      final engine = await stream(tester);
+      engine
+        ..position = const Duration(minutes: 7)
+        ..positions.add(const Duration(minutes: 7));
+      phone(tester).onNetwork(null);
+      for (var i = 0; i < 6; i++) {
+        phone(tester).onSeekRequested(forward: true);
+      }
+      engine.finishSeek();
+      await tester.pump();
+      expect(panel, findsNothing, reason: 'the newest seek is on its way');
+      engine.finishSeek();
+      await tester.pump();
+      await tester.pump();
+      expect(find.text('No connection'), findsOneWidget);
+      expect(saved(), 480000);
+      phone(tester).onNetwork(true);
+      await io(tester);
+      expect(engine.calls.lastWhere((c) => c.startsWith('open')), 'open Episode i1.mkv 480');
+      await leave(tester);
+      await io(tester);
+    });
+
     testWidgets('and back as mobile data, asks before anything is streamed', (tester) async {
       final engine = await loseWhileSeeking(tester);
       answers['/api/files/f-i1'] = () => <String, Object?>{};
@@ -630,14 +654,16 @@ void main() {
       }
       expect((opened(), panel.evaluate().length), (1, 0));
 
-      // The same without a network is a lost connection.
+      // A video that has played is not damaged: that is a lost connection, and
+      // the player goes on by itself.
       engines.single.opens = true;
       await tester.tap(find.text('Try again'));
       await io(tester);
-      phone(tester).onNetwork(null);
+      expect(opened(), 2);
       engines.single.failures.add(engines.single.uri!);
-      await tester.pump();
-      expect(find.text('No connection'), findsOneWidget);
+      await io(tester);
+      expect((opened(), panel.evaluate().length, engines.single.playing), (3, 0, true));
+      expect(find.text("This video can't be played"), findsNothing);
       await leave(tester);
       await io(tester);
     });

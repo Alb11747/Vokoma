@@ -54,8 +54,9 @@ class MpvClient {
   final void Function(bool seeking) onSeeking;
 
   /// A file could not be loaded or has nothing that can be played. [entry] is
-  /// its `playlist/N/id`; it need not be the file that is open now.
-  final void Function(int entry) onFailed;
+  /// its `playlist/N/id`; it need not be the file that is open now. [error] is
+  /// one of `mpv_error`.
+  final void Function(int entry, int error) onFailed;
 
   NativeCallable<Void Function(Pointer<Void>)>? _wakeup;
   Timer? _timer;
@@ -90,6 +91,25 @@ class MpvClient {
       (id, name) => _mpv.mpv_get_property_async(_handle, id, name, mpv_format.MPV_FORMAT_STRING),
     );
     return reply.value ?? '';
+  }
+
+  /// Runs a command. False if mpv refuses it; some, like `seek`, are only
+  /// queued by then.
+  Future<bool> command(List<String> args) async {
+    final texts = [for (final arg in args) arg.toNativeUtf8()];
+    final list = calloc<Pointer<Utf8>>(texts.length + 1);
+    for (final (i, text) in texts.indexed) {
+      list[i] = text;
+    }
+    try {
+      // mpv copies the arguments before the call returns.
+      final reply = await _request(args.first, (id, _) => _mpv.mpv_command_async(_handle, id, list.cast()));
+      if (reply.error < 0) debugPrint('mpv did not run ${args.first}: ${_describe(reply.error)}');
+      return reply.error >= 0;
+    } finally {
+      texts.forEach(calloc.free);
+      calloc.free(list);
+    }
   }
 
   /// Calls [listener] with the value now and after every change; null means
@@ -148,8 +168,10 @@ class MpvClient {
     if (_closing) throw StateError('The player is closed');
   }
 
+  String _describe(int error) => _mpv.mpv_error_string(error).cast<Utf8>().toDartString();
+
   void _fail(String property, int error) {
-    debugPrint('mpv did not take $property: ${_mpv.mpv_error_string(error).cast<Utf8>().toDartString()}');
+    debugPrint('mpv did not take $property: ${_describe(error)}');
     onError(property);
   }
 
@@ -165,12 +187,14 @@ class MpvClient {
         case mpv_event_id.MPV_EVENT_PLAYBACK_RESTART:
           scheduleMicrotask(() => onSeeking(false));
         case mpv_event_id.MPV_EVENT_END_FILE:
-          final mpv_event_end_file(:reason, playlist_entry_id: entry) = event.data.cast<mpv_event_end_file>().ref;
+          final mpv_event_end_file(:reason, :error, playlist_entry_id: entry) = event.data
+              .cast<mpv_event_end_file>()
+              .ref;
           scheduleMicrotask(() {
             onSeeking(false);
-            if (reason == mpv_end_file_reason.MPV_END_FILE_REASON_ERROR) onFailed(entry);
+            if (reason == mpv_end_file_reason.MPV_END_FILE_REASON_ERROR) onFailed(entry, error);
           });
-        case mpv_event_id.MPV_EVENT_SET_PROPERTY_REPLY:
+        case mpv_event_id.MPV_EVENT_SET_PROPERTY_REPLY || mpv_event_id.MPV_EVENT_COMMAND_REPLY:
           _requests.remove(id)?.complete((error: event.error, value: null));
         case mpv_event_id.MPV_EVENT_GET_PROPERTY_REPLY:
           final value = event.error < 0 ? null : _string(event.data.cast<mpv_event_property>().ref);
