@@ -233,6 +233,21 @@ void main() {
     expect(attempts, 1);
     expect(second.applyError, contains('Velopack could not read'));
   });
+  test('another signature is explained once, in plain words', () async {
+    await manifest();
+    await pending();
+    final service = UpdateService(
+      publicKey: public,
+      platform: 'android',
+      androidCanInstall: () async => true,
+      androidInstall: (_) => throw PlatformException(code: 'install', message: 'Signing certificate mismatch'),
+    );
+    addTearDown(service.dispose);
+    await initialize(service);
+    expect(service.status, 'The update could not be installed.');
+    expect(service.applyError, startsWith('It is signed with another key'));
+    expect('${service.status}${service.applyError}', isNot(contains('Exception')));
+  });
   test('lost Android callback times out and releases the installation lock', () async {
     await manifest();
     await pending();
