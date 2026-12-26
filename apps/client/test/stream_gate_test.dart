@@ -30,6 +30,16 @@ void main() {
     expect(gate.allowed, isFalse);
   });
 
+  test('an answer that comes after the network has changed does not count', () {
+    for (final now in [true, null]) {
+      final gate = StreamGate(streaming: true, alwaysAllow: false, unmetered: false)
+        ..network(now)
+        ..allowOnce()
+        ..network(false);
+      expect(gate.allowed, isFalse, reason: '$now');
+    }
+  });
+
   test('always allow', () {
     expect(StreamGate(streaming: true, alwaysAllow: true, unmetered: false).allowed, isTrue);
   });

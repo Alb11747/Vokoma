@@ -23,5 +23,7 @@ class StreamGate {
     if (value == true) _consent = false;
   }
 
-  void allowOnce() => _consent = true;
+  /// The answer to the question. It counts only while that is still open: the
+  /// button can be pressed when the network has just changed.
+  void allowOnce() => _consent = unmetered == false;
 }

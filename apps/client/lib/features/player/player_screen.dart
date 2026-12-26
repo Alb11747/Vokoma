@@ -23,6 +23,18 @@ import 'touch/touch_player.dart';
 import 'tracks.dart';
 import 'watch_recorder.dart';
 
+/// Why playback is held back.
+enum _Hold {
+  /// The network costs money, and the user has not agreed.
+  metered,
+
+  /// The connection broke. The player goes on by itself.
+  lost,
+
+  /// The engine cannot play the file.
+  failed,
+}
+
 /// Plays one file. Keyboard: the M0 hotkeys. Mouse clicks on the video do
 /// nothing. Touch (Android): see [TouchPlayer].
 class PlayerScreen extends StatefulWidget {
@@ -118,8 +130,8 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
   int _opening = 0;
 
   /// Where and how to go on once the network may be used or is back; null
-  /// unless playback is held back. [lost] means the connection broke.
-  ({Duration position, bool play, String? audio, String? subtitle, bool lost})? _blocked;
+  /// unless playback is held back.
+  ({Duration position, bool play, String? audio, String? subtitle, _Hold why})? _blocked;
 
   /// Set until an opened file has its tracks and plays.
   ({Duration position, bool play})? _pending;
@@ -160,6 +172,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
         if (_engine.state != EngineState.ended) _wasPlaying = playing;
       }),
     );
+    _subscriptions.add(_engine.failedStream.listen((_) => _block(_broken ? _Hold.lost : _Hold.failed)));
     if (widget.localFile == null) {
       _watchTimer = Timer.periodic(ConnectionWatch.interval, (_) => _checkConnection());
       _retryTimer = Timer.periodic(_retryEvery, (_) => _reopenWhenBack());
@@ -194,9 +207,9 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
       _offline = info.unmetered == null;
       setState(() => _pipAvailable = info.pip);
     }
-    final lost = _broken;
-    if (_gate.allowed && !lost) return _open(widget.start, play: widget.play);
-    setState(() => _blocked = (position: widget.start, play: widget.play, audio: null, subtitle: null, lost: lost));
+    if (_gate.allowed && !_broken) return _open(widget.start, play: widget.play);
+    final why = _broken ? _Hold.lost : _Hold.metered;
+    setState(() => _blocked = (position: widget.start, play: widget.play, audio: null, subtitle: null, why: why));
   }
 
   void _saveTracks() {
@@ -210,7 +223,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
   /// on would then start at the beginning and lose the place.
   void _onState(EngineState state) {
     if (state != EngineState.ended || widget.localFile != null || _pending != null) return;
-    if (_engine.duration - _controller.wantedPosition > const Duration(seconds: 10)) _block(lost: true);
+    if (_engine.duration - _controller.position > const Duration(seconds: 10)) _block(_Hold.lost);
   }
 
   /// The engine can also just stop, without an error or the end of the file,
@@ -228,16 +241,19 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
       position: _engine.position,
       broken: _broken,
     );
-    if (stuck) _block(lost: true);
+    if (stuck) _block(_Hold.lost);
   }
 
   /// After a lost connection, goes on by itself once the server answers.
   /// [onNetwork] does the same when Android reports a network.
   Future<void> _reopenWhenBack() async {
-    final blocked = _blocked;
-    if (_retrying || blocked == null || !blocked.lost || _offline || !_gate.allowed || !_visible) return;
+    final opening = _opening;
+    bool mayReopen() =>
+        mounted && opening == _opening && _blocked?.why == _Hold.lost && !_offline && _gate.allowed && _visible;
+    if (_retrying || !mayReopen()) return;
+    final position = _blocked!.position;
     final last = _reopenedAt;
-    if (last != null && (blocked.position - last).abs() < const Duration(seconds: 10)) return;
+    if (last != null && (position - last).abs() < const Duration(seconds: 10)) return;
     _retrying = true;
     try {
       await widget.api.readMetadata(widget.file.fileId).timeout(const Duration(seconds: 10));
@@ -249,8 +265,8 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     } finally {
       _retrying = false;
     }
-    if (!mounted || !identical(_blocked, blocked) || _offline || !_gate.allowed || !_visible) return;
-    _reopenedAt = blocked.position;
+    if (!mayReopen()) return;
+    _reopenedAt = position;
     _unblock();
   }
 
@@ -284,8 +300,8 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
       final name = widget.localFile?.pathSegments.last ?? widget.file.name;
       await _engine.open(uri, httpHeaders: headers, fileName: name, play: false, start: position);
       _controller.opened(position);
-      // Never completes for a file that cannot be opened. The engine reports
-      // that error, and the wait ends with the engine.
+      // Goes on with the next file, or ends with the engine, if this one
+      // cannot be opened; then `failedStream` or [_checkConnection] says it.
       if (_engine.tracks.isEmpty) {
         await _engine.tracksStream.firstWhere((t) => t.isNotEmpty, orElse: () => const []);
       }
@@ -323,23 +339,21 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
         _ => true,
       };
 
-  /// The phone moved to a metered network. Closing the proxy is what stops
+  /// Stops playback until [_unblock]. Closing the proxy is what stops
   /// the reading: a paused engine would keep filling its buffer. The file is
   /// opened again afterwards, because the engine treats the lost connection as
   /// the end of the file.
-  ///
-  /// With [lost] the connection broke, and [_reopenWhenBack] waits for it.
-  void _block({bool lost = false}) {
+  void _block(_Hold why) {
     if (_blocked != null) return;
     final pending = _pending;
-    final position = pending?.position ?? _controller.wantedPosition;
+    final position = pending?.position ?? _controller.position;
     _recorder
-      ..saveAndSend(at: position)
-      ..stop(at: position);
+      ..saveAndSend()
+      ..stop();
     // For the engine a broken connection can be the end, where it stops by
     // itself. A video that is really over stays stopped.
-    final cutOff = lost && _engine.state == EngineState.ended && _wasPlaying;
-    final playing = _controller.suspend() || cutOff;
+    final cutOff = why == _Hold.lost && _engine.state == EngineState.ended;
+    final playing = _controller.suspend(playing: cutOff ? _wasPlaying : null);
     _opening++;
     _pending = null;
     // An open menu would hide the question.
@@ -352,17 +366,18 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
       () => _blocked = (
         position: position,
         play: pending?.play ?? playing,
-        lost: lost,
+        why: why,
         audio: selected(_engine.tracks, TrackKind.audio)?.id,
         subtitle: selected(_engine.tracks, TrackKind.subtitle)?.id,
       ),
     );
-    if (lost) unawaited(_reopenWhenBack());
+    if (why == _Hold.lost) unawaited(_reopenWhenBack());
   }
 
   void _unblock({bool play = true}) {
     final from = _blocked;
-    if (from == null) return;
+    // The network can have changed since the button was shown.
+    if (from == null || !_gate.allowed) return;
     setState(() => _blocked = null);
     _watch.reset();
     unawaited(_open(from.position, play: from.play && play, audio: from.audio, subtitle: from.subtitle));
@@ -371,7 +386,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
   Future<void> _reportPlayback() async {
     final granted = await _host!.setPlayback(playing: _engine.playing, video: _engine.videoSize);
     if (!granted && mounted) {
-      await _engine.pause();
+      onPauseRequested();
       _showError('Another app is using the sound, for example a call.');
     }
   }
@@ -380,8 +395,11 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
 
   @override
   void onPauseRequested() {
-    if (_pending case final pending?) _pending = (position: pending.position, play: false);
-    unawaited(_engine.pause());
+    if (_pending case final p?) _pending = (position: p.position, play: false);
+    if (_blocked case final b?) {
+      _blocked = (position: b.position, play: false, audio: b.audio, subtitle: b.subtitle, why: b.why);
+    }
+    unawaited(_controller.pause());
   }
 
   @override
@@ -408,9 +426,10 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     final back = unmetered == true ? _gate.unmetered != true : _offline && unmetered != null;
     _offline = unmetered == null;
     setState(() => _gate.network(unmetered)); // It decides which panel is shown.
+    _previews.networkChanged();
     if (!_gate.allowed) {
-      _block();
-    } else if (back && _visible) {
+      _block(_Hold.metered);
+    } else if (back && _visible && _blocked?.why != _Hold.failed) {
       _unblock();
     }
   }
@@ -421,7 +440,9 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     if (state == AppLifecycleState.hidden || state == AppLifecycleState.detached) _recorder.saveAndSend();
     // Wi-Fi may have come back while the app was away. It was left on
     // purpose, so the video waits for the user.
-    if (state == AppLifecycleState.resumed && _gate.unmetered == true) _unblock(play: false);
+    if (state == AppLifecycleState.resumed && _gate.unmetered == true && _blocked?.why != _Hold.failed) {
+      _unblock(play: false);
+    }
   }
 
   Future<void> _enterPip() async {
@@ -461,12 +482,10 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     _previews.dispose();
     _recorder.dispose();
     _controller.dispose();
-    unawaited(
-      _engine.dispose().whenComplete(() async {
-        await _proxy?.close();
-        widget.releasePlayback();
-      }),
-    );
+    // The engine can wait for data that never comes, for example after a change
+    // of the subtitles. Without the proxy that wait ends.
+    if (_proxy case final proxy?) unawaited(proxy.close());
+    unawaited(_engine.dispose().whenComplete(widget.releasePlayback));
     super.dispose();
   }
 
@@ -550,7 +569,22 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
                 top: 16,
                 child: _Osd(engine: _engine, message: _osd!),
               ),
-            if (_blocked case final blocked? when blocked.lost && _gate.allowed)
+            if (_blocked != null && !_gate.allowed)
+              MeteredNetworkPanel(
+                small: _inPip,
+                onAllowOnce: () {
+                  _gate.allowOnce();
+                  _unblock();
+                },
+                onAlwaysAllow: () {
+                  _gate.alwaysAllow = true;
+                  unawaited(widget.settings.setAllowMetered(true));
+                  _unblock();
+                },
+              )
+            else if (_blocked?.why == _Hold.failed)
+              CannotPlayPanel(small: _inPip, onRetry: _unblock)
+            else if (_blocked != null)
               ConnectionLostPanel(
                 small: _inPip,
                 opened: _opened,
@@ -562,19 +596,6 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
                     show();
                   },
                   _ => null,
-                },
-              )
-            else if (_blocked != null)
-              MeteredNetworkPanel(
-                small: _inPip,
-                onAllowOnce: () {
-                  _gate.allowOnce();
-                  _unblock();
-                },
-                onAlwaysAllow: () {
-                  _gate.alwaysAllow = true;
-                  unawaited(widget.settings.setAllowMetered(true));
-                  _unblock();
                 },
               ),
           ],
@@ -595,30 +616,14 @@ class MeteredNetworkPanel extends StatelessWidget {
   final VoidCallback onAlwaysAllow;
 
   @override
-  Widget build(BuildContext context) => Material(
-    color: Colors.black87,
-    child: Center(
-      child: small
-          ? const Text('Paused: no Wi-Fi')
-          : SingleChildScrollView(
-              padding: const EdgeInsets.all(24),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Text('Stream on mobile data?', style: Theme.of(context).textTheme.titleLarge),
-                  const SizedBox(height: 8),
-                  const Text(
-                    'This video is not saved on the phone, and the network is metered.',
-                    textAlign: TextAlign.center,
-                  ),
-                  const SizedBox(height: 16),
-                  FilledButton(onPressed: onAllowOnce, child: const Text('Stream this time')),
-                  TextButton(onPressed: onAlwaysAllow, child: const Text('Always allow')),
-                  TextButton(onPressed: () => Navigator.of(context).maybePop(), child: const Text('Back')),
-                ],
-              ),
-            ),
-    ),
+  Widget build(BuildContext context) => _Panel(
+    small: small ? 'Paused: no Wi-Fi' : null,
+    title: 'Stream on mobile data?',
+    text: 'This video is not saved on the phone, and the network is metered.',
+    buttons: [
+      FilledButton(onPressed: onAllowOnce, child: const Text('Stream this time')),
+      TextButton(onPressed: onAlwaysAllow, child: const Text('Always allow')),
+    ],
   );
 }
 
@@ -650,29 +655,66 @@ class ConnectionLostPanel extends StatelessWidget {
         : offline
         ? ("This video isn't downloaded", 'Connect to the internet to watch it.')
         : ('No connection to the server', "This video isn't downloaded, and the server does not answer.");
-    return Material(
-      color: Colors.black87,
-      child: Center(
-        child: small
-            ? const Text('No connection')
-            : SingleChildScrollView(
-                padding: const EdgeInsets.all(24),
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Text(title, style: Theme.of(context).textTheme.titleLarge, textAlign: TextAlign.center),
-                    const SizedBox(height: 8),
-                    Text(text, textAlign: TextAlign.center),
-                    const SizedBox(height: 16),
-                    FilledButton(onPressed: onRetry, child: const Text('Try again')),
-                    if (onDownloads != null) TextButton(onPressed: onDownloads, child: const Text('Downloads')),
-                    TextButton(onPressed: () => Navigator.of(context).maybePop(), child: const Text('Back')),
-                  ],
-                ),
-              ),
-      ),
+    return _Panel(
+      small: small ? 'No connection' : null,
+      title: title,
+      text: text,
+      buttons: [
+        FilledButton(onPressed: onRetry, child: const Text('Try again')),
+        if (onDownloads != null) TextButton(onPressed: onDownloads, child: const Text('Downloads')),
+      ],
     );
   }
+}
+
+/// Covers the player when the engine cannot play the file.
+class CannotPlayPanel extends StatelessWidget {
+  const CannotPlayPanel({super.key, required this.small, required this.onRetry});
+
+  final bool small;
+  final VoidCallback onRetry;
+
+  @override
+  Widget build(BuildContext context) => _Panel(
+    small: small ? "Can't be played" : null,
+    title: "This video can't be played",
+    text: "The file is damaged, no longer there, or in a format that this device can't play.",
+    buttons: [FilledButton(onPressed: onRetry, child: const Text('Try again'))],
+  );
+}
+
+/// [small] is the text for the picture-in-picture window.
+class _Panel extends StatelessWidget {
+  const _Panel({required this.small, required this.title, required this.text, required this.buttons});
+
+  final String? small;
+  final String title;
+  final String text;
+  final List<Widget> buttons;
+
+  @override
+  Widget build(BuildContext context) => Material(
+    color: Colors.black87,
+    child: Center(
+      child: switch (small) {
+        final text? => Text(text),
+        null => SingleChildScrollView(
+          padding: const EdgeInsets.all(24),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Text(title, style: Theme.of(context).textTheme.titleLarge, textAlign: TextAlign.center),
+              const SizedBox(height: 8),
+              Text(text, textAlign: TextAlign.center),
+              const SizedBox(height: 16),
+              ...buttons,
+              TextButton(onPressed: () => Navigator.of(context).maybePop(), child: const Text('Back')),
+            ],
+          ),
+        ),
+      },
+    ),
+  );
 }
 
 class _Osd extends StatelessWidget {

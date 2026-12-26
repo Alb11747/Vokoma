@@ -15,11 +15,6 @@ class PlayerController {
   PlayerController(this.engine, {TrackPreference? tracks, this.onTracksChosen})
     : trackPreference = tracks ?? TrackPreference() {
     _positions = engine.positionStream.listen((position) {
-      // Only playback moves the position in small steps; a seek can report its
-      // target long before it is there, or without ever getting there.
-      final step = position - (_lastPosition ?? position);
-      if (engine.playing && step > Duration.zero && step < const Duration(seconds: 1)) _unreached = null;
-      _lastPosition = position;
       // A 0 can also be left from before the engine went to the start position.
       if (position > Duration.zero || _openedAt == Duration.zero) _openedAt = null;
     });
@@ -38,8 +33,8 @@ class PlayerController {
   /// passes on the seek bar ([scrubbing]).
   void Function(Duration from, Duration to, {required bool scrubbing})? onSeek;
 
-  /// Where a touch seek is going until it has ended, so the seek bar shows the
-  /// new place at once.
+  /// Where a seek is going until it has ended, so the seek bar shows the new
+  /// place at once. Without a connection it stays.
   final seekTarget = ValueNotifier<Duration?>(null);
 
   /// Loudness of the audio tracks in the order of the file, or null if unknown.
@@ -58,14 +53,6 @@ class PlayerController {
   /// own. On a slow connection that can take long after the tracks are known,
   /// and the engine says 0 until then.
   Duration? _openedAt;
-
-  Duration? _lastPosition;
-
-  /// The target of the last seek, until playback has gone on from it.
-  Duration? _unreached;
-
-  /// Where the user wants to be, also if the connection broke during a seek.
-  Duration get wantedPosition => _unreached ?? position;
 
   Duration _tapBase = Duration.zero;
   Duration _tapTotal = Duration.zero;
@@ -90,11 +77,7 @@ class PlayerController {
         await engine.playOrPause();
         return null;
       case SeekBy(:final offset):
-        final target = _inside(position + offset);
-        onSeek?.call(position, target, scrubbing: false);
-        if (_openedAt != null) _openedAt = target;
-        _unreached = target;
-        await engine.seekBy(offset);
+        touchSeek(position + offset, mode: SeekMode.exact);
         return null;
       case StepFrame(:final forward):
         step(forward: forward, isRepeat: isRepeat);
@@ -164,10 +147,7 @@ class PlayerController {
   Duration get position => seekTarget.value ?? _openedAt ?? engine.position;
 
   /// Call right after the engine opened a file at [start].
-  void opened(Duration start) {
-    _openedAt = start;
-    _unreached = null;
-  }
+  void opened(Duration start) => _openedAt = start;
 
   bool get scrubbing => _scrubResumes != null;
 
@@ -189,7 +169,6 @@ class PlayerController {
     final target = _inside(position);
     onSeek?.call(this.position, target, scrubbing: scrubbing);
     if (_openedAt != null) _openedAt = target;
-    _unreached = target;
     _nextSeek = (position: target, mode: mode);
     seekTarget.value = target;
     _seeking ??= _drainSeeks();
@@ -259,10 +238,17 @@ class PlayerController {
     if (!held.playing) unawaited(engine.pause());
   }
 
+  /// Pauses, also for after a touch that is in progress.
+  Future<void> pause() {
+    if (_held case final held?) _held = (speed: held.speed, playing: false);
+    if (_scrubResumes != null) _scrubResumes = false;
+    return engine.pause();
+  }
+
   /// Ends any touch in progress and pauses. Returns whether the video was
-  /// playing.
-  bool suspend() {
-    final playing = _held?.playing ?? _scrubResumes ?? engine.playing;
+  /// playing; [playing] says it when the engine has stopped by itself.
+  bool suspend({bool? playing}) {
+    playing = _held?.playing ?? _scrubResumes ?? playing ?? engine.playing;
     holdEnd();
     _scrubResumes = null;
     _nextSeek = null;

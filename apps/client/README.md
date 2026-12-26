@@ -60,7 +60,9 @@ checks the secret, adds the current access token (refreshing on 401) and
 streams the server's response back with backpressure. Tokens never reach mpv or
 any URL.
 
-**Calls into mpv.** `MpvEngine` reads, sets and observes mpv's properties only through `MpvClient`, never with media_kit's `setProperty`, `getProperty` or `observeProperty`. Those run on the thread of the user interface and wait until mpv is done. Changing the subtitles of a paused stream then froze the app until their data had arrived, because the libmpv for Android retries without a pause until it has them. That wait still exists, in mpv's own thread: until it is over, mpv does nothing else, but the app stays usable.
+**Calls into mpv.** `MpvEngine` reads, sets and observes mpv's properties only through `MpvClient`, never with media_kit's `setProperty`, `getProperty` or `observeProperty`. Those run on the thread of the user interface and wait until mpv is done. Changing the subtitles of a paused stream then froze the app until their data had arrived, because the libmpv for Android retries without a pause until it has them. That wait still exists, in mpv's own thread: until it is over, mpv does nothing else, but the app stays usable. Closing the media proxy ends it, so the player does that first when the user leaves.
+
+The position and the events of a seek come from this one client, because only on one handle is their order known. mpv names the target as the position at once, long before the frame there is shown, so a seek is over at mpv's `PLAYBACK_RESTART` and not when the position has moved.
 
 **Frame stepping.** `,` uses mpv's seek-based `frame-back-step`, which is exact.
 Each key press steps once; while the key is held, a repeat is taken only when
@@ -72,7 +74,7 @@ recordings) late. `.ts` files get `hr-seek-demuxer-offset=3`, which makes exact
 seeks and back steps land on the right frame; see `hrSeekDemuxerOffsetFor` in
 `lib/engine/mpv_engine.dart` for the measurements. On Android a back step first tries offset 0, which was faster and more exact on the phone, and repeats with 3 if the position did not move back.
 
-**Touch seeks.** `SeekMode.responsive` is a keyframe seek in `.ts` files and in AV1 decoded in software at 1080p, and exact otherwise (`responsiveSeekMode` in the engine says why). `PlayerController.touchSeek` sends one seek at a time and keeps only the newest target while one runs. Playback rests while the finger is on the seek bar.
+**Touch seeks.** `SeekMode.responsive` is a keyframe seek in `.ts` files and in AV1 decoded in software at 1080p, and exact otherwise (`responsiveSeekMode` in the engine says why). `PlayerController.touchSeek`, also used for the arrow keys, sends one seek at a time and keeps only the newest target while one runs. Playback rests while the finger is on the seek bar.
 
 **Touch gestures.** `TouchGestures` works on raw pointer events, because Flutter's recognizers delay a tap until a double-tap is ruled out. The first tap shows the controls at once, and a second one takes that back and seeks.
 
@@ -102,7 +104,7 @@ Positions count from the start of the file as mpv reports it, which is 0 also fo
 
 **Lost connections.** The engine reports a broken connection in one of two ways. A stream that ends more than 10 s early is one. In the other, mpv says nothing: after a seek without a connection it stays at the target, "buffering", and hardly ever asks again, also when the network is back. `ConnectionWatch` notices that. It counts how long the player has waited without a byte from the media proxy and without moving: 3 s if there is no network or the last request failed, else 20 s. A slow connection still brings bytes, so it never counts as lost.
 
-The player then says that there is no connection and closes the proxy. It opens the file again, at the place the user wanted and paused if it was paused, as soon as Android reports a network or the server answers. The second happens only once at the same place, so a file that always gets stuck there is not opened in a loop; "Try again" is always there. On mobile data the question comes first.
+The player then says that there is no connection and closes the proxy. It opens the file again, at the place the user wanted and paused if it was paused, as soon as Android reports a network or the server answers. The second happens only once at the same place, so a file that always gets stuck there is not opened in a loop; "Try again" is always there. On mobile data the question comes first. A file that cannot be loaded or decoded is not a lost connection if the server answered: mpv reports it (`failedStream`), and the player says that it can't be played and does nothing by itself.
 
 **Subtitles on Android.** libass finds no system fonts there, so subtitles without embedded fonts were invisible. The engine links the system's Roboto into a folder of its own for libass. Roboto has no Japanese characters, so Japanese text needs embedded fonts.
 

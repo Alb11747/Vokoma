@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -19,6 +20,7 @@ import 'package:vokoma/platform/player_host.dart';
 import 'package:vokoma/sync/sync_client.dart';
 import 'package:vokoma/sync/watch_state.dart';
 import 'package:vokoma/sync/watch_store.dart';
+import 'package:vokoma/updates/update_service.dart';
 
 import 'fake_engine.dart';
 import 'fake_server.dart';
@@ -488,6 +490,121 @@ void main() {
       await tester.tap(find.text('Stream this time'));
       await io(tester);
       expect((opened(), engine.playing), (2, true));
+      await leave(tester);
+      await io(tester);
+    });
+
+    /// A button that is still on the screen when something has just changed.
+    VoidCallback button(WidgetTester tester, String text) =>
+        tester.widget<FilledButton>(find.widgetWithText(FilledButton, text)).onPressed!;
+
+    testWidgets('and left while the engine is busy, closes the way to the server first', (tester) async {
+      final engine = await stream(tester);
+      final busy = Completer<void>();
+      engine.busy = busy.future;
+      Future<bool> reachable() async => (await tester.runAsync(() async {
+        try {
+          (await Socket.connect(engine.uri!.host, engine.uri!.port)).destroy();
+          return true;
+        } on SocketException {
+          return false;
+        }
+      }))!;
+      expect(await reachable(), isTrue);
+      tester.state<NavigatorState>(find.byType(Navigator)).pop();
+      await tester.pumpAndSettle();
+      await io(tester);
+      expect((engine.disposed, await reachable()), (false, false));
+      expect(UpdateService.instance.playerOpen, isTrue, reason: 'mpv is still there');
+      busy.complete();
+      await io(tester);
+      expect(UpdateService.instance.playerOpen, isFalse);
+      await leave(tester);
+      await io(tester);
+    });
+
+    testWidgets('ignores buttons that were for another network', (tester) async {
+      final engine = await loseWhileSeeking(tester);
+      final retry = button(tester, 'Try again');
+      phone(tester).onNetwork(false);
+      retry();
+      engine.finishSeek();
+      await io(tester);
+      expect(opened(), 1);
+      expect(find.text('Stream on mobile data?'), findsOneWidget);
+
+      final allow = button(tester, 'Stream this time');
+      phone(tester).onNetwork(true);
+      allow();
+      await io(tester);
+      expect((opened(), panel.evaluate().length), (2, 0));
+      phone(tester).onNetwork(false);
+      await io(tester);
+      expect(find.text('Stream on mobile data?'), findsOneWidget);
+      await leave(tester);
+      await io(tester);
+    });
+
+    testWidgets('keeps the place where a paused seek landed, not its target', (tester) async {
+      final engine = await stream(tester);
+      await engine.pause();
+      phone(tester).onSeekRequested(forward: true);
+      engine
+        ..position = const Duration(minutes: 5, seconds: 7)
+        ..positions.add(const Duration(minutes: 5, seconds: 7))
+        ..finishSeek();
+      await tester.pump();
+      phone(tester).onNetwork(false);
+      await tester.pump();
+      expect(saved(), 307000);
+      await tester.tap(find.text('Stream this time'));
+      await io(tester);
+      expect(engine.calls.lastWhere((c) => c.startsWith('open')), 'open Episode i1.mkv 307');
+      await leave(tester);
+      await io(tester);
+    });
+
+    testWidgets('stays paused when headphones were unplugged while it waited', (tester) async {
+      final engine = await loseWhileSeeking(tester);
+      phone(tester)
+        ..onPauseRequested()
+        ..onNetwork(true);
+      engine.finishSeek();
+      await io(tester);
+      expect((opened(), engine.playing), (2, false));
+      await leave(tester);
+      await io(tester);
+    });
+
+    testWidgets('says that a file cannot be played, and does not try by itself', (tester) async {
+      answers['/api/files/f-i1'] = () => <String, Object?>{};
+      PlayerScreen.createEngine = () {
+        final engine = FakeEngine()..opens = false;
+        engines.add(engine);
+        return engine;
+      };
+      watched('i1');
+      await start(tester, open: false);
+      await tester.tap(find.text('Episode i1'));
+      await io(tester);
+      engines.single.failures.add(null);
+      await tester.pump();
+      expect(find.text("This video can't be played"), findsOneWidget);
+      phone(tester).onNetwork(null);
+      phone(tester).onNetwork(true);
+      for (var i = 0; i < 40; i++) {
+        await tester.pump(const Duration(seconds: 1));
+      }
+      expect((opened(), panel.evaluate().length), (1, 0));
+
+      // The same without a network is a lost connection.
+      engines.single.opens = true;
+      await tester.tap(find.text('Try again'));
+      await io(tester);
+      phone(tester).onNetwork(null);
+      engines.single.failures.add(null);
+      await tester.pump();
+      expect(find.text('No connection'), findsOneWidget);
       await leave(tester);
       await io(tester);
     });

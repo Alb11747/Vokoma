@@ -8,9 +8,10 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:vokoma/engine/mpv_engine.dart';
 import 'package:vokoma/engine/player_engine.dart';
 
-/// Ten seconds of silence.
-Uint8List _wav() {
-  const rate = 8000, size = rate * 2 * 10;
+/// Silence.
+Uint8List _wav({int seconds = 10}) {
+  const rate = 8000;
+  final size = rate * 2 * seconds;
   final header = ByteData(44);
   void text(int at, String s) => header.buffer.asUint8List().setAll(at, s.codeUnits);
   text(0, 'RIFF');
@@ -27,6 +28,30 @@ Uint8List _wav() {
   text(36, 'data');
   header.setUint32(40, size, Endian.little);
   return Uint8List.fromList([...header.buffer.asUint8List(), ...Uint8List(size)]);
+}
+
+/// An engine that is ready, without a picture.
+Future<MpvEngine> _engine(WidgetTester tester) async {
+  // Stands in for the native side of media_kit, which makes the texture.
+  const video = MethodChannel('com.alexmercerind/media_kit_video');
+  final messenger = tester.binding.defaultBinaryMessenger;
+  messenger.setMockMethodCallHandler(video, (call) async {
+    if (call.method != 'VideoOutputManager.Create') return null;
+    final size = MethodCall('VideoOutput.Resize', {
+      'handle': int.parse((call.arguments as Map)['handle'] as String),
+      'id': 1,
+      'rect': {'left': 0, 'top': 0, 'width': 1, 'height': 1},
+    });
+    unawaited(messenger.handlePlatformMessage(video.name, video.codec.encodeMethodCall(size), null));
+    return null;
+  });
+  final engine = (await tester.runAsync(() async {
+    MpvEngine.initialize();
+    return MpvEngine();
+  }))!;
+  // media_kit finishes its setup after a frame.
+  await tester.pumpWidget(const SizedBox());
+  return engine;
 }
 
 /// Why this cannot run here, or null. CI always has a libmpv for it.
@@ -55,25 +80,7 @@ void main() {
       final pipe = '${folder.path}/pipe';
       expect(Process.runSync('mkfifo', [pipe]).exitCode, 0);
 
-      // Stands in for the native side of media_kit, which makes the texture.
-      const video = MethodChannel('com.alexmercerind/media_kit_video');
-      final messenger = tester.binding.defaultBinaryMessenger;
-      messenger.setMockMethodCallHandler(video, (call) async {
-        if (call.method != 'VideoOutputManager.Create') return null;
-        final size = MethodCall('VideoOutput.Resize', {
-          'handle': int.parse((call.arguments as Map)['handle'] as String),
-          'id': 1,
-          'rect': {'left': 0, 'top': 0, 'width': 1, 'height': 1},
-        });
-        unawaited(messenger.handlePlatformMessage(video.name, video.codec.encodeMethodCall(size), null));
-        return null;
-      });
-      final engine = (await tester.runAsync(() async {
-        MpvEngine.initialize();
-        return MpvEngine();
-      }))!;
-      // media_kit finishes its setup after a frame.
-      await tester.pumpWidget(const SizedBox());
+      final engine = await _engine(tester);
       await tester.runAsync(() async {
         final errors = <String>[];
         engine.errorStream.listen(errors.add);
@@ -139,6 +146,80 @@ void main() {
         await again.timeout(const Duration(seconds: 5));
         reader.kill();
         await engine.dispose();
+      });
+    },
+    skip: _missing() != null,
+    timeout: const Timeout(Duration(seconds: 30)),
+  );
+
+  // Without a connection mpv reports the target as the position at once.
+  testWidgets(
+    'a seek is over when its data is there, not when mpv names the place',
+    (tester) async {
+      final engine = await _engine(tester);
+      await tester.runAsync(() async {
+        final bytes = _wav(seconds: 1200);
+        final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+        final data = Completer<void>();
+        server.listen((request) async {
+          final from = int.parse(RegExp(r'bytes=(\d+)-').firstMatch(request.headers.value('range') ?? 'bytes=0-')![1]!);
+          final response = request.response
+            ..statusCode = HttpStatus.partialContent
+            ..bufferOutput = false
+            ..contentLength = bytes.length - from
+            ..headers.set('accept-ranges', 'bytes')
+            ..headers.set('content-range', 'bytes $from-${bytes.length - 1}/${bytes.length}');
+          try {
+            if (from == 0) response.add(Uint8List.sublistView(bytes, 0, 1000000));
+            await response.flush();
+            await data.future;
+            response.add(Uint8List.sublistView(bytes, from == 0 ? 1000000 : from));
+            await response.close();
+          } on Object {
+            // mpv has hung up, as it does at every seek.
+          }
+        });
+        await engine.setProperty('ao', 'null');
+        await engine.open(Uri.http('127.0.0.1:${server.port}', '/a.wav'), play: false);
+        if (engine.tracks.isEmpty) await engine.tracksStream.firstWhere((t) => t.isNotEmpty);
+        await Future<void>.delayed(const Duration(milliseconds: 500));
+
+        var over = false;
+        final seek = engine.seekAndSettle(const Duration(seconds: 1000)).whenComplete(() => over = true);
+        await Future<void>.delayed(const Duration(seconds: 2));
+        expect((engine.position.inSeconds, over), (1000, false));
+        data.complete();
+        await seek.timeout(const Duration(seconds: 10));
+        expect(engine.position.inSeconds, 1000);
+        await engine.dispose();
+        await server.close(force: true);
+      });
+    },
+    skip: _missing() != null,
+    timeout: const Timeout(Duration(seconds: 30)),
+  );
+
+  testWidgets(
+    'a file that is no video is reported, closing one is not',
+    (tester) async {
+      final engine = await _engine(tester);
+      final folder = Directory.systemTemp.createTempSync('vokoma-mpv');
+      addTearDown(() => folder.deleteSync(recursive: true));
+      await tester.runAsync(() async {
+        var failures = 0;
+        engine.failedStream.listen((_) => failures++);
+        await engine.setProperty('ao', 'null');
+        final good = File('${folder.path}/a.wav')..writeAsBytesSync(_wav());
+        for (var i = 0; i < 2; i++) {
+          await engine.open(good.uri, play: false);
+          if (engine.tracks.isEmpty) await engine.tracksStream.firstWhere((t) => t.isNotEmpty);
+        }
+        expect(failures, 0);
+        final failed = engine.failedStream.first;
+        await engine.open((File('${folder.path}/b.mkv')..writeAsStringSync('no video ' * 5000)).uri, play: false);
+        await failed.timeout(const Duration(seconds: 5));
+        await engine.dispose();
+        expect(failures, 1);
       });
     },
     skip: _missing() != null,

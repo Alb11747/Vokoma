@@ -77,6 +77,8 @@ void main() {
       expect(video.item!.position!.ms, 630000);
       async.elapse(const Duration(seconds: 6));
       expect(video.item!.position!.ms, 630000);
+      video.engine.finishSeek();
+      async.flushMicrotasks();
       video.engine
         ..position = const Duration(seconds: 629)
         ..positions.add(const Duration(seconds: 629))

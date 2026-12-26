@@ -20,7 +20,47 @@ void main() {
 
   test('arrow seeks are exact', () async {
     await c.perform(const SeekBy(Duration(seconds: -30)));
-    expect(engine.calls, ['seekBy -30 exact']);
+    expect(engine.calls, ['settle 0 exact']);
+  });
+
+  test('an arrow seek counts as on its way until it has ended, then the engine knows the place', () async {
+    engine
+      ..position = const Duration(seconds: 100)
+      ..duration = const Duration(minutes: 20);
+    await c.perform(const SeekBy(Duration(seconds: 5)));
+    await c.perform(const SeekBy(Duration(seconds: 5)));
+    expect((c.seekTarget.value?.inSeconds, c.position.inSeconds), (110, 110));
+    engine.finishSeek();
+    await settle();
+    engine
+      ..position = const Duration(seconds: 109)
+      ..finishSeek();
+    await settle();
+    expect(engine.calls, ['settle 105 exact', 'settle 110 exact']);
+    expect((c.seekTarget.value, c.position.inSeconds), (null, 109));
+  });
+
+  test('a pause during a hold or a scrub lasts longer than the touch', () async {
+    await engine.play();
+    c.holdStart(2);
+    await c.pause();
+    c.holdEnd();
+    expect(engine.playing, isFalse);
+    await engine.play();
+    c.holdStart(2);
+    await c.pause();
+    expect(c.suspend(), isFalse);
+    await engine.play();
+    c.scrubStart();
+    await c.pause();
+    c.scrubEnd(const Duration(seconds: 9));
+    expect(engine.playing, isFalse);
+  });
+
+  test('a hold in a paused video leaves it paused, also when the stream breaks off', () async {
+    c.holdStart(2);
+    expect(engine.playing, isTrue);
+    expect(c.suspend(playing: true), isFalse);
   });
 
   test('speed steps by 0.1 without drift and stays within 0.25–4', () async {
