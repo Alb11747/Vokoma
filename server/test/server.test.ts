@@ -311,7 +311,7 @@ test("benchmark uploads need auth, are size-limited, saved with safe names and p
   // The newest 20 remain; the 2 MB upload was the oldest and is gone.
   assert.deepEqual((await readdir(diagnostics)).sort(), names.slice(1).sort());
 });
-test("refresh rotates, the previous token works for 60 s, and logout revokes only this device", async () => {
+test("refresh rotates, the previous token works until the new one is used, and logout revokes only this device", async () => {
   const first = (await login()).json(),
     second = (await login()).json();
   const refresh = (refreshToken: string) =>
@@ -336,17 +336,20 @@ test("refresh rotates, the previous token works for 60 s, and logout revokes onl
   // Once the new token has been used, the old one no longer works.
   const next = (await refresh(rotated.refreshToken)).json();
   assert.equal((await refresh(first.refreshToken)).statusCode, 401);
-  // After the grace period the previous token is refused.
+  // Neither token has a time limit. An older server stored these dates, and a
+  // device that is long past them is still signed in.
   const db = openDatabase(path.join(config.dataDirectory, "vokoma.sqlite"));
   try {
-    db.prepare("UPDATE device SET previous_refresh_until=? WHERE id=?").run(
-      Date.now() - 1,
-      first.deviceId,
-    );
+    db.prepare(
+      "UPDATE device SET refresh_expires=1, previous_refresh_until=1 WHERE id=?",
+    ).run(first.deviceId);
   } finally {
     db.close();
   }
-  assert.equal((await refresh(rotated.refreshToken)).statusCode, 401);
+  assert.equal(
+    (await refresh(rotated.refreshToken)).json().refreshToken,
+    next.refreshToken,
+  );
   assert.equal((await refresh(next.refreshToken)).statusCode, 200);
   assert.equal(
     (

@@ -30,11 +30,11 @@ only environment overrides are `VOKOMA_CONFIG`, `VOKOMA_HOST` and
 media roots, owned by the process user. Container bind mounts need permissions for
 the image's `node` user (UID 1000).
 
-Access tokens last 15 minutes. Refresh tokens expire after 30 days without refresh,
-rotate on use, and are stored only as SHA-256 hashes. For 60 seconds after a rotation
-the previous refresh token still works and returns the same new token, so a client
-that lost the response stays logged in. Logout immediately revokes both token types
-for that device. Already running byte transfers finish normally.
+Access tokens last 15 minutes. Refresh tokens do not expire: a device stays
+signed in until it logs out or is revoked. They rotate on use and are stored only as
+SHA-256 hashes. Until the new token is used, the previous one still works and returns
+the same new token, so a client that lost the response stays logged in. Logout
+immediately revokes both token types for that device. Already running byte transfers finish normally.
 
 `pnpm build` produces `dist/`; `node dist/main.js api` runs the server (with `tsx
 src/main.ts` the same commands work from source). `devices` lists registered devices

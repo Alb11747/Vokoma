@@ -22,7 +22,7 @@ class Revoked : Exception()
 
 // Both Dart and JobService run in this process. Keep exactly one rotation
 // authority, including the secure write and logout, even without an Activity.
-// The server's grace period is only for lost replies. Never put secrets in jobs.
+// The server accepts the previous token only to repeat a lost reply. Never put secrets in jobs.
 object Session {
     // Startup reads only local state, even if a job is waiting for the network.
     private val storageLock = Any()

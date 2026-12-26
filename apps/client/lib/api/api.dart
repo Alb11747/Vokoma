@@ -280,7 +280,7 @@ class Api {
     );
     // Persist the rotated token before using the new access token. If this
     // write fails, the error surfaces; the server still accepts the previous
-    // refresh token for a short grace period. _signOut waits for this write
+    // refresh token until the new one is used. _signOut waits for this write
     // before clearing, so a logout during it still leaves the store empty.
     final write = _writing = _store.write(_session);
     try {

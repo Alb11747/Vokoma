@@ -30,21 +30,16 @@ if (command === "hash-password") {
     if (command === "devices") {
       const devices = db
         .prepare(
-          "SELECT id, name, platform, revoked, refresh_expires FROM device ORDER BY rowid",
+          "SELECT id, name, platform, revoked FROM device ORDER BY rowid",
         )
         .all() as {
         id: string;
         name: string;
         platform: string;
         revoked: number;
-        refresh_expires: number;
       }[];
       for (const d of devices) {
-        const state = d.revoked
-          ? "revoked"
-          : d.refresh_expires <= Date.now()
-            ? "expired"
-            : `active until ${new Date(d.refresh_expires).toISOString()}`;
+        const state = d.revoked ? "revoked" : "active";
         console.log(`${d.id}\t${d.platform}\t${d.name}\t${state}`);
       }
     } else {
