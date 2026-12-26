@@ -187,8 +187,9 @@ initial SmartScreen warning. Delta packages are not generated.
 
 Android additionally compares APK package name, increasing versionCode and the
 exact installed signing certificate set. PackageInstaller validates the APK's
-signature at commit. Allow Vokoma to install unknown apps once when requested,
-then Check now again. Android 12+ requests USER_ACTION_NOT_REQUIRED for self-updates
+signature at commit. Without the permission to install
+unknown apps the update stays downloaded, and About / updates explains it and opens
+the setting. Nothing else opens it. Back in the app, the update is installed. Android 12+ requests USER_ACTION_NOT_REQUIRED for self-updates
 and declares UPDATE_PACKAGES_WITHOUT_USER_ACTION; OS policy and target-SDK rules
 can still require confirmation. Earlier Android versions require confirmation.
 
