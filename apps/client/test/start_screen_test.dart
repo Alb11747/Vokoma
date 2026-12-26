@@ -576,6 +576,39 @@ void main() {
       await io(tester);
     });
 
+    testWidgets('does not take the late failure of the last opening for one of this', (tester) async {
+      final engine = await loseWhileSeeking(tester);
+      final old = engine.uri!;
+      await tester.tap(find.text('Try again'));
+      engine.failures.add(old); // Before the next one is opened.
+      await tester.pump();
+      phone(tester).onNetwork(true);
+      engine.finishSeek();
+      await io(tester);
+      engine.failures.add(old);
+      await tester.pump();
+      expect((opened(), panel.evaluate().length, engine.playing), (2, 0, true));
+      expect(find.text("This video can't be played"), findsNothing);
+      await leave(tester);
+      await io(tester);
+    });
+
+    testWidgets('stays paused when the pause for the headphones was still waiting', (tester) async {
+      final engine = await stream(tester);
+      final earlier = Completer<void>();
+      engine.pauseAfter = earlier.future;
+      phone(tester)
+        ..onPauseRequested()
+        ..onNetwork(false);
+      earlier.complete();
+      await tester.pump();
+      await tester.tap(find.text('Stream this time'));
+      await io(tester);
+      expect((opened(), engine.playing), (2, false));
+      await leave(tester);
+      await io(tester);
+    });
+
     testWidgets('says that a file cannot be played, and does not try by itself', (tester) async {
       answers['/api/files/f-i1'] = () => <String, Object?>{};
       PlayerScreen.createEngine = () {
@@ -587,7 +620,7 @@ void main() {
       await start(tester, open: false);
       await tester.tap(find.text('Episode i1'));
       await io(tester);
-      engines.single.failures.add(null);
+      engines.single.failures.add(engines.single.uri!);
       await tester.pump();
       expect(find.text("This video can't be played"), findsOneWidget);
       phone(tester).onNetwork(null);
@@ -602,7 +635,7 @@ void main() {
       await tester.tap(find.text('Try again'));
       await io(tester);
       phone(tester).onNetwork(null);
-      engines.single.failures.add(null);
+      engines.single.failures.add(engines.single.uri!);
       await tester.pump();
       expect(find.text('No connection'), findsOneWidget);
       await leave(tester);

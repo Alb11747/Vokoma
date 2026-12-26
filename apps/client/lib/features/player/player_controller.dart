@@ -213,11 +213,14 @@ class PlayerController {
     if (engine.playing) unawaited(engine.pause());
   }
 
-  void scrubTo(Duration position) => _touchSeek(position, mode: SeekMode.keyframe, scrubbing: true);
+  /// Does nothing after [suspend] has ended the scrub under the finger.
+  void scrubTo(Duration position) {
+    if (scrubbing) _touchSeek(position, mode: SeekMode.keyframe, scrubbing: true);
+  }
 
   void scrubEnd(Duration position) {
-    if (_disposed) return;
-    final resume = _scrubResumes ?? false;
+    final resume = _scrubResumes;
+    if (_disposed || resume == null) return;
     _scrubResumes = null;
     _touchSeek(position, mode: SeekMode.responsive, scrubbing: true);
     if (resume) unawaited(engine.play());
@@ -238,17 +241,22 @@ class PlayerController {
     if (!held.playing) unawaited(engine.pause());
   }
 
+  /// Whether a [pause] is on its way. The engine may be busy with an earlier
+  /// command and still say that it plays.
+  bool _pausing = false;
+
   /// Pauses, also for after a touch that is in progress.
   Future<void> pause() {
+    _pausing = true;
     if (_held case final held?) _held = (speed: held.speed, playing: false);
     if (_scrubResumes != null) _scrubResumes = false;
-    return engine.pause();
+    return engine.pause().whenComplete(() => _pausing = false);
   }
 
   /// Ends any touch in progress and pauses. Returns whether the video was
   /// playing; [playing] says it when the engine has stopped by itself.
   bool suspend({bool? playing}) {
-    playing = _held?.playing ?? _scrubResumes ?? playing ?? engine.playing;
+    playing = !_pausing && (_held?.playing ?? _scrubResumes ?? playing ?? engine.playing);
     holdEnd();
     _scrubResumes = null;
     _nextSeek = null;

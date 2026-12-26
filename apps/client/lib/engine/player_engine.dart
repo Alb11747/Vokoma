@@ -130,8 +130,9 @@ abstract interface class PlayerEngine {
   Stream<Size?> get videoSizeStream;
 
   /// The open file cannot be played: it could not be loaded, or nothing in it
-  /// can be decoded. A connection that breaks later does not count.
-  Stream<void> get failedStream;
+  /// can be decoded. A connection that breaks later does not count. Gives what
+  /// [open] was called with, and never reports a file that another replaced.
+  Stream<Uri> get failedStream;
 
   /// Human-readable playback errors (failed open, network, decoder).
   Stream<String> get errorStream;

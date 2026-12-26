@@ -63,6 +63,16 @@ void main() {
     expect(c.suspend(playing: true), isFalse);
   });
 
+  test('a finger still on the bar does nothing after its scrub was ended', () async {
+    await engine.play();
+    c.scrubStart();
+    c.suspend();
+    c
+      ..scrubTo(const Duration(seconds: 5))
+      ..scrubEnd(const Duration(seconds: 9));
+    expect((engine.calls, engine.playing, c.seekTarget.value).toString(), '([], false, null)');
+  });
+
   test('speed steps by 0.1 without drift and stays within 0.25–4', () async {
     for (var i = 0; i < 7; i++) {
       await c.perform(const ChangeSpeed(0.1));

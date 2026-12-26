@@ -80,7 +80,7 @@ class FakeEngine implements PlayerEngine {
 
   final tracksOpened = StreamController<List<MediaTrack>>.broadcast(sync: true);
   final errors = StreamController<String>.broadcast(sync: true);
-  final failures = StreamController<void>.broadcast(sync: true);
+  final failures = StreamController<Uri>.broadcast(sync: true);
   bool disposed = false;
 
   /// Holds [dispose] back, as an engine that waits for data.
@@ -123,7 +123,7 @@ class FakeEngine implements PlayerEngine {
   }
 
   @override
-  Stream<void> get failedStream => failures.stream;
+  Stream<Uri> get failedStream => failures.stream;
   @override
   Stream<String> get errorStream => errors.stream;
   @override
@@ -134,7 +134,14 @@ class FakeEngine implements PlayerEngine {
   @override
   Future<void> play() async => _setPlaying(true);
   @override
-  Future<void> pause() async => _setPlaying(false);
+  Future<void> pause() async {
+    if (pauseAfter case final earlier?) await earlier;
+    _setPlaying(false);
+  }
+
+  /// An earlier command that [pause] waits for.
+  Future<void>? pauseAfter;
+
   @override
   Future<void> playOrPause() async {
     calls.add('playOrPause');
