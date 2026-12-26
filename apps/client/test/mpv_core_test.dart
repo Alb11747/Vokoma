@@ -1,10 +1,12 @@
 import 'dart:async';
+import 'dart:ffi' hide Size;
 import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:media_kit/ffi/ffi.dart';
 import 'package:vokoma/engine/mpv_engine.dart';
 import 'package:vokoma/engine/player_engine.dart';
 
@@ -66,7 +68,30 @@ String? _missing() {
   }
 }
 
+/// Keeps PipeWire out of this process. mpv tries every sound system of Linux to
+/// list the sound devices, also with another output, and where PipeWire is
+/// installed but not running it starts and stops a thread of PipeWire.
+/// Stopping it can hang for good (`pw_thread_loop_stop` in libpipewire 1.6.2,
+/// about once in 1000 times): mpv's core then waits for that thread, and
+/// media_kit's setup waits for the core, in this thread, where not even the
+/// timeout of a test gets through. Android and Windows have no PipeWire.
+///
+/// Without its plugins PipeWire fails before it starts the thread.
+void _withoutPipeWire() {
+  final setenv = DynamicLibrary.process()
+      .lookupFunction<
+        Int32 Function(Pointer<Utf8>, Pointer<Utf8>, Int32),
+        int Function(Pointer<Utf8>, Pointer<Utf8>, int)
+      >('setenv');
+  using((memory) {
+    final name = 'SPA_PLUGIN_DIR'.toNativeUtf8(allocator: memory);
+    if (setenv(name, '/nonexistent'.toNativeUtf8(allocator: memory), 1) != 0) throw StateError('setenv failed');
+  });
+}
+
 void main() {
+  if (Platform.isLinux) _withoutPipeWire();
+
   // Track changes, sound outputs and fonts can keep mpv's core busy for
   // seconds, and every blocking call of its API waits for the core.
   testWidgets(
