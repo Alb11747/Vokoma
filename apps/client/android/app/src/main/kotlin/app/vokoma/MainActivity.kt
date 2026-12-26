@@ -90,7 +90,19 @@ class MainActivity : FlutterActivity() {
             }
         }
         MethodChannel(engine.dartExecutor.binaryMessenger, "app.vokoma/updates").setMethodCallHandler { call, result ->
-            if (call.method != "install") { result.notImplemented(); return@setMethodCallHandler }
+            when (call.method) {
+                "install" -> {}
+                "canInstall" -> { result.success(canInstall()); return@setMethodCallHandler }
+                // Only on the user's request; the app has explained it before.
+                "openInstallSetting" -> {
+                    try {
+                        startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:$packageName")))
+                        result.success(null)
+                    } catch (error: Exception) { result.error("setting", error.message, null) }
+                    return@setMethodCallHandler
+                }
+                else -> { result.notImplemented(); return@setMethodCallHandler }
+            }
             if (pending != null) { result.error("busy", "An install is already pending", null); return@setMethodCallHandler }
             try {
                 val file = File(call.argument<String>("path")!!).canonicalFile
@@ -109,9 +121,8 @@ class MainActivity : FlutterActivity() {
                 val existing = (if (Build.VERSION.SDK_INT >= 28) installed.signingInfo?.apkContentsSigners else installed.signatures)?.map { it.toCharsString() }?.toSet()
                 require(!incoming.isNullOrEmpty() && incoming == existing) { "Signing certificate mismatch" }
                 // Android performs cryptographic APK signature validation at commit as well.
-                if (Build.VERSION.SDK_INT >= 26 && !packageManager.canRequestPackageInstalls()) {
-                    startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:$packageName")))
-                    result.error("approval", "Allow updates from Vokoma, then check again", null)
+                if (!canInstall()) {
+                    result.error("approval", "Android does not allow Vokoma to install updates", null)
                     return@setMethodCallHandler
                 }
                 val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL)
@@ -137,6 +148,8 @@ class MainActivity : FlutterActivity() {
             } catch (error: Exception) { result.error("install", error.message, null) }
         }
     }
+
+    private fun canInstall() = Build.VERSION.SDK_INT < 26 || packageManager.canRequestPackageInstalls()
 
     private fun handleInstallResult(intent: Intent) {
         if (intent.action != "app.vokoma.INSTALL_RESULT" || pending == null || intent.getStringExtra("token") != callbackToken) return

@@ -3,8 +3,8 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:crypto/crypto.dart';
-import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
+import 'package:flutter/widgets.dart';
 import 'package:http/http.dart' as http;
 import 'package:package_info_plus/package_info_plus.dart';
 import 'package:path_provider/path_provider.dart';
@@ -20,19 +20,31 @@ class UpdateService extends ChangeNotifier {
     this.installTimeout = const Duration(minutes: 5),
     Future<void> Function(Directory directory, String version)? windowsApply,
     Future<String?> Function(String path)? androidInstall,
+    Future<bool> Function()? androidCanInstall,
+    Future<void> Function()? androidOpenSetting,
     Future<String?> Function()? windowsError,
   }) : _http = client ?? http.Client(),
        _platform = platform ?? Platform.operatingSystem,
        _windowsApply = windowsApply ?? _launchWindows,
        _androidInstall = androidInstall ?? _installAndroid,
+       _androidCanInstall = androidCanInstall ?? _canInstallAndroid,
+       _androidOpenSetting = androidOpenSetting ?? _openAndroidSetting,
        _windowsError = windowsError ?? _readWindowsError;
   final String publicKey;
   final String _platform;
   final Duration installTimeout;
   final Future<void> Function(Directory, String) _windowsApply;
   final Future<String?> Function(String) _androidInstall;
+  final Future<bool> Function() _androidCanInstall;
+  final Future<void> Function() _androidOpenSetting;
   final Future<String?> Function() _windowsError;
   String? applyError;
+
+  /// An update is downloaded, but the user has not allowed Vokoma to install
+  /// apps. About / updates explains it; nothing opens Android's setting by
+  /// itself.
+  bool needsPermission = false;
+  AppLifecycleListener? _return;
   final Set<Object> _players = {};
   bool get playerOpen => _players.isNotEmpty;
 
@@ -190,6 +202,7 @@ class UpdateService extends ChangeNotifier {
       lastCheck = DateTime.now();
       await _preferences.setString('updateLastCheck', lastCheck!.toIso8601String());
       if (ReleaseVersion.parse(manifest.version).compareTo(ReleaseVersion.parse(currentVersion)) <= 0) {
+        needsPermission = false;
         status = 'Up to date (channel changes never downgrade)';
         return;
       }
@@ -224,7 +237,46 @@ class UpdateService extends ChangeNotifier {
       }
       _attempted = false;
       status = 'Ready: ${manifest.version}';
+      needsPermission = !await _mayInstallPackages();
       await _apply();
+    } catch (error) {
+      status = 'Update failed: $error';
+    } finally {
+      _busy = false;
+      notifyListeners();
+    }
+  }
+
+  Future<bool> _mayInstallPackages() async => _platform != 'android' || await _androidCanInstall();
+
+  /// Opens Android's setting. The downloaded update is installed when the user
+  /// comes back and has allowed it.
+  Future<void> openInstallSetting() async {
+    _return?.dispose();
+    _return = AppLifecycleListener(
+      onResume: () {
+        _return?.dispose();
+        _return = null;
+        unawaited(installAfterPermission());
+      },
+    );
+    try {
+      await _androidOpenSetting();
+    } catch (error) {
+      _return?.dispose();
+      _return = null;
+      applyError = 'Could not open the setting: $error';
+      notifyListeners();
+    }
+  }
+
+  @visibleForTesting
+  Future<void> installAfterPermission() async {
+    if (!_ready || _busy || installing) return;
+    _busy = true;
+    try {
+      // The user has asked for it, so neither the policy nor the time counts.
+      await _apply(requested: true);
     } catch (error) {
       status = 'Update failed: $error';
     } finally {
@@ -238,17 +290,19 @@ class UpdateService extends ChangeNotifier {
       await file.length() == asset.size &&
       (await sha256.bind(file.openRead()).first).toString() == asset.sha256;
 
-  Future<void> _apply({bool startup = false}) async {
+  Future<void> _apply({bool startup = false, bool requested = false}) async {
     if (_attempted ||
         installing ||
         !mayInstall(
           policy: policy,
-          startup: startup,
+          startup: startup || requested,
           playerOpen: playerOpen,
           idleFor: DateTime.now().difference(_interaction),
         )) {
       return;
     }
+    if (needsPermission && !await _mayInstallPackages()) return;
+    needsPermission = false;
     final metadata = File('${_directory.path}/update.json');
     if (!await metadata.exists()) return;
     final bytes = await metadata.readAsBytes();
@@ -272,10 +326,16 @@ class UpdateService extends ChangeNotifier {
     final asset = manifest.assets[_platform == 'windows' ? 'windows' : 'android']!;
     final file = File('${_directory.path}/${asset.name}');
     if (!await _matches(file, asset)) throw const FormatException('Pending package changed');
+    if (!await _mayInstallPackages()) {
+      needsPermission = true;
+      status = 'Ready: ${manifest.version}';
+      notifyListeners();
+      return;
+    }
     // Re-check after every asynchronous verification; opening a player wins.
     if (!mayInstall(
       policy: policy,
-      startup: startup,
+      startup: startup || requested,
       playerOpen: playerOpen,
       idleFor: DateTime.now().difference(_interaction),
     )) {
@@ -318,6 +378,12 @@ class UpdateService extends ChangeNotifier {
         await metadata.delete();
       }
     } catch (error) {
+      if (error is PlatformException && error.code == 'approval') {
+        // Taken away a moment ago.
+        needsPermission = true;
+        _attempted = false;
+        return;
+      }
       applyError = 'Update install failed: $error';
       rethrow;
     } finally {
@@ -333,6 +399,8 @@ class UpdateService extends ChangeNotifier {
   }
 
   static Future<String?> _installAndroid(String path) => _native.invokeMethod<String>('install', {'path': path});
+  static Future<bool> _canInstallAndroid() async => (await _native.invokeMethod<bool>('canInstall'))!;
+  static Future<void> _openAndroidSetting() => _native.invokeMethod<void>('openInstallSetting');
   static Future<String?> _readWindowsError() async {
     final root = Platform.environment['LOCALAPPDATA'];
     if (root == null) return null;
@@ -343,6 +411,7 @@ class UpdateService extends ChangeNotifier {
   @override
   void dispose() {
     _timer?.cancel();
+    _return?.dispose();
     _http.close();
     super.dispose();
   }

@@ -4,11 +4,14 @@ import 'dart:io';
 
 import 'package:crypto/crypto.dart';
 import 'package:cryptography/cryptography.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:vokoma/updates/update_service.dart';
+import 'package:vokoma/updates/update_screen.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -101,6 +104,7 @@ void main() {
     final service = UpdateService(
       publicKey: public,
       platform: 'android',
+      androidCanInstall: () async => true,
       androidInstall: (_) async {
         installs++;
         return 'Installed';
@@ -129,6 +133,7 @@ void main() {
       client: client(),
       publicKey: public,
       platform: 'android',
+      androidCanInstall: () async => true,
       androidInstall: (_) async {
         installs++;
         return 'Installed';
@@ -149,6 +154,7 @@ void main() {
       client: client(tamper: true),
       publicKey: public,
       platform: 'android',
+      androidCanInstall: () async => true,
       androidInstall: (_) async {
         installs++;
         return 'Installed';
@@ -168,6 +174,7 @@ void main() {
     final service = UpdateService(
       publicKey: public,
       platform: 'android',
+      androidCanInstall: () async => true,
       androidInstall: (_) async {
         installs++;
         return 'Installed';
@@ -213,11 +220,98 @@ void main() {
       publicKey: public,
       platform: 'android',
       installTimeout: const Duration(milliseconds: 1),
+      androidCanInstall: () async => true,
       androidInstall: (_) => Completer<String?>().future,
     );
     addTearDown(service.dispose);
     await initialize(service);
     expect(service.installing, isFalse);
     expect(service.applyError, contains('did not report a result'));
+  });
+
+  group('without the permission to install', () {
+    late bool allowed;
+    late List<String> calls;
+    setUp(() {
+      allowed = false;
+      calls = [];
+    });
+    UpdateService make() {
+      final service = UpdateService(
+        client: client(),
+        publicKey: public,
+        platform: 'android',
+        androidCanInstall: () async => allowed,
+        androidOpenSetting: () async => calls.add('setting'),
+        androidInstall: (_) async {
+          calls.add('install');
+          if (!allowed) throw PlatformException(code: 'approval');
+          return 'Installed';
+        },
+      );
+      addTearDown(service.dispose);
+      return service;
+    }
+
+    test('a start keeps the update and opens nothing', () async {
+      await manifest();
+      await pending();
+      final service = make();
+      await initialize(service);
+      expect((service.needsPermission, service.applyError), (true, null));
+      expect(calls, isEmpty);
+      expect(await File('${directory.path}/Vokoma.apk').exists(), isTrue);
+
+      // Back without having allowed it, then with it.
+      await service.installAfterPermission();
+      expect(service.needsPermission, isTrue);
+      expect(calls, isEmpty);
+      allowed = true;
+      final release = service.reservePlayer();
+      await service.installAfterPermission();
+      expect(calls, isEmpty, reason: 'a player is open');
+      release();
+      await service.installAfterPermission();
+      expect(service.needsPermission, isFalse);
+      expect(calls, ['install']);
+      expect(requests, isEmpty, reason: 'nothing is downloaded again');
+    });
+
+    test('a check explains it as soon as the update is there', () async {
+      await manifest();
+      final service = make();
+      await initialize(service);
+      expect(service.needsPermission, isFalse);
+      await service.check();
+      expect((service.needsPermission, service.status), (true, 'Ready: 0.1.1-nightly.52'));
+      expect(calls, isEmpty);
+    });
+
+    testWidgets('About / updates explains it, and coming back installs', (tester) async {
+      final service = make();
+      await tester.runAsync(() async {
+        await manifest();
+        await pending();
+        await initialize(service);
+      });
+      await tester.pumpWidget(MaterialApp(home: UpdateScreen(service: service)));
+      expect(find.textContaining('Android needs your permission'), findsOneWidget);
+      await tester.tap(find.text('Open the Android setting'));
+      await tester.pump();
+      expect(calls, ['setting']);
+      allowed = true;
+      for (final state in [AppLifecycleState.inactive, AppLifecycleState.hidden, AppLifecycleState.paused]) {
+        tester.binding.handleAppLifecycleStateChanged(state);
+      }
+      await tester.runAsync(() async {
+        for (final state in [AppLifecycleState.hidden, AppLifecycleState.inactive, AppLifecycleState.resumed]) {
+          tester.binding.handleAppLifecycleStateChanged(state);
+        }
+        await Future<void>.delayed(const Duration(milliseconds: 200));
+      });
+      await tester.pump();
+      expect(calls, ['setting', 'install']);
+      expect(find.textContaining('Android needs your permission'), findsNothing);
+    });
   });
 }
