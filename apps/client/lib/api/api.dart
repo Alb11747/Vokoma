@@ -35,7 +35,7 @@ class Api {
   Future<void>? _writing;
 
   /// Called once when the server rejects the refresh token, which means the
-  /// device was revoked or the token expired and the user must log in again.
+  /// device was revoked and the user must log in again.
   void Function()? onSignedOut;
 
   /// Overridable clock for tests.
@@ -259,6 +259,11 @@ class Api {
         throw const SessionExpiredException();
       }
     }
+    // On Windows a second window of the app shares this session, and may have
+    // rotated the token since. Presenting the spent one would sign both out.
+    final stored = await _store.read();
+    if (_signedOut) throw const SessionExpiredException();
+    if (stored != null && stored.deviceId == deviceId) _session = stored;
     final response = await _http.post(
       _apiUri(server, ['auth', 'refresh']),
       headers: _jsonHeaders,

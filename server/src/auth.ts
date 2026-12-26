@@ -9,7 +9,8 @@ const hash = (token: string) =>
   createHash("sha256").update(token).digest("hex");
 // A device stays signed in until it signs out or is revoked: this is one
 // person's player, and a phone left in a drawer must still work. Nothing reads
-// the column any more, but it is NOT NULL and older servers check it.
+// `refresh_expires` any more; it is written so that going back to an older server,
+// which does check it, keeps devices signed in.
 const never = Date.UTC(9999, 0);
 export class Auth {
   private key: Uint8Array;
@@ -79,10 +80,10 @@ export class Auth {
     // One atomic update ensures simultaneous refreshes cannot both rotate a token.
     const rotated = this.db
       .prepare(
-        `UPDATE device SET previous_refresh_hash=refresh_hash, refresh_hash=?
+        `UPDATE device SET previous_refresh_hash=refresh_hash, refresh_hash=?, refresh_expires=?
          WHERE refresh_hash=? AND revoked=0 RETURNING id`,
       )
-      .get(hash(refresh), hash(token)) as { id: string } | undefined;
+      .get(hash(refresh), never, hash(token)) as { id: string } | undefined;
     const row =
       rotated ??
       (this.db
