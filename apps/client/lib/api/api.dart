@@ -146,22 +146,43 @@ class Api {
   /// `POST /api/files/{fileId}/previews`: the images for the seek bar and the
   /// loudness, or how far the server is with them. The first request makes it
   /// start.
-  Future<Map<String, dynamic>> previews(String fileId) => _postJson(['files', fileId, 'previews'], const {});
+  Future<Map<String, dynamic>> previews(String fileId, {required Future<void> abort}) async =>
+      _decode(await _abortable('POST', ['files', fileId, 'previews'], headers: _jsonHeaders, body: '{}', abort: abort));
 
   /// Part of `GET /api/previews/{previewId}/content`, from [start] up to and
   /// without [end].
-  Future<Uint8List> previewBytes(String previewId, int start, int end) async {
-    final uri = _apiUri(server, ['previews', previewId, 'content']);
-    Future<http.Response> send(String token) =>
-        _http.get(uri, headers: {..._auth(token), 'Range': 'bytes=$start-${end - 1}'});
-    var token = await accessToken();
-    var response = await send(token);
-    if (response.statusCode == 401) {
-      token = await accessTokenAfterRejection(token);
-      response = await send(token);
-    }
+  Future<Uint8List> previewBytes(String previewId, int start, int end, {required Future<void> abort}) async {
+    final path = ['previews', previewId, 'content'];
+    final response = await _abortable('GET', path, headers: {'Range': 'bytes=$start-${end - 1}'}, abort: abort);
     if (response.statusCode != 206) _decode(response);
     return response.bodyBytes;
+  }
+
+  /// Sends a request that ends with an error once [abort] completes, so that
+  /// it uses no more data.
+  Future<http.Response> _abortable(
+    String method,
+    List<String> path, {
+    required Map<String, String> headers,
+    String body = '',
+    required Future<void> abort,
+  }) async {
+    final uri = _apiUri(server, path);
+    final aborted = abort.then<String>((_) => throw http.RequestAbortedException(uri))..ignore();
+    Future<http.Response> send(Future<String> token) async {
+      // Refreshing the token cannot be aborted, but nothing is sent after it.
+      final headersWithToken = {
+        ..._auth(await Future.any([token, aborted])),
+        ...headers,
+      };
+      final request = http.AbortableRequest(method, uri, abortTrigger: abort)..headers.addAll(headersWithToken);
+      if (body.isNotEmpty) request.body = body;
+      return http.Response.fromStream(await _http.send(request));
+    }
+
+    final token = accessToken();
+    final response = await send(token);
+    return response.statusCode == 401 ? send(accessTokenAfterRejection(await token)) : response;
   }
 
   /// `POST /api/diagnostics/benchmark`: stores the engine benchmark results

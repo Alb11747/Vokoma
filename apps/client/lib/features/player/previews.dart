@@ -94,6 +94,34 @@ class Previews extends ChangeNotifier {
   bool _loading = false;
   bool _disposed = false;
 
+  /// Complete one to abort its request.
+  final _requests = <Completer<void>>{};
+
+  /// Call when [mayLoad] can have changed. Stops what may not go on.
+  void networkChanged() {
+    if (!mayLoad()) _abort();
+  }
+
+  void _abort() {
+    for (final request in _requests) {
+      if (!request.isCompleted) request.complete();
+    }
+  }
+
+  Future<T> _request<T>(Duration timeout, Future<T> Function(Future<void> abort) send) async {
+    final abort = Completer<void>();
+    final timer = Timer(timeout, () {
+      if (!abort.isCompleted) abort.complete();
+    });
+    _requests.add(abort);
+    try {
+      return await send(abort.future);
+    } finally {
+      timer.cancel();
+      _requests.remove(abort);
+    }
+  }
+
   void _use(Map<String, dynamic> json) {
     _dropSheets();
     _id = json['previewId'] as String?;
@@ -123,7 +151,7 @@ class Previews extends ChangeNotifier {
     if (_disposed || _finished || _complete) return;
     if (mayLoad()) {
       try {
-        final json = await _api.previews(_fileId).timeout(_askTimeout);
+        final json = await _request(_askTimeout, (abort) => _api.previews(_fileId, abort: abort));
         if (_disposed) return;
         final state = json['state'];
         if (state == 'ready') _use(json);
@@ -171,7 +199,8 @@ class Previews extends ChangeNotifier {
   /// hours of video does not load everything it passes.
   Future<void> _load() async {
     _loading = true;
-    while (!_disposed && _wanted != null) {
+    // The network can have changed since the sheet was wanted.
+    while (!_disposed && _wanted != null && (imageFile != null || mayLoad())) {
       final sheet = _wanted!;
       _wanted = null;
       final images = _images!;
@@ -210,7 +239,7 @@ class Previews extends ChangeNotifier {
 
   Future<Uint8List> _read(int start, int end) async {
     final file = imageFile;
-    if (file == null) return _api.previewBytes(_id!, start, end).timeout(_loadTimeout);
+    if (file == null) return _request(_loadTimeout, (abort) => _api.previewBytes(_id!, start, end, abort: abort));
     final reader = await file.open();
     try {
       await reader.setPosition(start);
@@ -223,6 +252,7 @@ class Previews extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    _abort();
     _timer?.cancel();
     _dropSheets();
     super.dispose();
