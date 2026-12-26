@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:math';
+import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
 
@@ -147,13 +148,43 @@ class _SeekBarState extends State<SeekBar> {
   }
 }
 
-class _Preview extends StatelessWidget {
+class _Preview extends StatefulWidget {
   const _Preview({required this.position, this.chapter, this.previews, this.shape});
 
   final Duration position;
   final String? chapter;
   final Previews? previews;
   final double? shape;
+
+  @override
+  State<_Preview> createState() => _PreviewState();
+}
+
+/// Lives as long as the drag.
+class _PreviewState extends State<_Preview> {
+  /// The picture shown last. A handle of its own, because [Previews] disposes
+  /// sheets that it drops.
+  ui.Image? _last;
+  Rect _lastPlace = Rect.zero;
+
+  @override
+  void dispose() {
+    _last?.dispose();
+    super.dispose();
+  }
+
+  /// The exact picture, or the last one while that is on its way.
+  _FramePainter _painter(PreviewFrame frame) {
+    final image = frame.image;
+    if (image != null) {
+      if (!(_last?.isCloneOf(image) ?? false)) {
+        _last?.dispose();
+        _last = image.clone();
+      }
+      _lastPlace = frame.place;
+    }
+    return _FramePainter(_last, _lastPlace, exact: image != null);
+  }
 
   /// The images have 320 x 180 pixels, so they do not gain from more space.
   static const _space = Size(192, 108);
@@ -163,7 +194,7 @@ class _Preview extends StatelessWidget {
     final label = Padding(
       padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
       child: Text(
-        [formatDuration(position), if (chapter?.isNotEmpty ?? false) chapter!].join('  '),
+        [formatDuration(widget.position), if (widget.chapter?.isNotEmpty ?? false) widget.chapter!].join('  '),
         maxLines: 1,
         overflow: TextOverflow.ellipsis,
         style: const TextStyle(color: Colors.white, fontFeatures: [FontFeature.tabularFigures()]),
@@ -171,22 +202,22 @@ class _Preview extends StatelessWidget {
     );
     return DecoratedBox(
       decoration: BoxDecoration(color: Colors.black87, borderRadius: BorderRadius.circular(6)),
-      child: switch (previews) {
+      child: switch (widget.previews) {
         null => label,
         final previews => ListenableBuilder(
           listenable: previews,
           builder: (context, _) {
-            final frame = previews.frame(position);
+            final frame = previews.frame(widget.position);
             if (frame == null) return label;
             // The server stretches every image to one size.
-            final shape = this.shape ?? 16 / 9;
+            final shape = widget.shape ?? 16 / 9;
             final width = min(_space.width, _space.height * shape);
             return Column(
               mainAxisSize: MainAxisSize.min,
               children: [
                 ClipRRect(
                   borderRadius: const BorderRadius.vertical(top: Radius.circular(6)),
-                  child: CustomPaint(size: Size(width, width / shape), painter: _FramePainter(frame)),
+                  child: CustomPaint(size: Size(width, width / shape), painter: _painter(frame)),
                 ),
                 ConstrainedBox(
                   constraints: BoxConstraints(maxWidth: _space.width),
@@ -202,26 +233,35 @@ class _Preview extends StatelessWidget {
 }
 
 class _FramePainter extends CustomPainter {
-  _FramePainter(this.frame);
+  _FramePainter(this.image, this.place, {required this.exact});
 
-  final PreviewFrame frame;
+  /// Null for an empty box, which must be visible on a black video.
+  final ui.Image? image;
+  final Rect place;
+
+  /// False while another picture stands in for the right one; it is dimmed.
+  final bool exact;
 
   @override
   void paint(Canvas canvas, Size size) {
-    final image = frame.image;
-    // Half a pixel less, or the edge of the next image would shine through.
-    if (image != null) {
-      canvas.drawImageRect(
-        image,
-        frame.place.deflate(0.5),
-        Offset.zero & size,
-        Paint()..filterQuality = FilterQuality.medium,
-      );
+    final image = this.image;
+    if (image == null) {
+      canvas.drawRect(Offset.zero & size, Paint()..color = Colors.white24);
+      return;
     }
+    // Half a pixel less, or the edge of the next image would shine through.
+    canvas.drawImageRect(
+      image,
+      place.deflate(0.5),
+      Offset.zero & size,
+      Paint()
+        ..filterQuality = FilterQuality.medium
+        ..color = Colors.black.withValues(alpha: exact ? 1 : 0.6),
+    );
   }
 
   @override
-  bool shouldRepaint(_FramePainter old) => old.frame != frame;
+  bool shouldRepaint(_FramePainter old) => old.image != image || old.place != place || old.exact != exact;
 }
 
 class _BarPainter extends CustomPainter {
