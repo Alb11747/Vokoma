@@ -291,10 +291,13 @@ void main() {
         expect(calls, isEmpty, reason: 'the check is running');
         if (playing) service.reservePlayer();
         await check;
-        for (var i = 0; i < 50 && (calls.isEmpty || service.installing); i++) {
-          await Future<void>.delayed(const Duration(milliseconds: 10));
-        }
-        expect(calls, playing ? isEmpty : ['install']);
+        // The check has told that it is over; the next to tell is the install.
+        final done = Completer<void>();
+        service.addListener(() {
+          if (!done.isCompleted) done.complete();
+        });
+        await done.future.timeout(const Duration(seconds: 20));
+        expect(calls, playing ? isEmpty : ['install'], reason: '${service.status} ${service.applyError}');
       }
     });
 
