@@ -371,3 +371,27 @@ test("versions 3 and 4 add jobs and keeps what users did", (t) => {
   assert.equal(version(backup), 2);
   backup.close();
 });
+
+test("version 5 preserves the item and its existing preview job", (t) => {
+  const { path } = fixture(t);
+  let db = openDatabase(path, migrations.slice(0, 4));
+  db.exec(`
+    INSERT INTO item(id,root_id,folder,name,kind) VALUES('i','r','','Clip','stream');
+    INSERT INTO media_file(id,root_id,path,size,mtime,item_id) VALUES('f','r','Clip.ts',7,'8','i');
+    INSERT INTO job(id,kind,file_id,state,created_at) VALUES('p','preview','f','ready',1);
+    INSERT INTO preview VALUES('p',4,'{}');`);
+  db.close();
+  db = openDatabase(path);
+  assert.equal(version(db), migrations.length);
+  assert.equal(
+    db
+      .prepare(
+        "SELECT used_at FROM preview JOIN job ON job_id=id WHERE file_id='f'",
+      )
+      .get()!.used_at,
+    4,
+  );
+  db.exec("INSERT INTO chat_clock VALUES('i','7:8','[]')");
+  assert.deepEqual(db.prepare("PRAGMA foreign_key_check").all(), []);
+  db.close();
+});

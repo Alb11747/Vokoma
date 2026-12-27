@@ -48,6 +48,20 @@ export const configSchema = z.object({
       keepDays: z.number().positive().default(7),
     })
     .prefault({}),
+  chat: z
+    .object({
+      rustlogUrl: z
+        .url({ protocol: /^https?$/ })
+        .refine((value) => {
+          const url = new URL(value);
+          return !url.username && !url.password && !url.search && !url.hash;
+        })
+        .optional(),
+      twitchCredentialsFile: z.string().min(1).optional(),
+      maxTotalGB: z.number().positive().default(2),
+      maxImagesMB: z.number().positive().default(250),
+    })
+    .optional(),
   // Images for the seek bar.
   previews: z
     .object({

@@ -202,3 +202,11 @@ This checks the actual image as non-root with a read-only root filesystem and a
 writable temporary data directory, including `/api/server` and OpenAPI versions.
 
 File content responses include a strong ETag derived from the open file's device, inode, size and nanosecond modification and change times. Send that tag in If-Range with a resume request. A stale or unsupported validator returns the full response so a client can replace its partial safely.
+
+## Recorded chat
+
+Set `chat.rustlogUrl` to the base HTTP(S) URL of the JustLog-compatible server, without a query or credentials. Omit it to disable chat. Only stream items named `[YYYY-MM-DDTHH-mm-ss.sssZ] login - title.ext` qualify. The timestamp is UTC. The server sends the login and time ranges to Rustlog. It looks up current emotes and badges by channel through Twitch, 7TV, BTTV and FFZ. The app fetches images from the same authenticated server as chat.
+
+Optional `chat.twitchCredentialsFile` points to a private JSON file with string fields `clientId` and `clientSecret`. Keep it outside the library and readable only by the server account. Without it the server can still display Twitch emotes tagged in the log and fetch public third-party sets. Twitch badge images and Helix emote lists need credentials. Sets refresh on demand after six hours. A failed refresh keeps the last good set and retries after five minutes.
+
+`chat.maxTotalGB` (default 2) caps compressed chat and `chat.maxImagesMB` (default 250) caps images, both in decimal units. Each evicts the least recently used files first. The server waits until both the last modification and the recording end are at least five minutes old. The first request queues preparation. Poll the status while preparing. A failed range fails the whole download and the queue retries after five minutes. A 404 from Rustlog means an empty range. The messages endpoint takes a half-open interval of up to five minutes in playback milliseconds.
