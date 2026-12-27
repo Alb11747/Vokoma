@@ -194,6 +194,52 @@ void main() {
     await leave(tester);
   });
 
+  testWidgets('only a new remote pause offers a jump, and the jump stays paused', (tester) async {
+    downloads = [download('i1')];
+    answers['/api/sync'] = () => answer([fromServer('i1')]);
+    await start(tester);
+    final engine = engines.single;
+    final offer = find.textContaining('Continue at ');
+    final now = store.item('i1')!.position!.at;
+    Future<void> sync(int time, int seconds, {String device = 'other', String id = 'i1'}) async {
+      final response = answer([fromServer(id)]);
+      response['items'].single['position'] = {'at': now + time, 'positionMs': seconds * 1000, 'deviceId': device};
+      answers['/api/sync'] = () => response;
+      await running!.sync();
+      await tester.pump();
+    }
+
+    await sync(1, 700, id: 'i2');
+    expect(offer, findsNothing);
+    await sync(2, 700, device: 'd');
+    expect(offer, findsNothing);
+    await sync(3, 609);
+    expect(offer, findsNothing);
+    await sync(4, 610);
+    expect(find.text('Continue at 10:10'), findsOneWidget);
+    expect(engine.pendingSeeks, isEmpty);
+    await tester.tap(find.byTooltip('Dismiss'));
+    await tester.pump();
+    await sync(4, 610);
+    expect(offer, findsNothing);
+    await sync(5, 720);
+    await tester.tap(find.text('Continue at 12:00'));
+    await tester.pump();
+    expect(offer, findsNothing);
+    expect(engine.calls, contains('settle 720 exact'));
+    expect(engine.playing, isFalse);
+    engine.finishSeek();
+    await tester.pump();
+    await sync(6, 750);
+    expect(offer, findsOneWidget);
+    await engine.play();
+    await tester.pump();
+    expect(offer, findsNothing);
+    await sync(7, 800);
+    expect(offer, findsNothing);
+    await leave(tester);
+  });
+
   testWidgets('the start screen shows the new place after Back', (tester) async {
     watched('i1');
     downloads = [download('i1')];
@@ -353,6 +399,25 @@ void main() {
     await leave(tester);
   });
 
+  testWidgets('old individual downloads learn their item from file details when available', (tester) async {
+    downloads = [
+      for (final id in ['gone', 'older', 'i1']) download(id, old: true),
+    ];
+    answers['/api/roots'] = () => {
+      'roots': [
+        {'id': 'r1', 'name': 'Anime', 'kind': 'anime'},
+      ],
+    };
+    answers['/api/files/f-gone'] = () => null;
+    answers['/api/files/f-older'] = () => {'sizeBytes': 100};
+    answers['/api/files/f-i1'] = () => {'itemId': 'i1', 'rootId': 'r1', 'folder': 'Season 1'};
+    await start(tester, open: false);
+    expect(store.itemOfFile('f-older'), isNull);
+    final known = store.itemOfFile('f-i1')!;
+    expect([known.itemId, known.place.rootId, known.place.folder, known.place.kind], ['i1', 'r1', 'Season 1', 'anime']);
+    await leave(tester);
+  });
+
   testWidgets('a saved copy that ends has no connection to lose', (tester) async {
     watched('i1');
     downloads = [download('i1')];
@@ -472,6 +537,25 @@ void main() {
         expect(panel, findsNothing);
         expect(engine.calls.lastWhere((c) => c.startsWith('open')), 'open Episode i1.mkv 430');
         expect(engine.playing, playing);
+        await leave(tester);
+        await io(tester);
+      });
+    }
+
+    for (final playing in [true, false]) {
+      testWidgets('remembers a queued ${playing ? 'pause' : 'play'} tap across a network change', (tester) async {
+        final engine = await stream(tester);
+        if (!playing) await engine.pause();
+        final earlier = Completer<void>();
+        engine.pauseAfter = earlier.future;
+        phone(tester).onToggleRequested();
+        expect(engine.playing, playing);
+        phone(tester).onNetwork(false);
+        earlier.complete();
+        await tester.pump();
+        await tester.tap(find.text('Stream this time'));
+        await io(tester);
+        expect((opened(), engine.playing), (2, !playing));
         await leave(tester);
         await io(tester);
       });

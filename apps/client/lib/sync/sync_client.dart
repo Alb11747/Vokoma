@@ -5,6 +5,8 @@ import 'package:flutter/foundation.dart';
 import '../api/api.dart';
 import 'watch_store.dart';
 
+typedef SyncedPosition = ({String itemId, int at, int ms, String? deviceId});
+
 enum SyncResult {
   ok,
 
@@ -32,6 +34,10 @@ class SyncClient {
 
   /// The result of the last attempt, null before the first.
   final result = ValueNotifier<SyncResult?>(null);
+
+  // Only live players need attribution. Older servers omit the device.
+  final _positions = StreamController<SyncedPosition>.broadcast(sync: true);
+  Stream<SyncedPosition> get positions => _positions.stream;
 
   Future<SyncResult>? _running;
   bool _again = false;
@@ -69,6 +75,7 @@ class SyncClient {
   /// After signing out. An answer still on its way is dropped.
   void close() {
     _closed = true;
+    unawaited(_positions.close());
     _retry?.cancel();
   }
 
@@ -111,6 +118,18 @@ class SyncClient {
         // that was in it.
         clockOffset: (answer['serverTime'] as num).round() - deviceTime,
       );
+      if (_positions.hasListener) {
+        for (final item in answer['items'] as List) {
+          if (item['position'] case final Map position) {
+            _positions.add((
+              itemId: item['itemId'] as String,
+              ms: (position['positionMs'] as num).round(),
+              at: (position['at'] as num).round(),
+              deviceId: position['deviceId'] as String?,
+            ));
+          }
+        }
+      }
       if (answer['more'] != true && !batch.more && !moved) return;
     }
   }

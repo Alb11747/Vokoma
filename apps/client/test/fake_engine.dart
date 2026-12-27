@@ -139,12 +139,13 @@ class FakeEngine implements PlayerEngine {
     _setPlaying(false);
   }
 
-  /// An earlier command that [pause] waits for.
+  /// An earlier command that [pause] and [playOrPause] wait for.
   Future<void>? pauseAfter;
 
   @override
   Future<void> playOrPause() async {
     calls.add('playOrPause');
+    if (pauseAfter case final earlier?) await earlier;
     _setPlaying(!playing);
   }
 

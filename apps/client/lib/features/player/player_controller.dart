@@ -82,7 +82,7 @@ class PlayerController {
     if (isRepeat && !action.repeats) return null;
     switch (action) {
       case TogglePlay():
-        await engine.playOrPause();
+        await togglePlay();
         return null;
       case SeekBy(:final offset):
         touchSeek(position + offset, mode: SeekMode.exact);
@@ -152,10 +152,15 @@ class PlayerController {
     seekTarget.dispose();
   }
 
-  Duration get position => seekTarget.value ?? _openedAt ?? engine.position;
+  // A failed seek can settle at the old time after the stream was closed.
+  Duration? _suspendedAt;
+  Duration get position => _suspendedAt ?? seekTarget.value ?? _openedAt ?? engine.position;
 
   /// Call right after the engine opened a file at [start].
-  void opened(Duration start) => _openedAt = start;
+  void opened(Duration start) {
+    _suspendedAt = null;
+    _openedAt = start;
+  }
 
   bool get scrubbing => _scrubResumes != null;
 
@@ -251,6 +256,21 @@ class PlayerController {
     if (!held.playing) unawaited(engine.pause());
   }
 
+  // A second tap can arrive before the first command finishes. Only the
+  // last command can clear the intent used when reopening the stream.
+  bool? _wantedPlaying;
+  int _toggle = 0;
+
+  Future<void> togglePlay() async {
+    final command = ++_toggle;
+    _wantedPlaying = !(_wantedPlaying ?? engine.playing);
+    try {
+      await engine.playOrPause();
+    } finally {
+      if (command == _toggle) _wantedPlaying = null;
+    }
+  }
+
   /// Whether a [pause] is on its way. The engine may be busy with an earlier
   /// command and still say that it plays.
   bool _pausing = false;
@@ -265,8 +285,10 @@ class PlayerController {
 
   /// Ends any touch in progress and pauses. Returns whether the video was
   /// playing; [playing] says it when the engine has stopped by itself.
-  bool suspend({bool? playing}) {
-    playing = !_pausing && (_held?.playing ?? _scrubResumes ?? playing ?? engine.playing);
+  bool suspend({bool? playing, Duration? at}) {
+    _suspendedAt = at ?? position;
+    playing = !_pausing && (_held?.playing ?? _scrubResumes ?? _wantedPlaying ?? playing ?? engine.playing);
+    _wantedPlaying = null;
     holdEnd();
     _scrubResumes = null;
     _nextSeek = null;
