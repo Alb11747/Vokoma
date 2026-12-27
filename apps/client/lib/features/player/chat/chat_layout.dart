@@ -76,6 +76,7 @@ class _ChatLayoutState extends State<ChatLayout> {
   Future<void> _ask() async {
     _stop();
     final request = _request = Completer<void>();
+    var retry = false;
     try {
       final status = await widget.api.chatStatus(widget.fileId, request.future);
       if (request.isCompleted) return;
@@ -87,15 +88,18 @@ class _ChatLayoutState extends State<ChatLayout> {
     } catch (error) {
       if (request.isCompleted) return;
       debugPrint('Chat unavailable: ${error.runtimeType}');
-      // Old servers lack this route. Keep polling through transient failures
-      // once the server has confirmed that preparation is in progress.
-      if (error is ApiException && error.statusCode == 404) setState(() => _state = 'none');
+      // Old servers lack this route. Any other failure may pass.
+      if (error is ApiException && error.statusCode == 404) {
+        setState(() => _state = 'none');
+      } else {
+        retry = true;
+      }
     }
-    if (_state == 'preparing') {
+    if (_state == 'failed') {
+      _poll = Timer(const Duration(minutes: 1), _ask);
+    } else if (_state == 'preparing' || retry) {
       _poll = Timer(Duration(seconds: _delay), _ask);
       _delay = min(30, _delay * 2);
-    } else if (_state == 'failed') {
-      _poll = Timer(const Duration(minutes: 1), _ask);
     }
   }
 
