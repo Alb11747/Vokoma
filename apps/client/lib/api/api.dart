@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:http/http.dart' as http;
 
@@ -158,16 +159,46 @@ class Api {
     return response.bodyBytes;
   }
 
+  Future<Map<String, dynamic>> chatStatus(String fileId, Future<void> abort) async =>
+      _decode(await _abortable('GET', ['files', fileId, 'chat'], headers: const {}, abort: abort));
+
+  Future<List<Map<String, dynamic>>> chatMessages(String fileId, int from, int to, Future<void> abort) async {
+    final response = await _abortable(
+      'GET',
+      ['files', fileId, 'chat', 'messages'],
+      query: {'fromMs': '$from', 'toMs': '$to'},
+      headers: const {},
+      abort: abort,
+    );
+    if (response.statusCode != 200) _decode(response);
+    // A busy minute takes more than a frame to decode. Keep it off the UI isolate.
+    return compute(_messages, response.bodyBytes);
+  }
+
+  static List<Map<String, dynamic>> _messages(Uint8List bytes) =>
+      (jsonDecode(utf8.decode(bytes)) as List).cast<Map<String, dynamic>>();
+
+  Future<Uint8List> chatImage(String path, Future<void> abort) async {
+    // Only accept the proxy route. Never send a token to a URL supplied by a message.
+    if (!RegExp(r'^/api/chat/images/(twitch|badge|7tv|bttv|ffz)/[a-zA-Z0-9_-]{1,80}$').hasMatch(path)) {
+      throw const FormatException('Invalid chat image path');
+    }
+    final response = await _abortable('GET', path.split('/').sublist(2), headers: const {}, abort: abort);
+    if (response.statusCode != 200) _decode(response);
+    return response.bodyBytes;
+  }
+
   /// Sends a request that ends with an error once [abort] completes, so that
   /// it uses no more data.
   Future<http.Response> _abortable(
     String method,
     List<String> path, {
     required Map<String, String> headers,
+    Map<String, String>? query,
     String body = '',
     required Future<void> abort,
   }) async {
-    final uri = _apiUri(server, path);
+    final uri = _apiUri(server, path, query: query);
     final aborted = abort.then<String>((_) => throw http.RequestAbortedException(uri))..ignore();
     Future<http.Response> send(Future<String> token) async {
       // Refreshing the token cannot be aborted, but nothing is sent after it.

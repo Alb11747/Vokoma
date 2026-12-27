@@ -8,6 +8,7 @@ import '../../../engine/player_engine.dart';
 import '../../../format.dart';
 import '../../../sync/watch_state.dart';
 import '../chapters.dart';
+import '../chat/heatmap.dart';
 import '../previews.dart';
 
 /// The seek bar of the touch controls, with the file's chapters as gaps and
@@ -20,6 +21,7 @@ class SeekBar extends StatefulWidget {
     required this.duration,
     required this.chapters,
     this.watched = const [],
+    this.heatmap = const [],
     this.previews,
     this.shape,
     required this.onStart,
@@ -32,6 +34,7 @@ class SeekBar extends StatefulWidget {
   final Duration duration;
   final List<Chapter> chapters;
   final List<WatchRange> watched;
+  final List<double> heatmap;
 
   final Previews? previews;
 
@@ -109,6 +112,16 @@ class _SeekBarState extends State<SeekBar> {
             child: Stack(
               clipBehavior: Clip.none,
               children: [
+                if (widget.heatmap.isNotEmpty)
+                  Positioned(
+                    bottom: 20,
+                    left: 0,
+                    right: 0,
+                    height: 24,
+                    child: IgnorePointer(
+                      child: RepaintBoundary(child: CustomPaint(painter: ChatHeatmap(widget.heatmap))),
+                    ),
+                  ),
                 CustomPaint(
                   size: Size(width, 36),
                   painter: _BarPainter(

@@ -184,6 +184,22 @@ class FakeServer {
       return _json(res, 200, answer);
     }
 
+    if (path == '/api/files/f1/chat') {
+      return _json(res, 200, {
+        'state': 'ready',
+        'heatmap': [2],
+      });
+    }
+    if (path == '/api/files/f1/chat/messages') {
+      res.headers.contentType = ContentType.json;
+      res.write('[{"positionMs":42}]');
+      return res.close();
+    }
+    if (path == '/api/chat/images/7tv/wave') {
+      res.add([1, 2, 3]);
+      return res.close();
+    }
+
     if (path == '/api/files/f1/content') return _content(request);
 
     if (path == '/api/diagnostics/benchmark' && request.method == 'POST') {

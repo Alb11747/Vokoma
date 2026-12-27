@@ -1,0 +1,314 @@
+import 'dart:async';
+import 'dart:math';
+import 'dart:typed_data';
+
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+import 'package:vokoma/api/api.dart';
+import 'package:vokoma/features/player/chat/chat_layout.dart';
+import 'package:vokoma/features/player/chat/heatmap.dart';
+import 'package:vokoma/features/player/chat/message.dart';
+import 'package:vokoma/features/player/player_controller.dart';
+import 'package:vokoma/features/player/player_settings.dart';
+import 'package:vokoma/features/player/stream_gate.dart';
+import 'package:vokoma/features/player/touch/seek_bar.dart';
+import 'package:vokoma/features/player/touch/touch_player.dart';
+
+import 'fake_engine.dart';
+
+typedef RowData = Map<String, dynamic>;
+
+RowData message(int ms) {
+  final i = ms ~/ 1000;
+  return {
+    'id': '$ms',
+    'positionMs': ms,
+    'displayName': ['Pine', 'Echo', 'June', 'Sky', 'Dune'][i % 5],
+    'colour': ['#32d9bc', '#987aff', '#f09e45', '#66afff', '#ee76ae'][i % 5],
+    'deleted': i % 13 == 4,
+    'replyParent': i % 7 == 3 ? {'displayName': 'Sky', 'text': 'Did we get a new best?'} : null,
+    'badges': [
+      if (i % 6 == 0) {'name': 'Mod', 'image': '/api/chat/images/badge/mod'},
+    ],
+    'pieces': [
+      {
+        'text': [
+          'What a finish!',
+          'That was close',
+          'First try?',
+          'Watch the timer',
+          'One more run',
+          'I thought we were done there',
+          'That last jump though',
+          'Look at the split',
+          'Just in time',
+          'New record!',
+          'Two seconds faster',
+        ][i % 11],
+      },
+      if (i % 5 == 0) {'text': ' '},
+      if (i % 5 == 0) {'text': 'Wave', 'image': '/api/chat/images/7tv/wave'},
+    ],
+  };
+}
+
+class ChatApi implements Api {
+  String state = 'ready';
+  int polls = 0;
+  int images = 0;
+  final ranges = <(int, int)>[];
+  Completer<List<RowData>>? pending;
+  bool aborted = false;
+
+  @override
+  Future<RowData> chatStatus(String fileId, Future<void> abort) async {
+    polls++;
+    if (state == 'old') throw const ApiException(404, 'missing', '');
+    return {
+      'state': state,
+      'heatmap': List.generate(240, (i) => (10 + 6 * sin(i / 10) + 4 * sin(i / 3) + i % 5).round()),
+    };
+  }
+
+  @override
+  Future<List<RowData>> chatMessages(String fileId, int from, int to, Future<void> abort) async {
+    ranges.add((from, to));
+    if (pending case final wait?) {
+      pending = null;
+      unawaited(abort.then((_) => aborted = true));
+      return wait.future;
+    }
+    return [for (var i = from; i < to; i += 1000) message(i)];
+  }
+
+  @override
+  Future<Uint8List> chatImage(String path, Future<void> abort) async {
+    images++;
+    throw const FormatException('unavailable');
+  }
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+void main() {
+  late ChatApi api;
+  late FakeEngine engine;
+  late PlayerController controller;
+  late PlayerSettings settings;
+  const tall = Size(390, 844), wide = Size(844, 390);
+  setUp(() async {
+    SharedPreferences.setMockInitialValues({});
+    PlayerSettings.reset();
+    settings = await PlayerSettings.load();
+    api = ChatApi();
+    engine = FakeEngine()
+      ..duration = const Duration(minutes: 20)
+      ..position = const Duration(seconds: 350);
+    controller = PlayerController(engine);
+  });
+  tearDown(() => controller.dispose());
+
+  Future<void> show(WidgetTester t, {bool enabled = true, bool pip = false}) async {
+    t.view.devicePixelRatio = 1;
+    t.view.physicalSize = tall;
+    addTearDown(t.view.reset);
+    await t.pumpWidget(
+      MaterialApp(
+        theme: ThemeData.dark(),
+        home: Scaffold(
+          backgroundColor: Colors.black,
+          body: ChatLayout(
+            api: api,
+            fileId: 'file',
+            controller: controller,
+            settings: settings,
+            enabled: enabled,
+            pip: pip,
+            video: (button, map) => TouchPlayer(
+              controller: controller,
+              settings: settings,
+              title: 'The final run',
+              inPictureInPicture: pip,
+              onPictureInPicture: () {},
+              onRotate: (_) {},
+              showControls: true,
+              chatButton: button,
+              heatmap: map,
+            ),
+          ),
+        ),
+      ),
+    );
+    await t.pump();
+    await t.pump();
+  }
+
+  void move(int seconds) {
+    engine.position = Duration(seconds: seconds);
+    engine.positions.add(engine.position);
+  }
+
+  int newest(WidgetTester t) => t.widgetList<ChatMessage>(find.byType(ChatMessage)).first.message['positionMs'];
+
+  test('a lone peak leaves quieter activity visible and dark names stay readable', () {
+    expect(activity([0, 0]), isEmpty);
+    expect(activity([4, 4, 4, 5000, 4]).first, greaterThan(.5));
+    expect(nameColor('#000000').computeLuminance(), greaterThan(.2));
+  });
+
+  testWidgets('same video through rotation, independent toggles, no chat in PiP', (t) async {
+    await show(t);
+    final video = find.text('video contain');
+    final picture = t.widget(video);
+    final element = t.element(video);
+    expect(t.getSize(find.byType(TouchPlayer)).height, lessThan(300));
+    expect(t.widget<SeekBar>(find.byType(SeekBar)).heatmap, isNotEmpty);
+    t.view.physicalSize = wide;
+    await t.pump();
+    expect(find.byType(ChatMessage), findsNothing);
+    await t.tap(find.byTooltip('Show chat'));
+    await t.pumpAndSettle();
+    expect(t.getSize(find.byType(TouchPlayer)).width, closeTo(563, 1));
+    expect(t.widget(video), same(picture));
+    expect(t.element(video), same(element));
+    t.view.physicalSize = tall;
+    await t.pump();
+    await t.tap(find.byTooltip('Hide chat'));
+    await t.pumpAndSettle();
+    expect(settings.showChat(Orientation.portrait), isFalse);
+    expect(settings.showChat(Orientation.landscape), isTrue);
+    t.view.physicalSize = wide;
+    await t.pump();
+    expect(newest(t), 350000);
+    await settings.setChat(Orientation.portrait, true);
+    await show(t, pip: true);
+    expect(find.byType(ChatMessage), findsNothing);
+    expect(find.byTooltip('Hide chat'), findsNothing);
+    expect(t.element(video), same(element));
+  });
+
+  testWidgets('batched positions, pause, image fallback, seek and stale reply', (t) async {
+    await show(t);
+    expect(api.ranges, [(320000, 380000)]);
+    expect(newest(t), 350000);
+    expect(find.text('Wave'), findsWidgets);
+    await t.pump(const Duration(seconds: 10));
+    expect(newest(t), 350000);
+    move(351);
+    move(352);
+    await t.pump(const Duration(milliseconds: 200));
+    expect(newest(t), 350000);
+    await t.pump(const Duration(milliseconds: 50));
+    expect(newest(t), 352000);
+    final old = api.pending = Completer<List<RowData>>();
+    move(370);
+    await t.pump(const Duration(milliseconds: 250));
+    controller.touchSeek(const Duration(seconds: 600));
+    await t.pump();
+    expect(api.aborted, isTrue);
+    expect(newest(t), 600000);
+    old.complete([message(379000)]);
+    await t.pump();
+    expect(newest(t), 600000);
+    expect(api.ranges.last, (570000, 630000));
+  });
+
+  testWidgets('prefetch adjacent pages, evict the oldest and refill on backward seek', (t) async {
+    await show(t);
+    for (final second in [370, 430]) {
+      move(second);
+      await t.pump(const Duration(milliseconds: 250));
+      await t.pump();
+      expect(newest(t), second * 1000);
+    }
+    expect(api.ranges, [(320000, 380000), (380000, 440000), (440000, 500000)]);
+    controller.touchSeek(const Duration(seconds: 350));
+    await t.pumpAndSettle();
+    expect(api.ranges.last, (320000, 380000));
+    expect(newest(t), 350000);
+  });
+
+  testWidgets('the drag does not load intermediate pages and release resumes following', (t) async {
+    await show(t);
+    await t.drag(find.byType(ListView), const Offset(0, 180));
+    await t.pumpAndSettle();
+    controller.scrubStart();
+    controller.scrubTo(const Duration(seconds: 550));
+    controller.scrubTo(const Duration(seconds: 700));
+    await t.pump(const Duration(seconds: 1));
+    expect(api.ranges, hasLength(1));
+    controller.scrubEnd(const Duration(seconds: 700));
+    engine.finishSeek();
+    await t.pump();
+    move(700);
+    engine.finishSeek();
+    await t.pumpAndSettle();
+    expect(newest(t), 700000);
+    expect(find.text('Back to now'), findsNothing);
+    expect(api.ranges, [(320000, 380000), (670000, 730000)]);
+  });
+
+  testWidgets('scrolling freezes history until Back to now, including across rotation', (t) async {
+    await show(t);
+    await t.drag(find.byType(ListView), const Offset(0, 180));
+    await t.pumpAndSettle();
+    expect(find.text('Back to now'), findsOneWidget);
+    final before = t.state<ScrollableState>(find.byType(Scrollable)).position.pixels;
+    move(670);
+    await t.pump(const Duration(seconds: 1));
+    expect(api.ranges, hasLength(1));
+    t.view.physicalSize = wide;
+    await t.pump();
+    t.view.physicalSize = tall;
+    await t.pumpAndSettle();
+    expect(t.state<ScrollableState>(find.byType(Scrollable)).position.pixels, closeTo(before, 1));
+    await t.tap(find.text('Back to now'));
+    await t.pumpAndSettle();
+    expect(newest(t), 670000);
+  });
+
+  for (final state in ['none', 'old']) {
+    testWidgets('no chat on $state', (t) async {
+      api.state = state;
+      await show(t);
+      expect(t.getSize(find.byType(TouchPlayer)), tall);
+      expect(find.byTooltip('Hide chat'), findsNothing);
+      expect(find.byTooltip('Show chat'), findsNothing);
+      expect(api.ranges, isEmpty);
+    });
+  }
+
+  testWidgets('a saved video on mobile data needs Always allow, and losing access stops chat', (t) async {
+    final gate = StreamGate(streaming: false, alwaysAllow: false, unmetered: false)..allowOnce();
+    await show(t, enabled: gate.mayLoadExtras);
+    expect(api.polls, 0);
+    gate.alwaysAllow = true;
+    await show(t, enabled: gate.mayLoadExtras);
+    expect(api.images, greaterThan(0));
+    final old = api.pending = Completer<List<RowData>>();
+    move(375);
+    await t.pump(const Duration(milliseconds: 250));
+    await show(t, enabled: false);
+    expect(api.aborted, isTrue);
+    old.complete([message(375000)]);
+    await t.pump();
+    expect(find.byType(ChatMessage), findsNothing);
+  });
+
+  testWidgets('preparation backs off and failure allows retry', (t) async {
+    api.state = 'preparing';
+    await show(t);
+    expect(find.text('Preparing chat…'), findsOneWidget);
+    await t.pump(const Duration(seconds: 2));
+    await t.pump(const Duration(seconds: 3));
+    expect(api.polls, 2);
+    api.state = 'failed';
+    await t.pump(const Duration(seconds: 1));
+    api.state = 'ready';
+    await t.tap(find.textContaining('Try again'));
+    await t.pumpAndSettle();
+    expect(newest(t), 350000);
+  });
+}

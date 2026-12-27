@@ -27,6 +27,8 @@ class TouchPlayer extends StatefulWidget {
     required this.inPictureInPicture,
     required this.onPictureInPicture,
     required this.onRotate,
+    this.chatButton,
+    this.heatmap = const [],
     this.watched,
     this.previews,
     this.showControls = false,
@@ -35,6 +37,8 @@ class TouchPlayer extends StatefulWidget {
   final PlayerController controller;
   final PlayerSettings settings;
   final String title;
+  final Widget? chatButton;
+  final List<double> heatmap;
 
   /// Only the picture is drawn then; Android draws the buttons.
   final bool inPictureInPicture;
@@ -68,6 +72,10 @@ class _TouchPlayerState extends State<TouchPlayer> implements TouchActions {
 
   ZoomState _zoom = ZoomState.none;
   bool _crop = false;
+
+  // Resizing the video for chat or rotation must not recreate its surface.
+  late final _contained = _engine.buildView();
+  late final _covered = _engine.buildView(fit: BoxFit.cover);
   bool _rotationLocked = false;
 
   bool _holding = false;
@@ -251,7 +259,7 @@ class _TouchPlayerState extends State<TouchPlayer> implements TouchActions {
               alignment: Alignment.center,
               transform: Matrix4.translationValues(_zoom.offset.dx, _zoom.offset.dy, 0)
                 ..scaleByDouble(_zoom.scale, _zoom.scale, 1, 1),
-              child: _engine.buildView(fit: _crop && !bare ? BoxFit.cover : BoxFit.contain),
+              child: _crop && !bare ? _covered : _contained,
             ),
           ),
           if (!bare) ...[
@@ -345,6 +353,7 @@ class _TouchPlayerState extends State<TouchPlayer> implements TouchActions {
         // Taps on the title belong to the video underneath.
         child: IgnorePointer(child: Text(widget.title, maxLines: 1, overflow: TextOverflow.ellipsis)),
       ),
+      ?widget.chatButton,
       if (widget.onPictureInPicture case final enter?)
         IconButton(
           icon: const Icon(Icons.picture_in_picture_alt, color: Colors.white),
@@ -402,6 +411,7 @@ class _TouchPlayerState extends State<TouchPlayer> implements TouchActions {
               duration: _engine.duration,
               chapters: _engine.chapters,
               watched: widget.watched?.value ?? const [],
+              heatmap: widget.heatmap,
               previews: widget.previews,
               shape: _engine.videoSize?.aspectRatio,
               onStart: () {
