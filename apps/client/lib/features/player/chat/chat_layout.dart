@@ -20,6 +20,7 @@ class ChatLayout extends StatefulWidget {
     required this.enabled,
     required this.pip,
     required this.video,
+    this.desktop = false,
     this.overlay,
   });
 
@@ -30,6 +31,7 @@ class ChatLayout extends StatefulWidget {
   final PlayerSettings settings;
   final bool enabled;
   final bool pip;
+  final bool desktop;
   final Widget Function(Widget? button, List<double> heatmap) video;
 
   @override
@@ -108,7 +110,7 @@ class _ChatLayoutState extends State<ChatLayout> {
     final orientation = MediaQuery.orientationOf(context);
     final portrait = orientation == Orientation.portrait;
     final available = !widget.pip && _state != 'none';
-    final shown = available && widget.settings.showChat(orientation);
+    final shown = available && widget.settings.showChat(orientation, desktop: widget.desktop);
     final button = available
         ? IconButton(
             tooltip: shown ? 'Hide chat' : 'Show chat',
@@ -123,7 +125,8 @@ class _ChatLayoutState extends State<ChatLayout> {
         final size = constraints.biggest;
         final top = MediaQuery.paddingOf(context).top;
         final height = min(size.height * .65, max(210.0, size.width * 9 / 16) + top);
-        final width = size.width * 2 / 3;
+        // A third is right for a phone, and too much for a wide window.
+        final width = max(size.width * 2 / 3, size.width - 400);
         return Stack(
           fit: StackFit.expand,
           children: [

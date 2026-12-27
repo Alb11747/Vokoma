@@ -138,7 +138,13 @@ void main() {
   });
   tearDown(() => controller.dispose());
 
-  Future<void> show(WidgetTester t, {bool enabled = true, bool pip = false, Widget? overlay}) async {
+  Future<void> show(
+    WidgetTester t, {
+    bool enabled = true,
+    bool pip = false,
+    bool desktop = false,
+    Widget? overlay,
+  }) async {
     t.view.devicePixelRatio = 1;
     t.view.physicalSize = tall;
     addTearDown(t.view.reset);
@@ -154,6 +160,7 @@ void main() {
             settings: settings,
             enabled: enabled,
             pip: pip,
+            desktop: desktop,
             overlay: overlay,
             video: (button, map) => TouchPlayer(
               controller: controller,
@@ -216,6 +223,19 @@ void main() {
     expect(find.byType(ChatMessage), findsNothing);
     expect(find.byTooltip('Hide chat'), findsNothing);
     expect(t.element(video), same(element));
+  });
+
+  testWidgets('a wide window shows chat at once, 400 wide, until it is hidden', (t) async {
+    await show(t, desktop: true);
+    t.view.physicalSize = const Size(1600, 900);
+    await t.pump();
+    await t.pump();
+    expect(find.byType(ChatMessage), findsWidgets);
+    expect(t.getSize(find.byType(TouchPlayer)), const Size(1200, 900));
+    await t.tap(find.byTooltip('Hide chat'));
+    await t.pump();
+    expect(find.byType(ChatMessage), findsNothing);
+    expect(t.getSize(find.byType(TouchPlayer)), const Size(1600, 900));
   });
 
   testWidgets('batched positions, pause, image fallback, seek and stale reply', (t) async {

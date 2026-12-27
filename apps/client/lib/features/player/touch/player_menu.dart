@@ -9,7 +9,8 @@ import '../tracks.dart';
 
 enum _Page { main, speed, audio, subtitles }
 
-/// The ⋮ menu: speed, crop to fill, audio, subtitles and lock rotation.
+/// The ⋮ menu: speed, crop to fill, audio, subtitles, night mode and lock
+/// rotation.
 class PlayerMenu extends StatefulWidget {
   const PlayerMenu({
     super.key,
@@ -25,7 +26,9 @@ class PlayerMenu extends StatefulWidget {
   final bool crop;
   final ValueChanged<bool> onCrop;
   final bool rotationLocked;
-  final ValueChanged<bool> onLockRotation;
+
+  /// Null where the screen does not turn.
+  final ValueChanged<bool>? onLockRotation;
   final ValueChanged<bool> onNight;
 
   @override
@@ -106,15 +109,16 @@ class _PlayerMenuState extends State<PlayerMenu> {
           widget.onNight(value);
         },
       ),
-      SwitchListTile(
-        secondary: const Icon(Icons.screen_lock_rotation),
-        title: const Text('Lock rotation'),
-        value: _locked,
-        onChanged: (value) {
-          setState(() => _locked = value);
-          widget.onLockRotation(value);
-        },
-      ),
+      if (widget.onLockRotation case final lock?)
+        SwitchListTile(
+          secondary: const Icon(Icons.screen_lock_rotation),
+          title: const Text('Lock rotation'),
+          value: _locked,
+          onChanged: (value) {
+            setState(() => _locked = value);
+            lock(value);
+          },
+        ),
     ];
   }
 

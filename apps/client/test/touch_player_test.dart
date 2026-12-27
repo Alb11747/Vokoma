@@ -1,6 +1,8 @@
 import 'dart:async';
 
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:vokoma/engine/player_engine.dart';
@@ -192,5 +194,104 @@ void main() {
     await tester.pump(const Duration(milliseconds: 150));
     expect(find.byType(IconButton), findsNothing);
     expect(find.text('video contain'), findsOneWidget);
+  });
+
+  group('with a mouse', () {
+    var fullscreen = 0;
+    late TestGesture mouse;
+
+    Future<void> showDesktop(WidgetTester tester) async {
+      fullscreen = 0;
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: TouchPlayer(
+              controller: PlayerController(engine),
+              settings: settings,
+              title: 'Episode 1',
+              inPictureInPicture: false,
+              onPictureInPicture: null,
+              onFullscreen: () => fullscreen++,
+            ),
+          ),
+        ),
+      );
+      mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+      await mouse.addPointer(location: const Offset(400, 300));
+      addTearDown(mouse.removePointer);
+      await tester.pump();
+    }
+
+    Future<void> move(WidgetTester tester, Offset to) async {
+      await mouse.moveTo(to);
+      await tester.pump(const Duration(milliseconds: 150));
+    }
+
+    testWidgets('moving shows the controls, resting hides them and the pointer', (tester) async {
+      await showDesktop(tester);
+      await move(tester, const Offset(410, 300));
+      expect(pause, findsOneWidget);
+      MouseCursor cursor() => RendererBinding.instance.mouseTracker.debugDeviceActiveCursor(1)!;
+      expect(cursor(), isNot(SystemMouseCursors.none));
+      await tester.pump(TouchPlayer.hideAfter);
+      await tester.pump(const Duration(milliseconds: 150));
+      expect(pause, findsNothing);
+      expect(cursor(), SystemMouseCursors.none);
+      await move(tester, const Offset(410, 300));
+      expect(pause, findsNothing, reason: 'the mouse did not move');
+    });
+
+    testWidgets('a click or a long press on the video does nothing', (tester) async {
+      await showDesktop(tester);
+      await move(tester, const Offset(700, 300));
+      for (var i = 0; i < 2; i++) {
+        await mouse.down(const Offset(700, 300));
+        await mouse.up();
+        await tester.pump(const Duration(milliseconds: 100));
+      }
+      await mouse.down(const Offset(700, 300));
+      await tester.pump(const Duration(seconds: 1));
+      await mouse.up();
+      expect(engine.calls, isEmpty);
+      expect(engine.playing, isTrue);
+      expect(pause, findsOneWidget);
+    });
+
+    testWidgets('the buttons pause, mute and change fullscreen; nothing turns the screen', (tester) async {
+      await showDesktop(tester);
+      await move(tester, const Offset(410, 300));
+      await tester.tap(find.byTooltip('Fullscreen'), kind: PointerDeviceKind.mouse);
+      expect(fullscreen, 1);
+      await tester.tap(find.byTooltip('Mute'), kind: PointerDeviceKind.mouse);
+      expect(engine.muted, isTrue);
+      await tester.tap(pause, kind: PointerDeviceKind.mouse);
+      expect(engine.playing, isFalse);
+      await tester.tap(find.byTooltip('More'), kind: PointerDeviceKind.mouse);
+      await tester.pumpAndSettle();
+      expect(find.text('Speed'), findsOneWidget);
+      expect(find.text('Lock rotation'), findsNothing);
+    });
+
+    testWidgets('the seek bar shows the time under the mouse and a click goes there', (tester) async {
+      await showDesktop(tester);
+      await move(tester, const Offset(410, 300));
+      final bar = tester.getRect(find.byType(SeekBar));
+      await move(tester, bar.center);
+      expect(find.text('10:00'), findsOneWidget);
+      expect(engine.calls, isEmpty);
+      await mouse.down(bar.center);
+      await mouse.up();
+      expect(engine.calls.single, startsWith('settle 600'));
+      engine.finishSeek();
+      await move(tester, const Offset(410, 300));
+      expect(find.text('10:00'), findsNothing);
+      await tester.pump(const Duration(seconds: 1));
+    });
+
+    testWidgets('a finger still toggles the controls', (tester) async {
+      await showDesktop(tester);
+      await tap(tester);
+      expect(pause, findsOneWidget);
+    });
   });
 }

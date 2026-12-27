@@ -11,9 +11,9 @@ import '../chapters.dart';
 import '../chat/heatmap.dart';
 import '../previews.dart';
 
-/// The seek bar of the touch controls, with the file's chapters as gaps and
-/// watched parts brighter. While the finger moves, the time and a preview image are
-/// above it.
+/// The seek bar, with the file's chapters as gaps and watched parts brighter.
+/// While a finger moves on it or the mouse is over it, the time and a preview
+/// image are above it.
 class SeekBar extends StatefulWidget {
   const SeekBar({
     super.key,
@@ -56,6 +56,9 @@ class SeekBar extends StatefulWidget {
 class _SeekBarState extends State<SeekBar> {
   Duration? _drag;
 
+  /// The place under the mouse.
+  Duration? _hover;
+
   /// The controls can go away under the finger, for example when the network
   /// changes. The drag must still end, or the video would stay paused.
   @override
@@ -77,6 +80,7 @@ class _SeekBarState extends State<SeekBar> {
     final total = widget.duration;
     final position = _drag ?? widget.position;
     final fraction = total > Duration.zero ? (position.inMicroseconds / total.inMicroseconds).clamp(0.0, 1.0) : 0.0;
+    final shown = _drag ?? _hover;
     void step(int seconds) => widget.onSeek(position + Duration(seconds: seconds));
     return Semantics(
       slider: true,
@@ -91,68 +95,78 @@ class _SeekBarState extends State<SeekBar> {
           final width = constraints.maxWidth;
           Duration at(Offset local) => total * (local.dx / width).clamp(0.0, 1.0);
           final enabled = total > Duration.zero;
-          return GestureDetector(
-            behavior: HitTestBehavior.opaque,
-            onTapUp: enabled ? (d) => widget.onSeek(at(d.localPosition)) : null,
-            onHorizontalDragStart: enabled
-                ? (d) {
-                    setState(() => _drag = at(d.localPosition));
-                    widget.onStart();
-                    widget.onMove(_drag!);
-                  }
-                : null,
-            onHorizontalDragUpdate: enabled
-                ? (d) {
-                    setState(() => _drag = at(d.localPosition));
-                    widget.onMove(_drag!);
-                  }
-                : null,
-            onHorizontalDragEnd: (_) => _end(),
-            onHorizontalDragCancel: _end,
-            child: Stack(
-              clipBehavior: Clip.none,
-              children: [
-                if (widget.heatmap.isNotEmpty)
-                  Positioned(
-                    bottom: 20,
-                    left: 0,
-                    right: 0,
-                    height: 24,
-                    child: IgnorePointer(
-                      child: RepaintBoundary(child: CustomPaint(painter: ChatHeatmap(widget.heatmap))),
-                    ),
-                  ),
-                CustomPaint(
-                  size: Size(width, 36),
-                  painter: _BarPainter(
-                    fraction: fraction,
-                    gaps: [
-                      if (enabled)
-                        for (final c in widget.chapters)
-                          if (c.start > Duration.zero && c.start < total) c.start.inMicroseconds / total.inMicroseconds,
-                    ],
-                    watched: enabled ? widget.watched : const [],
-                    durationMs: total.inMilliseconds,
-                    active: _drag != null,
-                    color: Theme.of(context).colorScheme.primary,
-                  ),
-                ),
-                if (_drag != null)
-                  Positioned(
-                    bottom: 40,
-                    left: 0,
-                    right: 0,
-                    child: Align(
-                      alignment: Alignment(fraction * 2 - 1, 0),
-                      child: _Preview(
-                        position: position,
-                        chapter: chapterAt(widget.chapters, position)?.title,
-                        previews: widget.previews,
-                        shape: widget.shape,
+          return MouseRegion(
+            cursor: enabled ? SystemMouseCursors.click : MouseCursor.defer,
+            onEnter: (_) => widget.previews?.retry(),
+            onHover: enabled ? (e) => setState(() => _hover = at(e.localPosition)) : null,
+            onExit: (_) => setState(() => _hover = null),
+            child: GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              onTapUp: enabled ? (d) => widget.onSeek(at(d.localPosition)) : null,
+              onHorizontalDragStart: enabled
+                  ? (d) {
+                      setState(() {
+                        _drag = at(d.localPosition);
+                        _hover = null;
+                      });
+                      widget.onStart();
+                      widget.onMove(_drag!);
+                    }
+                  : null,
+              onHorizontalDragUpdate: enabled
+                  ? (d) {
+                      setState(() => _drag = at(d.localPosition));
+                      widget.onMove(_drag!);
+                    }
+                  : null,
+              onHorizontalDragEnd: (_) => _end(),
+              onHorizontalDragCancel: _end,
+              child: Stack(
+                clipBehavior: Clip.none,
+                children: [
+                  if (widget.heatmap.isNotEmpty)
+                    Positioned(
+                      bottom: 20,
+                      left: 0,
+                      right: 0,
+                      height: 24,
+                      child: IgnorePointer(
+                        child: RepaintBoundary(child: CustomPaint(painter: ChatHeatmap(widget.heatmap))),
                       ),
                     ),
+                  CustomPaint(
+                    size: Size(width, 36),
+                    painter: _BarPainter(
+                      fraction: fraction,
+                      gaps: [
+                        if (enabled)
+                          for (final c in widget.chapters)
+                            if (c.start > Duration.zero && c.start < total)
+                              c.start.inMicroseconds / total.inMicroseconds,
+                      ],
+                      watched: enabled ? widget.watched : const [],
+                      durationMs: total.inMilliseconds,
+                      active: _drag != null,
+                      color: Theme.of(context).colorScheme.primary,
+                    ),
                   ),
-              ],
+                  if (shown != null && enabled)
+                    Positioned(
+                      bottom: 40,
+                      left: 0,
+                      right: 0,
+                      child: Align(
+                        alignment: Alignment((shown.inMicroseconds / total.inMicroseconds).clamp(0.0, 1.0) * 2 - 1, 0),
+                        child: _Preview(
+                          position: shown,
+                          chapter: chapterAt(widget.chapters, shown)?.title,
+                          previews: widget.previews,
+                          shape: widget.shape,
+                        ),
+                      ),
+                    ),
+                ],
+              ),
             ),
           );
         },
@@ -173,7 +187,7 @@ class _Preview extends StatefulWidget {
   State<_Preview> createState() => _PreviewState();
 }
 
-/// Lives as long as the drag.
+/// Lives as long as the drag or the visit of the mouse.
 class _PreviewState extends State<_Preview> {
   /// The picture shown last. A handle of its own, because [Previews] disposes
   /// sheets that it drops.

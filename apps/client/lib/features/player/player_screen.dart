@@ -36,8 +36,7 @@ enum _Hold {
   failed,
 }
 
-/// Plays one file. Keyboard: the M0 hotkeys. Mouse clicks on the video do
-/// nothing. Touch (Android): see [TouchPlayer].
+/// Plays one file. Keyboard: the M0 hotkeys. Mouse and touch: see [TouchPlayer].
 class PlayerScreen extends StatefulWidget {
   const PlayerScreen({
     super.key,
@@ -608,39 +607,40 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
         child: Stack(
           fit: StackFit.expand,
           children: [
-            // On desktop nothing takes pointer input, so clicks on the video
-            // do nothing.
-            if (_host case final host?)
-              ChatLayout(
-                api: widget.api,
-                fileId: widget.file.fileId,
+            ChatLayout(
+              api: widget.api,
+              fileId: widget.file.fileId,
+              controller: _controller,
+              settings: widget.settings,
+              enabled:
+                  widget.place?.kind == 'stream' && _opened && !_offline && _blocked == null && _gate.mayLoadExtras,
+              pip: _inPip,
+              desktop: !PlayerHost.supported,
+              overlay: offer,
+              video: (button, heatmap) => TouchPlayer(
+                chatButton: button,
+                heatmap: heatmap,
                 controller: _controller,
                 settings: widget.settings,
-                enabled:
-                    widget.place?.kind == 'stream' && _opened && !_offline && _blocked == null && _gate.mayLoadExtras,
-                pip: _inPip,
-                overlay: offer,
-                video: (button, heatmap) => TouchPlayer(
-                  chatButton: button,
-                  heatmap: heatmap,
-                  controller: _controller,
-                  settings: widget.settings,
-                  title: widget.file.name,
-                  inPictureInPicture: _inPip,
-                  onPictureInPicture: _pipAvailable ? _enterPip : null,
-                  onRotate: (rotation) => unawaited(host.rotate(rotation)),
-                  watched: _recorder.ranges,
-                  previews: _previews,
-                  showControls: !widget.play,
-                ),
-              )
-            else
-              _engine.buildView(),
-            if (_host == null && offer != null) offer,
+                title: widget.file.name,
+                inPictureInPicture: _inPip,
+                onPictureInPicture: _pipAvailable ? _enterPip : null,
+                onRotate: switch (_host) {
+                  final host? => (rotation) => unawaited(host.rotate(rotation)),
+                  null => null,
+                },
+                onFullscreen: PlayerHost.supported ? null : () => unawaited(_setFullscreen(!_fullscreen)),
+                fullscreen: _fullscreen,
+                watched: _recorder.ranges,
+                previews: _previews,
+                // On a computer nothing else would tell that there are controls.
+                showControls: !widget.play || !PlayerHost.supported,
+              ),
+            ),
             if (_osd != null)
               Positioned(
                 left: 16,
-                top: 16,
+                top: 56, // Below the title.
                 child: _Osd(controller: _controller, message: _osd!),
               ),
             if (_blocked != null && !_gate.allowed)
