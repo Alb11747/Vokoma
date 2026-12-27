@@ -38,6 +38,11 @@ class PlayerSettings extends ChangeNotifier {
   bool get allowMetered => _prefs.getBool('player.allowMetered') ?? false;
   Future<void> setAllowMetered(bool allow) => _save(_prefs.setBool('player.allowMetered', allow));
 
+  bool showChat(Orientation orientation) =>
+      _prefs.getBool('player.chat.${orientation.name}') ?? orientation == Orientation.portrait;
+  Future<void> setChat(Orientation orientation, bool show) =>
+      _save(_prefs.setBool('player.chat.${orientation.name}', show));
+
   /// Makes quiet parts louder and loud ones quieter.
   bool get nightMode => _prefs.getBool('player.nightMode') ?? false;
   Future<void> setNightMode(bool on) => _save(_prefs.setBool('player.nightMode', on));

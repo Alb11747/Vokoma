@@ -13,6 +13,7 @@ import '../../platform/player_host.dart';
 import '../../platform/window.dart';
 import '../../sync/sync_client.dart';
 import '../../sync/watch_state.dart';
+import 'chat/chat_layout.dart';
 import 'connection_watch.dart';
 import 'hotkeys.dart';
 import 'player_controller.dart';
@@ -353,7 +354,9 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
         await _engine.tracksStream.firstWhere((t) => t.isNotEmpty, orElse: () => const []);
       }
       if (outdated()) return;
-      _opened = true;
+      // Only request chat once the controller knows the resume position and
+      // the host has reported whether this network is metered.
+      if (!_opened) setState(() => _opened = true);
       // The gain must be there before the first sound. Usually the answer came
       // while the file was opened; a slow one is left for the next time.
       if (_controller.loudness == null) {
@@ -598,16 +601,27 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
             // On desktop nothing takes pointer input, so clicks on the video
             // do nothing.
             if (_host case final host?)
-              TouchPlayer(
+              ChatLayout(
+                api: widget.api,
+                fileId: widget.file.fileId,
                 controller: _controller,
                 settings: widget.settings,
-                title: widget.file.name,
-                inPictureInPicture: _inPip,
-                onPictureInPicture: _pipAvailable ? _enterPip : null,
-                onRotate: (rotation) => unawaited(host.rotate(rotation)),
-                watched: _recorder.ranges,
-                previews: _previews,
-                showControls: !widget.play,
+                enabled:
+                    widget.place?.kind == 'stream' && _opened && !_offline && _blocked == null && _gate.mayLoadExtras,
+                pip: _inPip,
+                video: (button, heatmap) => TouchPlayer(
+                  chatButton: button,
+                  heatmap: heatmap,
+                  controller: _controller,
+                  settings: widget.settings,
+                  title: widget.file.name,
+                  inPictureInPicture: _inPip,
+                  onPictureInPicture: _pipAvailable ? _enterPip : null,
+                  onRotate: (rotation) => unawaited(host.rotate(rotation)),
+                  watched: _recorder.ranges,
+                  previews: _previews,
+                  showControls: !widget.play,
+                ),
               )
             else
               _engine.buildView(),

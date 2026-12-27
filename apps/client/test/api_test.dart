@@ -53,6 +53,23 @@ void main() {
     });
   });
 
+  test('chat uses authenticated routes, including after an image gets a 401', () async {
+    final api = await login();
+    final abort = Completer<void>();
+    expect((await api.chatStatus('f1', abort.future))['state'], 'ready');
+    expect((await api.chatMessages('f1', 10, 50, abort.future)).single['positionMs'], 42);
+    expect(server.requests.last.uri.queryParameters, {'fromMs': '10', 'toMs': '50'});
+    server.expireAccessTokens();
+    expect(await api.chatImage('/api/chat/images/7tv/wave', abort.future), [1, 2, 3]);
+    expect(server.requests.last.auth, 'Bearer ${server.validAccess.single}');
+    expect(server.requests.last.uri.query, isEmpty);
+    final sent = server.requests.length;
+    for (final path in ['//elsewhere/image', '/api/chat/images/7tv/../other', '/api/chat/images/7tv/wave?name=x']) {
+      await expectLater(api.chatImage(path, abort.future), throwsFormatException);
+    }
+    expect(server.requests, hasLength(sent));
+  });
+
   test('server info', () async {
     final info = await Api.fetchServerInfo(server.uri);
     expect((info.name, info.apiVersion), ('Test', 1));

@@ -1,0 +1,172 @@
+import 'dart:async';
+import 'dart:math';
+
+import 'package:flutter/material.dart';
+
+import '../../../api/api.dart';
+import '../player_controller.dart';
+import '../player_settings.dart';
+import 'chat_panel.dart';
+import 'heatmap.dart';
+
+/// Keep the picture in the same slot even when chat disappears or moves.
+class ChatLayout extends StatefulWidget {
+  const ChatLayout({
+    super.key,
+    required this.api,
+    required this.fileId,
+    required this.controller,
+    required this.settings,
+    required this.enabled,
+    required this.pip,
+    required this.video,
+  });
+
+  final Api api;
+  final String fileId;
+  final PlayerController controller;
+  final PlayerSettings settings;
+  final bool enabled;
+  final bool pip;
+  final Widget Function(Widget? button, List<double> heatmap) video;
+
+  @override
+  State<ChatLayout> createState() => _ChatLayoutState();
+}
+
+class _ChatLayoutState extends State<ChatLayout> {
+  String _state = 'none';
+  List<double> _heatmap = const [];
+  Timer? _poll;
+  Completer<void>? _request;
+  int _delay = 2;
+
+  @override
+  void initState() {
+    super.initState();
+    if (widget.enabled) unawaited(_ask());
+  }
+
+  @override
+  void didUpdateWidget(ChatLayout oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.enabled != oldWidget.enabled) {
+      _stop();
+      _state = 'none';
+      _heatmap = const [];
+      _delay = 2;
+      if (widget.enabled) unawaited(_ask());
+    }
+  }
+
+  void _stop() {
+    _poll?.cancel();
+    _request?.complete();
+    _request = null;
+  }
+
+  @override
+  void dispose() {
+    _stop();
+    super.dispose();
+  }
+
+  Future<void> _ask() async {
+    _stop();
+    final request = _request = Completer<void>();
+    try {
+      final status = await widget.api.chatStatus(widget.fileId, request.future);
+      if (request.isCompleted) return;
+      final counts = (status['heatmap'] as List).cast<int>();
+      setState(() {
+        _state = status['state'] as String;
+        _heatmap = activity(counts);
+      });
+      if (_state == 'preparing') {
+        _poll = Timer(Duration(seconds: _delay), _ask);
+        _delay = min(30, _delay * 2);
+      }
+    } catch (error) {
+      if (request.isCompleted) return;
+      // Old servers have no chat route. An unavailable server must also
+      // leave the entire screen to the recording.
+      debugPrint('Chat unavailable: ${error.runtimeType}');
+      setState(() => _state = 'none');
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final orientation = MediaQuery.orientationOf(context);
+    final portrait = orientation == Orientation.portrait;
+    final available = !widget.pip && _state != 'none';
+    final shown = available && widget.settings.showChat(orientation);
+    final button = available
+        ? IconButton(
+            tooltip: shown ? 'Hide chat' : 'Show chat',
+            icon: Icon(shown ? Icons.chat_bubble : Icons.chat_bubble_outline, color: Colors.white),
+            onPressed: () => setState(() {
+              unawaited(widget.settings.setChat(orientation, !shown));
+            }),
+          )
+        : null;
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final size = constraints.biggest;
+        final top = MediaQuery.paddingOf(context).top;
+        final height = min(size.height * .65, max(210.0, size.width * 9 / 16) + top);
+        final width = size.width * 2 / 3;
+        return Stack(
+          fit: StackFit.expand,
+          children: [
+            Positioned.fill(
+              bottom: shown && portrait ? size.height - height : 0,
+              right: shown && !portrait ? size.width - width : 0,
+              child: MediaQuery.removePadding(
+                context: context,
+                removeBottom: shown && portrait,
+                removeRight: shown && !portrait,
+                child: widget.video(button, available ? _heatmap : const []),
+              ),
+            ),
+            if (_state != 'none')
+              Positioned.fill(
+                top: portrait ? height : 0,
+                left: portrait ? 0 : width,
+                child: Offstage(
+                  offstage: !shown,
+                  child: ColoredBox(
+                    color: const Color(0xff16161c),
+                    child: SafeArea(
+                      top: !portrait,
+                      left: portrait,
+                      child: switch (_state) {
+                        'ready' => ChatPanel(
+                          api: widget.api,
+                          fileId: widget.fileId,
+                          controller: widget.controller,
+                          active: shown,
+                        ),
+                        'preparing' => const Center(
+                          child: Text('Preparing chat…', style: TextStyle(color: Colors.white70)),
+                        ),
+                        _ => Center(
+                          child: TextButton(
+                            onPressed: () {
+                              setState(() => _state = 'preparing');
+                              unawaited(_ask());
+                            },
+                            child: const Text('Chat unavailable. Try again'),
+                          ),
+                        ),
+                      },
+                    ),
+                  ),
+                ),
+              ),
+          ],
+        );
+      },
+    );
+  }
+}
