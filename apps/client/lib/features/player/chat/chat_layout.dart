@@ -20,8 +20,10 @@ class ChatLayout extends StatefulWidget {
     required this.enabled,
     required this.pip,
     required this.video,
+    this.overlay,
   });
 
+  final Widget? overlay;
   final Api api;
   final String fileId;
   final PlayerController controller;
@@ -82,16 +84,18 @@ class _ChatLayoutState extends State<ChatLayout> {
         _state = status['state'] as String;
         _heatmap = activity(counts);
       });
-      if (_state == 'preparing') {
-        _poll = Timer(Duration(seconds: _delay), _ask);
-        _delay = min(30, _delay * 2);
-      }
     } catch (error) {
       if (request.isCompleted) return;
-      // Old servers have no chat route. An unavailable server must also
-      // leave the entire screen to the recording.
       debugPrint('Chat unavailable: ${error.runtimeType}');
-      setState(() => _state = 'none');
+      // Old servers lack this route. Keep polling through transient failures
+      // once the server has confirmed that preparation is in progress.
+      if (error is ApiException && error.statusCode == 404) setState(() => _state = 'none');
+    }
+    if (_state == 'preparing') {
+      _poll = Timer(Duration(seconds: _delay), _ask);
+      _delay = min(30, _delay * 2);
+    } else if (_state == 'failed') {
+      _poll = Timer(const Duration(minutes: 1), _ask);
     }
   }
 
@@ -126,7 +130,10 @@ class _ChatLayoutState extends State<ChatLayout> {
                 context: context,
                 removeBottom: shown && portrait,
                 removeRight: shown && !portrait,
-                child: widget.video(button, available ? _heatmap : const []),
+                child: Stack(
+                  fit: StackFit.expand,
+                  children: [widget.video(button, available ? _heatmap : const []), ?widget.overlay],
+                ),
               ),
             ),
             if (_state != 'none')
@@ -150,14 +157,8 @@ class _ChatLayoutState extends State<ChatLayout> {
                         'preparing' => const Center(
                           child: Text('Preparing chat…', style: TextStyle(color: Colors.white70)),
                         ),
-                        _ => Center(
-                          child: TextButton(
-                            onPressed: () {
-                              setState(() => _state = 'preparing');
-                              unawaited(_ask());
-                            },
-                            child: const Text('Chat unavailable. Try again'),
-                          ),
+                        _ => const Center(
+                          child: Text('Chat isn’t available yet.', style: TextStyle(color: Colors.white70)),
                         ),
                       },
                     ),

@@ -24,7 +24,7 @@ class _ChatPanelState extends State<ChatPanel> {
   final _scroll = ScrollController();
   final _scrollKey = PageStorageKey(Object());
   late final StreamSubscription<Duration> _positions;
-  Timer? _tick;
+  Timer? _tick, _retry;
   bool _following = true;
   bool _scrubbed = false;
   bool _failed = false;
@@ -34,15 +34,49 @@ class _ChatPanelState extends State<ChatPanel> {
   int _visible = 0;
 
   final _images = <String, Future<Uint8List>>{};
-  final _loading = <Completer<void>>{};
+  final _queued = <String, Completer<Uint8List>>{};
+  final _loading = <String, Completer<void>>{};
 
   Future<Uint8List> _image(String path) {
     final cached = _images.remove(path);
     if (cached != null) return _images[path] = cached;
-    if (_images.length >= 100) _images.remove(_images.keys.first);
-    final abort = Completer<void>();
-    _loading.add(abort);
-    return _images[path] = widget.api.chatImage(path, abort.future).whenComplete(() => _loading.remove(abort));
+    final result = Completer<Uint8List>();
+    _images[path] = result.future;
+    _queued[path] = result;
+    _pumpImages();
+    return result.future;
+  }
+
+  void _pumpImages() {
+    while (_loading.length < 4 && _queued.isNotEmpty) {
+      final path = _queued.keys.first;
+      final result = _queued.remove(path)!;
+      final abort = _loading[path] = Completer<void>();
+      result.complete(
+        widget.api.chatImage(path, abort.future).whenComplete(() {
+          if (abort.isCompleted) return;
+          _loading.remove(path);
+          if (_images.length - _loading.length - _queued.length > 100) {
+            final oldest = _images.keys.where((key) => !_loading.containsKey(key) && !_queued.containsKey(key)).first;
+            _images.remove(oldest);
+          }
+          _pumpImages();
+        }),
+      );
+    }
+  }
+
+  void _cancelImages() {
+    for (final entry in _loading.entries) {
+      _images.remove(entry.key);
+      entry.value.complete();
+    }
+    _loading.clear();
+    for (final entry in _queued.entries) {
+      _images.remove(entry.key);
+      entry.value.completeError(StateError('Chat moved'));
+    }
+    _queued.clear();
   }
 
   @override
@@ -82,10 +116,12 @@ class _ChatPanelState extends State<ChatPanel> {
       _following = true;
       _failed = false;
     });
-    _update(jump: true);
+    _update();
   }
 
   void _cancel() {
+    _retry?.cancel();
+    _retry = null;
     _request?.complete();
     _request = null;
     _pendingEnd = _to;
@@ -95,10 +131,7 @@ class _ChatPanelState extends State<ChatPanel> {
     _cancel();
     _tick?.cancel();
     _tick = null;
-    for (final abort in _loading) {
-      abort.complete();
-    }
-    _loading.clear();
+    _cancelImages();
     _images.clear();
   }
 
@@ -122,11 +155,12 @@ class _ChatPanelState extends State<ChatPanel> {
     super.dispose();
   }
 
-  void _update({bool jump = false}) {
+  void _update() {
     if (!widget.active || !_following || _failed || widget.controller.scrubbing) return;
     final now = max(0, widget.controller.position.inMilliseconds);
-    if (now < _from || now >= _pendingEnd || (jump && _from > 0 && now - _from < 30000)) {
+    if (now < _from || now >= _pendingEnd) {
       _cancel();
+      _cancelImages();
       _from = _to = max(0, now - 30000);
       _rows.clear();
       if (_visible != 0) setState(() => _visible = 0);
@@ -142,7 +176,7 @@ class _ChatPanelState extends State<ChatPanel> {
       }
     }
     if (low != _visible) setState(() => _visible = low);
-    if (_request == null && now + 15000 >= _to) unawaited(_load());
+    if (_request == null && _retry == null && now + 15000 >= _to) unawaited(_load());
   }
 
   Future<void> _load() async {
@@ -164,8 +198,16 @@ class _ChatPanelState extends State<ChatPanel> {
     } catch (error) {
       if (request.isCompleted) return;
       debugPrint('Chat range failed: ${error.runtimeType}');
-      _cancel();
-      setState(() => _failed = true);
+      _request = null;
+      if (_visible == 0) {
+        setState(() => _failed = true);
+      } else {
+        // Keep showing the previous page even if playback reaches the gap.
+        _retry = Timer(const Duration(seconds: 10), () {
+          _retry = null;
+          _update();
+        });
+      }
     }
   }
 
@@ -194,7 +236,16 @@ class _ChatPanelState extends State<ChatPanel> {
             reverse: true,
             padding: const EdgeInsets.symmetric(vertical: 10),
             itemCount: _visible,
-            itemBuilder: (_, i) => ChatMessage(message: _rows[_visible - 1 - i], image: _image),
+            // Reverse indices shift every time a batch arrives. Move existing
+            // image widgets with their messages so decoded frames stay visible.
+            findChildIndexCallback: (key) {
+              final i = _rows.lastIndexOf((key as ObjectKey).value as Map<String, dynamic>, _visible - 1);
+              return i < 0 ? null : _visible - 1 - i;
+            },
+            itemBuilder: (_, i) {
+              final message = _rows[_visible - 1 - i];
+              return ChatMessage(key: ObjectKey(message), message: message, image: _image);
+            },
           ),
         ),
         if (!_following)

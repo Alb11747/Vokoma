@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:math';
 import 'dart:typed_data';
 
@@ -11,6 +12,7 @@ import 'package:vokoma/features/player/chat/heatmap.dart';
 import 'package:vokoma/features/player/chat/message.dart';
 import 'package:vokoma/features/player/player_controller.dart';
 import 'package:vokoma/features/player/player_settings.dart';
+import 'package:vokoma/features/player/player_screen.dart';
 import 'package:vokoma/features/player/stream_gate.dart';
 import 'package:vokoma/features/player/touch/seek_bar.dart';
 import 'package:vokoma/features/player/touch/touch_player.dart';
@@ -57,6 +59,10 @@ class ChatApi implements Api {
   String state = 'ready';
   int polls = 0;
   int images = 0;
+  bool png = false;
+  bool stall = false;
+  int cancelled = 0;
+  bool failPage = false;
   final ranges = <(int, int)>[];
   Completer<List<RowData>>? pending;
   bool aborted = false;
@@ -64,6 +70,7 @@ class ChatApi implements Api {
   @override
   Future<RowData> chatStatus(String fileId, Future<void> abort) async {
     polls++;
+    if (state == 'offline') throw const ApiException(503, 'offline', '');
     if (state == 'old') throw const ApiException(404, 'missing', '');
     return {
       'state': state,
@@ -74,6 +81,18 @@ class ChatApi implements Api {
   @override
   Future<List<RowData>> chatMessages(String fileId, int from, int to, Future<void> abort) async {
     ranges.add((from, to));
+    if (failPage) throw const ApiException(503, 'offline', '');
+    if (stall) {
+      return [
+        for (var i = from; i < to; i += 1000)
+          {
+            ...message(i),
+            'pieces': [
+              {'text': 'Wave', 'image': '/api/chat/images/7tv/$i'},
+            ],
+          },
+      ];
+    }
     if (pending case final wait?) {
       pending = null;
       unawaited(abort.then((_) => aborted = true));
@@ -85,6 +104,15 @@ class ChatApi implements Api {
   @override
   Future<Uint8List> chatImage(String path, Future<void> abort) async {
     images++;
+    if (stall) {
+      await abort;
+      cancelled++;
+    }
+    if (png) {
+      return base64Decode(
+        'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
+      );
+    }
     throw const FormatException('unavailable');
   }
 
@@ -110,7 +138,7 @@ void main() {
   });
   tearDown(() => controller.dispose());
 
-  Future<void> show(WidgetTester t, {bool enabled = true, bool pip = false}) async {
+  Future<void> show(WidgetTester t, {bool enabled = true, bool pip = false, Widget? overlay}) async {
     t.view.devicePixelRatio = 1;
     t.view.physicalSize = tall;
     addTearDown(t.view.reset);
@@ -126,6 +154,7 @@ void main() {
             settings: settings,
             enabled: enabled,
             pip: pip,
+            overlay: overlay,
             video: (button, map) => TouchPlayer(
               controller: controller,
               settings: settings,
@@ -297,18 +326,107 @@ void main() {
     expect(find.byType(ChatMessage), findsNothing);
   });
 
-  testWidgets('preparation backs off and failure allows retry', (t) async {
+  testWidgets('preparing survives a network error and failed preparation is polled slowly', (t) async {
     api.state = 'preparing';
     await show(t);
-    expect(find.text('Preparing chat…'), findsOneWidget);
+    api.state = 'offline';
     await t.pump(const Duration(seconds: 2));
     await t.pump(const Duration(seconds: 3));
+    expect(find.text('Preparing chat…'), findsOneWidget);
     expect(api.polls, 2);
     api.state = 'failed';
     await t.pump(const Duration(seconds: 1));
+    expect(find.textContaining('available yet'), findsOneWidget);
+    expect(find.textContaining('Try again'), findsNothing);
     api.state = 'ready';
-    await t.tap(find.textContaining('Try again'));
+    await t.pump(const Duration(seconds: 59));
+    expect(api.polls, 3);
+    await t.pump(const Duration(seconds: 1));
     await t.pumpAndSettle();
     expect(newest(t), 350000);
+  });
+
+  testWidgets('large text scales inline images and their fallback only once', (t) async {
+    t.platformDispatcher.textScaleFactorTestValue = 2;
+    addTearDown(t.platformDispatcher.clearTextScaleFactorTestValue);
+    await show(t);
+    expect(t.widget<Text>(find.text('Wave').first).textScaler, TextScaler.noScaling);
+    api.png = true;
+    await show(t, enabled: false);
+    await show(t);
+    await t.pump();
+    expect(t.widget<Image>(find.byType(Image).first).height, 20);
+  });
+
+  testWidgets('an existing emote stays decoded on the first frame of a new batch', (t) async {
+    api.png = true;
+    await show(t);
+    final row = find.byWidgetPredicate((w) => w is ChatMessage && w.message['positionMs'] == 350000);
+    final image = find.descendant(of: row, matching: find.byType(Image));
+    await t.pump();
+    await t.runAsync(() async {
+      final provider = t.widget<Image>(image).image;
+      await precacheImage(provider, t.element(image));
+    });
+    await t.pumpAndSettle();
+    final element = t.element(image);
+    expect(find.descendant(of: row, matching: find.text('Wave')), findsNothing);
+    move(351);
+    await t.pump(const Duration(milliseconds: 250));
+    expect(newest(t), 351000);
+    expect(t.element(image), same(element));
+    expect(find.descendant(of: row, matching: find.text('Wave')), findsNothing);
+  });
+
+  testWidgets('seeking cancels old images, limits concurrency and permits a return', (t) async {
+    api.stall = true;
+    await show(t);
+    expect(api.images, 4);
+    for (final second in [600, 350]) {
+      controller.touchSeek(Duration(seconds: second));
+      await t.pumpAndSettle();
+      expect(api.images - api.cancelled, 4);
+    }
+    expect(api.cancelled, 8);
+  });
+
+  testWidgets('a short backward seek keeps the loaded page', (t) async {
+    await show(t);
+    controller.touchSeek(const Duration(seconds: 340));
+    await t.pump();
+    expect(newest(t), 340000);
+    expect(api.ranges, hasLength(1));
+  });
+
+  testWidgets('prefetch retries without removing chat, first page failure offers retry', (t) async {
+    api.failPage = true;
+    await show(t);
+    api.failPage = false;
+    await t.tap(find.text('Try again'));
+    await t.pumpAndSettle();
+    api.failPage = true;
+    move(370);
+    await t.pump(const Duration(milliseconds: 250));
+    await t.pump();
+    expect(newest(t), 370000);
+    expect(find.text('Try again'), findsNothing);
+    api.failPage = false;
+    await t.pump(const Duration(seconds: 10));
+    expect(api.ranges.last, (380000, 440000));
+    expect(api.ranges, hasLength(4));
+    move(381);
+    await t.pump(const Duration(milliseconds: 250));
+    expect(newest(t), 381000);
+  });
+
+  testWidgets('portrait continue offer sits inside the video above chat', (t) async {
+    await show(
+      t,
+      overlay: ContinueOffer(target: const Duration(minutes: 12), onContinue: () {}, onDismiss: () {}),
+    );
+    final offer = t.getRect(find.byType(TextButton));
+    expect(find.text('Continue at 12:00'), findsOneWidget);
+    expect(offer.bottom, lessThan(t.getTopLeft(find.byType(ListView)).dy));
+    expect(t.getRect(find.byType(TouchPlayer)).contains(offer.center), isTrue);
   });
 }
