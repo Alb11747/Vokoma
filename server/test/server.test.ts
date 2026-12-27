@@ -431,6 +431,10 @@ test("cover art is not chosen as the video stream", async () => {
   const data = (
     await app.inject({ url: `/api/files/${cover.fileId}`, headers })
   ).json();
+  assert.deepEqual(
+    [data.itemId, data.rootId, data.folder],
+    [cover.itemId, "media", "Folder 10"],
+  );
   assert.equal(data.audioTracks.length, 1);
   assert.equal(data.video, null);
 });

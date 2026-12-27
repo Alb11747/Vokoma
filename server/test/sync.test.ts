@@ -78,12 +78,15 @@ async function login() {
     },
   });
   assert.equal(res.statusCode, 200);
-  return new Device(res.json().accessToken);
+  return new Device(res.json().accessToken, res.json().deviceId);
 }
 class Device {
   /** How far this device's clock is ahead of the server's. */
   skew = 0;
-  constructor(readonly token: string) {}
+  constructor(
+    readonly token: string,
+    readonly id: string,
+  ) {}
   headers() {
     return { authorization: `Bearer ${this.token}` };
   }
@@ -168,7 +171,7 @@ test("a paused video is found by another device with all it needs to open it", a
     kind: "stream",
     file: { fileId: file.fileId, name: "Part 1.ts", sizeBytes: 9 },
     durationMs: 7_200_000,
-    position: { positionMs: 61_000, at: item.position!.at },
+    position: { positionMs: 61_000, at: item.position!.at, deviceId: pc.id },
     watched: false,
     markedWatchedAt: null,
     markedUnwatchedAt: null,

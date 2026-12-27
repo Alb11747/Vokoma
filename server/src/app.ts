@@ -134,6 +134,7 @@ export async function buildApp(
       const { size, mtimeNs } = await handle.stat({ bigint: true });
       return {
         metadata,
+        row,
         handle,
         source: `${size}:${mtimeNs}`,
         changedAt: Number(mtimeNs / 1_000_000n),
@@ -288,13 +289,16 @@ export async function buildApp(
       },
     },
     async (req) => {
-      const { metadata, handle } = await readFile(req.params.fileId);
+      const { metadata, handle, row } = await readFile(req.params.fileId);
       await handle.close();
-      const kind = files.kindOf(req.params.fileId);
+      const item = items.get(row.item_id)!;
       return {
         ...metadata,
+        itemId: item.id,
+        rootId: item.root_id,
+        folder: item.folder,
         smallerCopyBytes: files.offersCopies
-          ? smallerCopyBytes(kind, metadata.sizeBytes, metadata)
+          ? smallerCopyBytes(item.kind, metadata.sizeBytes, metadata)
           : null,
       };
     },

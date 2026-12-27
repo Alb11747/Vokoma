@@ -1664,6 +1664,15 @@
                         "additionalProperties": false
                       }
                     },
+                    "itemId": {
+                      "type": "string"
+                    },
+                    "rootId": {
+                      "type": "string"
+                    },
+                    "folder": {
+                      "type": "string"
+                    },
                     "smallerCopyBytes": {
                       "nullable": true,
                       "description": "Estimated size of a smaller copy. Null if none can be made.",
@@ -1680,6 +1689,9 @@
                     "audioTracks",
                     "subtitleTracks",
                     "chapters",
+                    "itemId",
+                    "rootId",
+                    "folder",
                     "smallerCopyBytes"
                   ],
                   "additionalProperties": false
@@ -5882,6 +5894,9 @@
                               },
                               "at": {
                                 "type": "number"
+                              },
+                              "deviceId": {
+                                "type": "string"
                               }
                             },
                             "required": [
