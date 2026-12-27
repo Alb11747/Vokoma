@@ -56,6 +56,9 @@ export const metadataSchema = z.object({
 });
 export type Metadata = z.infer<typeof metadataSchema>;
 export const fileSchema = metadataSchema.extend({
+  itemId: z.string(),
+  rootId: z.string(),
+  folder: z.string(),
   smallerCopyBytes: z
     .number()
     .nullable()
@@ -215,7 +218,14 @@ export const syncItemSchema = z.object({
     .nullable()
     .describe("The file to play now. Null when none exists any more."),
   durationMs: z.number().nullable(),
-  position: z.object({ positionMs: z.number(), at: z.number() }).nullable(),
+  // Items published before device attribution can still be in the sync log.
+  position: z
+    .object({
+      positionMs: z.number(),
+      at: z.number(),
+      deviceId: z.string().optional(),
+    })
+    .nullable(),
   watched: z.boolean().describe("Marked by hand, or enough of it was seen."),
   markedWatchedAt: z.number().nullable(),
   markedUnwatchedAt: z.number().nullable(),

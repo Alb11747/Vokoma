@@ -184,6 +184,7 @@ export class Items {
       durationMs,
       position: position && {
         positionMs: position.positionMs,
+        deviceId: position.deviceId,
         at: position.at,
       },
       watched:
