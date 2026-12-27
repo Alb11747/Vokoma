@@ -159,6 +159,7 @@ export async function buildApp(
   const chat = new Chat(
     config,
     db,
+    files,
     readFile,
     app.log,
     options.chatFetch ?? fetch,
@@ -417,7 +418,7 @@ export async function buildApp(
       preHandler: secured,
       schema: {
         description:
-          "Ask again while preparing. Failed downloads retry after five minutes.",
+          "Ask again while preparing. Retries start after five minutes and back off to once a day.",
         params: chatParams,
         response: { 200: statusSchema, ...errors },
       },

@@ -55,17 +55,32 @@ export class Assets {
     if (old && old.expires > Date.now()) return old.value;
     const entry = {
       expires: Date.now() + 6 * 3600000,
-      value: load().catch(() => {
+      value: old?.value ?? Promise.resolve(empty()),
+    };
+    const fresh = load()
+      .then((sets) => {
+        entry.value = Promise.resolve(sets);
+        return sets;
+      })
+      .catch(() => {
         this.warn(key.split("/")[0]!);
         entry.expires = Date.now() + 300000;
         return old?.value ?? empty();
-      }),
-    };
+      });
+    // Serve stale sets throughout a refresh. A slow first load continues
+    // in the background after the initial wait expires.
+    if (!old)
+      entry.value = new Promise((resolve) => {
+        const timer = setTimeout(() => resolve(empty()), 2000);
+        void fresh.then((value) => {
+          clearTimeout(timer);
+          resolve(value);
+        });
+      });
     this.cache.set(key, entry);
     return entry.value;
   }
   async sets(channel: string, room: string) {
-    const get = (url: string) => json(this.fetcher, url);
     const loads: Promise<Sets>[] = [];
     function add(
       target: Map<string, string>,
@@ -77,6 +92,7 @@ export class Assets {
       if (path) target.set(name, path);
     }
     for (const local of [false, true]) {
+      const get = (url: string) => json(this.fetcher, url, {}, local);
       const suffix = local ? "/" + channel : "";
       if (!local || room) {
         loads.push(
@@ -85,6 +101,7 @@ export class Assets {
               "https://api.betterttv.net/3/cached/" +
                 (local ? "users/twitch/" + room : "emotes/global"),
             );
+            if (data === undefined) return empty();
             const sets = empty();
             const items = local
               ? z
@@ -107,6 +124,7 @@ export class Assets {
               "https://7tv.io/v3/" +
                 (local ? "users/twitch/" + room : "emote-sets/global"),
             );
+            if (data === undefined) return empty();
             const sets = empty();
             const items = local
               ? z.object({ emote_set: channelEmotes }).parse(data).emote_set
@@ -119,12 +137,12 @@ export class Assets {
       }
       loads.push(
         this.cached("ffz" + suffix, async () => {
-          const data = ffz.parse(
-            await get(
-              "https://api.frankerfacez.com/v1/" +
-                (local ? "room/" + channel : "set/global"),
-            ),
+          const raw = await get(
+            "https://api.frankerfacez.com/v1/" +
+              (local ? "room/" + channel : "set/global"),
           );
+          if (raw === undefined) return empty();
+          const data = ffz.parse(raw);
           const sets = empty();
           for (const [id, set] of Object.entries(data.sets)) {
             if (

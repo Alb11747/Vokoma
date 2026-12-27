@@ -73,6 +73,8 @@ export const migrations: readonly ((db: DatabaseSync) => void)[] = [
   (db) =>
     db.exec(`CREATE TABLE chat_clock(item_id TEXT PRIMARY KEY REFERENCES item(id), source TEXT NOT NULL, points TEXT NOT NULL) WITHOUT ROWID;
     CREATE TABLE chat(item_id TEXT PRIMARY KEY REFERENCES item(id),job_id TEXT UNIQUE NOT NULL REFERENCES job(id) ON DELETE CASCADE, used_at INTEGER NOT NULL, result TEXT) WITHOUT ROWID;`),
+  (db) =>
+    db.exec("ALTER TABLE chat ADD COLUMN retry_ms INTEGER NOT NULL DEFAULT 0"),
 ];
 
 export function openDatabase(path: string, steps = migrations) {

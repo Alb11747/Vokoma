@@ -15,6 +15,7 @@ import type { Config } from "../config.js";
 import { transaction, type Database } from "../db.js";
 import { HttpError } from "../errors.js";
 import type { Metadata } from "../schemas.js";
+import type { Files } from "../library/files.js";
 import { settled } from "../media/copies.js";
 import { recording, timeline, type Point } from "./clock.js";
 import { range, render, type Line, type Status } from "./messages.js";
@@ -64,6 +65,7 @@ export class Chat {
   constructor(
     private config: Config,
     private db: Database,
+    private files: Files,
     private read: (id: string) => Promise<Opened>,
     private log: FastifyBaseLogger,
     private fetcher: typeof fetch,
@@ -74,6 +76,7 @@ export class Chat {
       path.join(this.folder, "images"),
       (config.chat?.maxImagesMB ?? 0) * 1e6,
       fetcher,
+      () => log.warn("Chat image cache unavailable"),
     );
     this.assets = new Assets(
       fetcher,
@@ -139,6 +142,28 @@ export class Chat {
     return this.db.prepare(select + " WHERE chat.item_id=?").get(item) as
       Job | undefined;
   }
+  private enqueue(file: string, itemId: string) {
+    const id = randomUUID();
+    transaction(this.db, () => {
+      this.db
+        .prepare(
+          "INSERT INTO job(id,kind,file_id,state,created_at) VALUES(?,'chat',?,'queued',?)",
+        )
+        .run(id, file, Date.now());
+      this.db
+        .prepare("INSERT INTO chat(item_id,job_id,used_at) VALUES(?,?,?)")
+        .run(itemId, id, Date.now());
+    });
+    this.wake();
+  }
+  private async growing(file: string) {
+    const { handle } = await this.files.get(file);
+    try {
+      return Date.now() - (await handle.stat()).mtimeMs < settled;
+    } finally {
+      await handle.close();
+    }
+  }
   private async find(file: string) {
     const row = this.db
       .prepare(
@@ -150,6 +175,10 @@ export class Chat {
     if (!this.config.chat?.rustlogUrl || row.kind !== "stream" || !info) return;
     if (!this.enabled) return { state: "failed" as const };
     const itemId = String(row.id);
+    if (await this.growing(file)) {
+      if (!this.lookup(itemId)) this.enqueue(file, itemId);
+      return { state: "preparing" as const };
+    }
     const { handle, source, metadata } = await this.read(file);
     await handle.close();
     let job = this.lookup(itemId);
@@ -158,7 +187,10 @@ export class Chat {
     if (
       job &&
       job.state !== "running" &&
-      ((job.file_id === file && job.source && job.source !== source) ||
+      ((job.state === "ready" &&
+        !job.size &&
+        Date.now() - job.finished_at! >= 7 * 86400000) ||
+        (job.file_id === file && job.source && job.source !== source) ||
         (job.file_id !== file &&
           (metadata.container === "mpegts" || job.state !== "ready")))
     ) {
@@ -167,18 +199,7 @@ export class Chat {
       job = this.lookup(itemId);
     }
     if (!job) {
-      const id = randomUUID();
-      transaction(this.db, () => {
-        this.db
-          .prepare(
-            "INSERT INTO job(id,kind,file_id,state,created_at) VALUES(?,'chat',?,'queued',?)",
-          )
-          .run(id, file, Date.now());
-        this.db
-          .prepare("INSERT INTO chat(item_id,job_id,used_at) VALUES(?,?,?)")
-          .run(itemId, id, Date.now());
-      });
-      this.wake();
+      this.enqueue(file, itemId);
     } else
       this.db
         .prepare("UPDATE chat SET used_at=? WHERE item_id=?")
@@ -255,9 +276,9 @@ export class Chat {
       const queued = this.db
         .prepare(
           select +
-            " WHERE state='queued' OR (state='failed' AND finished_at<?) ORDER BY used_at DESC",
+            " WHERE state IN ('queued','running') OR (state='failed' AND finished_at+retry_ms<?) ORDER BY used_at DESC",
         )
-        .all(Date.now() - retry) as Job[];
+        .all(Date.now()) as Job[];
       for (const job of queued) {
         if (this.stop.signal.aborted) return;
         if (this.lookup(job.item_id)?.id !== job.id) continue;
@@ -273,6 +294,7 @@ export class Chat {
     };
     let opened: Opened | undefined;
     try {
+      if (await this.growing(job.file_id)) return defer();
       opened = await this.read(job.file_id);
       const itemId = job.item_id;
       const { metadata, handle, source, changedAt } = opened;
@@ -289,7 +311,12 @@ export class Chat {
           .get(itemId);
         let points: Point[] = saved ? JSON.parse(String(saved.points)) : [];
         if (metadata.container === "mpegts" && saved?.source !== source) {
-          points = await timeline(handle, metadata.sizeBytes, duration);
+          points = await timeline(
+            handle,
+            metadata.sizeBytes,
+            duration,
+            this.stop.signal,
+          );
           const current = await handle.stat({ bigint: true });
           if (source !== `${current.size}:${current.mtimeNs}`) return defer();
           this.db
@@ -319,7 +346,7 @@ export class Chat {
       }
       transaction(this.db, () => {
         this.db
-          .prepare("UPDATE chat SET result=? WHERE job_id=?")
+          .prepare("UPDATE chat SET retry_ms=0,result=? WHERE job_id=?")
           .run(size ? JSON.stringify(index) : null, job.id);
         this.db
           .prepare(
@@ -333,11 +360,18 @@ export class Chat {
         this.drop(job.id);
       else {
         this.log.warn({ jobId: job.id }, "Chat preparation failed, will retry");
-        this.db
-          .prepare(
-            "UPDATE job SET state='failed',source=?,finished_at=? WHERE id=?",
-          )
-          .run(opened?.source ?? null, Date.now(), job.id);
+        transaction(this.db, () => {
+          this.db
+            .prepare(
+              "UPDATE chat SET retry_ms=min(86400000,max(?,retry_ms*2)) WHERE job_id=?",
+            )
+            .run(retry, job.id);
+          this.db
+            .prepare(
+              "UPDATE job SET state='failed',source=?,finished_at=? WHERE id=?",
+            )
+            .run(opened?.source ?? null, Date.now(), job.id);
+        });
       }
     } finally {
       await opened?.handle.close();
@@ -359,16 +393,27 @@ export class Chat {
       deleted: [],
       room: "",
     };
-    let start = 0;
-    for (const [i, point] of points.entries()) {
-      const end = Math.min(
+    let start = 0,
+      skipped = 0;
+    // A clock rollback can cross several segments. Give the later segment
+    // precedence and bound every earlier one by the earliest later wall time.
+    let boundary = Infinity;
+    const ends: number[] = [];
+    for (let i = points.length - 1; i >= 0; i--) {
+      const point = points[i]!;
+      ends[i] = Math.min(
         duration,
-        point.end ?? duration,
         points[i + 1]?.at ?? duration,
+        boundary - point.offset,
       );
+      boundary = Math.min(boundary, point.at + point.offset);
+    }
+    const seen = new Set<string>();
+    for (const [i, point] of points.entries()) {
+      const end = ends[i]!;
       for (let from = point.at; from < end; from += 10 * minute) {
         const to = Math.min(from + 10 * minute, end);
-        const { lines, deleted } = await range(
+        const result = await range(
           this.fetcher,
           this.config.chat!.rustlogUrl!,
           channel,
@@ -377,7 +422,13 @@ export class Chat {
           point.offset,
           this.stop.signal,
         );
-        index.deleted.push(...deleted);
+        skipped += result.skipped;
+        index.deleted.push(...result.deleted);
+        const lines = result.lines.filter(({ id }) => {
+          if (seen.has(id)) return false;
+          seen.add(id);
+          return true;
+        });
         if (!lines.length) continue;
         for (const line of lines) {
           const room = line.tags["room-id"];
@@ -393,6 +444,7 @@ export class Chat {
         start += bytes.length;
       }
     }
+    if (skipped) this.log.warn({ skipped }, "Skipped malformed chat rows");
     return index;
   }
 }

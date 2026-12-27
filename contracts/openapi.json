@@ -4310,7 +4310,7 @@
     },
     "/api/files/{fileId}/chat": {
       "get": {
-        "description": "Ask again while preparing. Failed downloads retry after five minutes.",
+        "description": "Ask again while preparing. Retries start after five minutes and back off to once a day.",
         "parameters": [
           {
             "schema": {
