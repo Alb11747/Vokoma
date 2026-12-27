@@ -590,6 +590,16 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
   @override
   Widget build(BuildContext context) {
     _updateBars(context);
+    final target = _continueAt;
+    final offer = target == null || _inPip
+        ? null
+        : ContinueOffer(
+            target: target,
+            onContinue: () {
+              if (_continueAt == target) _controller.touchSeek(target, mode: SeekMode.exact);
+            },
+            onDismiss: _dismissContinue,
+          );
     return Scaffold(
       backgroundColor: Colors.black,
       body: Focus(
@@ -609,6 +619,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
                 enabled:
                     widget.place?.kind == 'stream' && _opened && !_offline && _blocked == null && _gate.mayLoadExtras,
                 pip: _inPip,
+                overlay: offer,
                 video: (button, heatmap) => TouchPlayer(
                   chatButton: button,
                   heatmap: heatmap,
@@ -625,35 +636,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
               )
             else
               _engine.buildView(),
-            if (_continueAt case final target? when !_inPip)
-              SafeArea(
-                child: Align(
-                  alignment: const Alignment(0, 0.48),
-                  child: Material(
-                    color: Colors.black87,
-                    borderRadius: BorderRadius.circular(24),
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        TextButton(
-                          onPressed: () {
-                            if (_continueAt == target) _controller.touchSeek(target, mode: SeekMode.exact);
-                          },
-                          child: Text(
-                            'Continue at ${formatDuration(target)}',
-                            style: const TextStyle(color: Colors.white),
-                          ),
-                        ),
-                        IconButton(
-                          tooltip: 'Dismiss',
-                          onPressed: _dismissContinue,
-                          icon: const Icon(Icons.close, color: Colors.white),
-                        ),
-                      ],
-                    ),
-                  ),
-                ),
-              ),
+            if (_host == null && offer != null) offer,
             if (_osd != null)
               Positioned(
                 left: 16,
@@ -827,6 +810,38 @@ class _Osd extends StatelessWidget {
             '${formatDuration(controller.position)} / ${formatDuration(controller.engine.duration)}',
           ].join('   '),
           style: const TextStyle(color: Colors.white, fontFeatures: [FontFeature.tabularFigures()]),
+        ),
+      ),
+    ),
+  );
+}
+
+class ContinueOffer extends StatelessWidget {
+  const ContinueOffer({super.key, required this.target, required this.onContinue, required this.onDismiss});
+  final Duration target;
+  final VoidCallback onContinue;
+  final VoidCallback onDismiss;
+
+  @override
+  Widget build(BuildContext context) => SafeArea(
+    child: Align(
+      alignment: const Alignment(0, 0.48),
+      child: Material(
+        color: Colors.black87,
+        borderRadius: BorderRadius.circular(24),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            TextButton(
+              onPressed: onContinue,
+              child: Text('Continue at ${formatDuration(target)}', style: const TextStyle(color: Colors.white)),
+            ),
+            IconButton(
+              tooltip: 'Dismiss',
+              onPressed: onDismiss,
+              icon: const Icon(Icons.close, color: Colors.white),
+            ),
+          ],
         ),
       ),
     ),

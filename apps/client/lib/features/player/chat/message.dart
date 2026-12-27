@@ -21,12 +21,11 @@ class ChatMessage extends StatelessWidget {
   Widget build(BuildContext context) {
     final deleted = message['deleted'] as bool;
     final parent = message['replyParent'] as Map<String, dynamic>?;
-    final size = MediaQuery.textScalerOf(context).scale(20);
     final style = TextStyle(color: deleted ? Colors.white38 : Colors.white, fontSize: 14, height: 1.35);
     var slot = 0;
     InlineSpan piece(String text, String? path) {
       if (path == null || deleted) return TextSpan(text: text);
-      final fallback = Text(text, style: style);
+      final fallback = Text(text, style: style, textScaler: TextScaler.noScaling);
       return WidgetSpan(
         alignment: PlaceholderAlignment.middle,
         child: FutureBuilder<Uint8List>(
@@ -37,7 +36,7 @@ class ChatMessage extends StatelessWidget {
             if (bytes == null) return fallback;
             return Image.memory(
               bytes,
-              height: size,
+              height: 20,
               semanticLabel: text,
               frameBuilder: (_, child, frame, _) => frame == null ? fallback : child,
               errorBuilder: (_, _, _) => fallback,
