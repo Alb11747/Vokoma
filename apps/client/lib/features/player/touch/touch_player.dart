@@ -197,7 +197,7 @@ class _TouchPlayerState extends State<TouchPlayer> implements TouchActions {
   // Buttons
 
   void _togglePlay() {
-    unawaited(_engine.playOrPause());
+    unawaited(_controller.togglePlay());
     _scheduleHide();
   }
 

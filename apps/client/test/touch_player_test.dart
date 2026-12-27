@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -47,6 +49,34 @@ void main() {
     await tester.tapAt(const Offset(700, 300));
     await tester.pump(const Duration(milliseconds: 150));
   }
+
+  testWidgets('the blocked seek bar keeps the target after the engine reports another time', (tester) async {
+    await show(tester);
+    await tap(tester);
+    final controller = tester.widget<TouchPlayer>(find.byType(TouchPlayer)).controller;
+    controller.touchSeek(const Duration(seconds: 310));
+    controller.suspend();
+    engine.finishSeek();
+    engine
+      ..position = const Duration(minutes: 15)
+      ..positions.add(const Duration(minutes: 15));
+    await tester.pump();
+    expect(tester.widget<SeekBar>(find.byType(SeekBar)).position, const Duration(seconds: 310));
+    expect(find.textContaining('5:10 / '), findsOneWidget);
+  });
+
+  testWidgets('a queued on-screen pause is remembered when the stream closes', (tester) async {
+    await show(tester);
+    await tap(tester);
+    final earlier = Completer<void>();
+    engine.pauseAfter = earlier.future;
+    await tester.tap(pause);
+    expect(engine.playing, isTrue);
+    final controller = tester.widget<TouchPlayer>(find.byType(TouchPlayer)).controller;
+    expect(controller.suspend(), isFalse);
+    earlier.complete();
+    await tester.pump();
+  });
 
   testWidgets('a tap shows the controls and they hide after 4 s of playback', (tester) async {
     await show(tester);

@@ -169,9 +169,13 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    _latestPositionAt = widget.sync.store.item(widget.itemId)?.position?.at ?? -1;
+    _subscriptions.add(widget.sync.positions.listen(_onPosition));
+    _controller.seekTarget.addListener(_dismissContinue);
     _subscriptions.addAll([_engine.errorStream.listen(_onEngineError), _engine.stateStream.listen(_onState)]);
     _subscriptions.add(
       _engine.playingStream.listen((playing) {
+        if (playing) _dismissContinue();
         _heard |= playing;
         if (_engine.state != EngineState.ended) _wasPlaying = playing;
       }),
@@ -193,6 +197,31 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     _previews.addListener(_onPreviews);
     _controller.loudness = _previews.loudness;
     unawaited(_start());
+  }
+
+  int _latestPositionAt = -1;
+  Duration? _continueAt;
+
+  void _onPosition(SyncedPosition position) {
+    final store = widget.sync.store;
+    if (position.itemId != store.resolve(widget.itemId) || position.at <= _latestPositionAt) return;
+    _latestPositionAt = position.at;
+    final target = Duration(milliseconds: position.ms);
+    // A newer unsent seek on this device still wins over the sync page.
+    final offer =
+        position.deviceId != null &&
+        position.deviceId != widget.api.deviceId &&
+        !_engine.playing &&
+        _blocked == null &&
+        _pending == null &&
+        _controller.seekTarget.value == null &&
+        (target - _controller.position).abs() >= const Duration(seconds: 10) &&
+        store.item(position.itemId)?.position?.at == position.at;
+    setState(() => _continueAt = offer ? target : null);
+  }
+
+  void _dismissContinue() {
+    if (_continueAt != null) setState(() => _continueAt = null);
   }
 
   bool _heard = false;
@@ -222,6 +251,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     }
     if (_gate.allowed && !_broken) return _open(widget.start, play: widget.play);
     final why = _broken ? _Hold.lost : _Hold.metered;
+    _controller.opened(widget.start);
     setState(() => _blocked = (position: widget.start, play: widget.play, audio: null, subtitle: null, why: why));
   }
 
@@ -297,6 +327,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
         unawaited(
           widget.api
               .readMetadata(widget.file.fileId)
+              .then<void>((_) {})
               .catchError((Object error) => debugPrint('Could not read the metadata: ${error.runtimeType}')),
         );
       }
@@ -314,6 +345,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
       final name = widget.localFile?.pathSegments.last ?? widget.file.name;
       _uri = uri;
       await _engine.open(uri, httpHeaders: headers, fileName: name, play: false, start: position);
+      if (outdated()) return;
       _controller.opened(position);
       // Goes on with the next file, or ends with the engine, if this one
       // cannot be opened; then `failedStream` or [_checkConnection] says it.
@@ -360,6 +392,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
   /// the end of the file.
   void _block(_Hold why) {
     if (_blocked != null) return;
+    _dismissContinue();
     final pending = _pending;
     final position = pending?.position ?? _controller.position;
     _recorder
@@ -368,7 +401,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     // For the engine a broken connection can be the end, where it stops by
     // itself. A video that is really over stays stopped.
     final cutOff = why == _Hold.lost && _engine.state == EngineState.ended;
-    final playing = _controller.suspend(playing: cutOff ? _wasPlaying : null);
+    final playing = _controller.suspend(at: position, playing: pending?.play ?? (cutOff ? _wasPlaying : null));
     _opening++;
     _pending = null;
     // An open menu would hide the question.
@@ -380,7 +413,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     setState(
       () => _blocked = (
         position: position,
-        play: pending?.play ?? playing,
+        play: playing,
         why: why,
         audio: selected(_engine.tracks, TrackKind.audio)?.id,
         subtitle: selected(_engine.tracks, TrackKind.subtitle)?.id,
@@ -419,7 +452,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
 
   @override
   void onToggleRequested() {
-    if (_blocked == null) unawaited(_engine.playOrPause());
+    if (_blocked == null) unawaited(_controller.togglePlay());
   }
 
   @override
@@ -578,11 +611,40 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
               )
             else
               _engine.buildView(),
+            if (_continueAt case final target? when !_inPip)
+              SafeArea(
+                child: Align(
+                  alignment: const Alignment(0, 0.48),
+                  child: Material(
+                    color: Colors.black87,
+                    borderRadius: BorderRadius.circular(24),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        TextButton(
+                          onPressed: () {
+                            if (_continueAt == target) _controller.touchSeek(target, mode: SeekMode.exact);
+                          },
+                          child: Text(
+                            'Continue at ${formatDuration(target)}',
+                            style: const TextStyle(color: Colors.white),
+                          ),
+                        ),
+                        IconButton(
+                          tooltip: 'Dismiss',
+                          onPressed: _dismissContinue,
+                          icon: const Icon(Icons.close, color: Colors.white),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
             if (_osd != null)
               Positioned(
                 left: 16,
                 top: 16,
-                child: _Osd(engine: _engine, message: _osd!),
+                child: _Osd(controller: _controller, message: _osd!),
               ),
             if (_blocked != null && !_gate.allowed)
               MeteredNetworkPanel(
@@ -733,9 +795,9 @@ class _Panel extends StatelessWidget {
 }
 
 class _Osd extends StatelessWidget {
-  const _Osd({required this.engine, required this.message});
+  const _Osd({required this.controller, required this.message});
 
-  final PlayerEngine engine;
+  final PlayerController controller;
   final String message;
 
   @override
@@ -744,11 +806,11 @@ class _Osd extends StatelessWidget {
     child: Padding(
       padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
       child: StreamBuilder<Duration>(
-        stream: engine.positionStream,
+        stream: controller.engine.positionStream,
         builder: (context, _) => Text(
           [
             if (message.isNotEmpty) message,
-            '${formatDuration(engine.position)} / ${formatDuration(engine.duration)}',
+            '${formatDuration(controller.position)} / ${formatDuration(controller.engine.duration)}',
           ].join('   '),
           style: const TextStyle(color: Colors.white, fontFeatures: [FontFeature.tabularFigures()]),
         ),

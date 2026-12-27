@@ -105,24 +105,48 @@ class _BrowserScreenState extends State<BrowserScreen> {
     if (item != null) await _openItem(item, play: false);
   }
 
-  /// Downloads of older versions do not know their item. A folder that is
-  /// downloaded automatically can be asked for it; for others it has to wait
-  /// until the user opens the folder.
+  /// Resolve whole automatic folders first (also works with older servers),
+  /// then look up individual downloads that have no folder listing.
   Future<void> _identifyDownloads(Downloads downloads) async {
     final wanted = downloads.unidentified;
     if (wanted.isEmpty) return;
     try {
       final kinds = {for (final r in await widget.api.roots()) r.id: r.kind};
+      if (!mounted) return;
       for (final MapEntry(:key, :value) in downloads.folders.entries.toList()) {
         if (!(value as List).any((e) => wanted.contains(e['id']))) continue;
         final [String rootId, String folder] = (jsonDecode(key) as List).cast<String>();
-        final listing = await widget.api.entries(rootId, path: folder);
+        final Listing listing;
+        try {
+          listing = await widget.api.entries(rootId, path: folder);
+        } on ApiException catch (error) {
+          if (error.statusCode == 404) continue;
+          rethrow;
+        }
+        if (!mounted) return;
         final moved = _store.learn(
           MediaPlace(rootId, folder, kind: kinds[rootId]),
           listing.entries.whereType<FileEntry>(),
           wanted: wanted,
         );
         if (moved) unawaited(widget.sync.sync());
+      }
+      for (final row in downloads.rows) {
+        final id = row['id'] as String;
+        if (downloads.itemIdOf(row) != null) continue;
+        try {
+          final metadata = await widget.api.readMetadata(id);
+          if (!mounted) return;
+          if (metadata case {'itemId': String itemId, 'rootId': String rootId, 'folder': String folder}) {
+            final moved = _store.learn(MediaPlace(rootId, folder, kind: kinds[rootId]), [
+              asFile({...row, 'itemId': itemId}),
+            ], wanted: wanted);
+            if (moved) unawaited(widget.sync.sync());
+          }
+        } on ApiException catch (error) {
+          if (error.statusCode != 404) rethrow;
+          // An archived original may be gone. Other downloads can still match.
+        }
       }
     } catch (error) {
       // Not needed for anything now; the next start tries again.

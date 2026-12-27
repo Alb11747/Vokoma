@@ -136,7 +136,7 @@ class Api {
 
   /// `GET /api/files/{fileId}`. The server reads the file for it and from then
   /// on uses the duration it found itself, not the one a player reports.
-  Future<void> readMetadata(String fileId) async => _getJson(['files', fileId]);
+  Future<Map<String, dynamic>> readMetadata(String fileId) => _getJson(['files', fileId]);
 
   /// The same, for the estimated size of a smaller copy. Null if the server
   /// cannot make one of this file.
