@@ -36,6 +36,7 @@ export class Images {
     private folder: string,
     private limit: number,
     private fetcher: typeof fetch,
+    private warn: () => void,
   ) {}
   async start() {
     await mkdir(this.folder, { recursive: true });
@@ -72,9 +73,14 @@ export class Images {
       try {
         const bytes = await readFile(file);
         const type = mime(bytes);
-        if (!type) throw new Error("Invalid cached image");
+        if (!type || bytes.length !== size) {
+          this.files.delete(file);
+          this.used -= size;
+          await rm(file, { force: true }).catch(this.warn);
+          return;
+        }
         const now = new Date();
-        await utimes(file, now, now);
+        await utimes(file, now, now).catch(this.warn);
         this.files.delete(file);
         this.files.set(file, size);
         return { bytes, type };
@@ -102,7 +108,7 @@ export class Images {
       await rename(part, file);
       this.files.set(file, size);
       this.used += size;
-    });
+    }).catch(this.warn);
     return result;
   }
 }

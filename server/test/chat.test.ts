@@ -21,6 +21,7 @@ import argon2 from "argon2";
 import { buildApp } from "../src/app.js";
 import { configSchema } from "../src/config.js";
 import { openDatabase } from "../src/db.js";
+import { Assets } from "../src/chat/assets.js";
 import { recording, timeline } from "../src/chat/clock.js";
 
 const stem = "[2025-01-02T03-04-05.123Z] mock_cast - 🌠 [one] - two";
@@ -33,7 +34,7 @@ const image = Buffer.from(
 
 // One metadata PES per second, video starts 73 seconds into the TS clock.
 // The video clock keeps ticking normally across a minute missing in wall time.
-function tag(second: number, cut = 6) {
+function tag(second: number, cut = 6, shift = second >= cut ? 60000 : 0) {
   const data = Buffer.alloc(188, 255);
   const pts = (73 + second) * 90000;
   data.set([
@@ -59,7 +60,8 @@ function tag(second: number, cut = 6) {
   data.write(
     "ID3\x04\x00\x00\x00\x00\x00\x40TXXX\x00\x00\x00\x30\x00\x00\x03\x00" +
       JSON.stringify({
-        ingest_r: epoch + 10000 + second * 1000 + (second >= cut ? 60000 : 0),
+        ingest_r: epoch,
+        transc_r: epoch + 10000 + second * 1000 + shift,
       }),
     18,
   );
@@ -142,6 +144,7 @@ async function fixture(t: TestContext) {
     format: string,
     name = stem + "." + format,
     gap = false,
+    rollback = false,
   ) => {
     const file = path.join(root, name);
     execFileSync("ffmpeg", [
@@ -173,7 +176,13 @@ async function fixture(t: TestContext) {
       let pos = 0;
       for (let i = 0; i < 12; i++) {
         const end = Math.floor((bytes.length * (i + 1)) / 12 / 188) * 188;
-        parts.push(bytes.subarray(pos, end), tag(gap && i >= 6 ? i + 10 : i));
+        parts.push(bytes.subarray(pos, end));
+        if (rollback && i === 4) parts.push(Buffer.from([1, 2, 3]));
+        parts.push(
+          rollback
+            ? tag(i, 4, i < 4 ? 0 : i < 8 ? 5000 : 2000)
+            : tag(gap && i >= 6 ? i + 10 : i),
+        );
         pos = end;
       }
       await writeFile(file, Buffer.concat(parts));
@@ -197,6 +206,7 @@ async function fixture(t: TestContext) {
   }
   return {
     get,
+    root,
     clip,
     until,
     requests,
@@ -308,14 +318,23 @@ test("404 is empty, failure retries after restart, MP4 under a ts name uses UTC"
   f.respond((url, res) => {
     res.writeHead(404).end();
   });
-  await f.restart((db) =>
-    db.exec("UPDATE job SET state='running' WHERE kind='chat'"),
-  );
+  await f.restart((db) => {
+    assert.equal(
+      db.prepare("SELECT retry_ms FROM chat").get()!.retry_ms,
+      600000,
+    );
+    db.exec("UPDATE job SET state='running' WHERE kind='chat'");
+  });
   await f.until(url, "none");
   assert.equal(f.requests.length, 3);
   assert.deepEqual(await readdir(path.join(f.dataDirectory, "chat")), [
     "images",
   ]);
+  await f.restart((db) =>
+    db.exec("UPDATE job SET finished_at=0 WHERE kind='chat'"),
+  );
+  await f.until(url, "none");
+  assert.equal(f.requests.length, 4);
 });
 
 test("image allowlist, redirect refusal, type, signature and disk cache", async (t) => {
@@ -382,12 +401,15 @@ test("a break in video PTS keeps the player's positions after the break", async 
       }),
     );
   });
-  assert.deepEqual((await f.until(url, "ready")).heatmap, [0, 0, 0, 1, 0]);
+  assert.deepEqual((await f.until(url, "ready")).heatmap, [0, 1, 0, 1, 0]);
   const messages = (await f.get(url + "/messages?fromMs=0&toMs=22000")).json();
-  assert.equal(messages[0].positionMs, 18000);
+  assert.deepEqual(
+    messages.map((m: { positionMs: number }) => m.positionMs),
+    [8000, 18000],
+  );
 });
 
-test("seeking locates a clock change between the initial samples without reading the entire recording", async (t) => {
+test("seeking across a 40 MB metadata gap locates a clock change between the initial samples without reading the entire recording", async (t) => {
   const dir = await mkdtemp(path.join(tmpdir(), "vokoma-clock-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const file = path.join(dir, "generated.ts");
@@ -415,7 +437,13 @@ test("seeking locates a clock change between the initial samples without reading
     // Sparse fixture. Only the header, video origin and ID3 packets occupy disk.
     const stride = 4000 * 188;
     for (let i = 0; i < 600; i++)
-      await handle.write(tag(i, 215), 0, 188, stride * (i + 1));
+      if (i < 275 || i >= 330)
+        await handle.write(
+          Buffer.concat([tag(i, 215), Buffer.from([0x47])]),
+          0,
+          189,
+          stride * (i + 1),
+        );
     const size = (await handle.stat()).size;
     const reader = t.mock.method(handle, "read");
     const map = await timeline(handle, size, 600000);
@@ -431,4 +459,110 @@ test("seeking locates a clock change between the initial samples without reading
   } finally {
     await handle.close();
   }
+});
+
+test("frozen ingest, shifted packet grid and rising then falling offsets never replay messages", async (t) => {
+  const f = await fixture(t);
+  const url = await f.clip("ts", stem + ".ts", false, true);
+  const rows = [11000, 19500, 20500, 22500].map((ms) => ({
+    timestamp: instant(ms),
+    raw: `@id=m${ms} :mock PRIVMSG #mock_cast :line\u2028two\u2029three`,
+  }));
+  f.respond((url, res) => {
+    res.end(
+      JSON.stringify({
+        messages: [
+          ...rows,
+          rows[0],
+          { raw: "broken", timestamp: instant(11000) },
+          null,
+        ],
+      }),
+    );
+  });
+  await f.until(url, "ready");
+  assert.deepEqual(
+    f.requests.map((u) => [
+      u.searchParams.get("from"),
+      u.searchParams.get("to"),
+    ]),
+    [
+      [instant(10000), instant(14000)],
+      [instant(19000), instant(20000)],
+      [instant(20000), instant(24000)],
+    ],
+  );
+  const messages = (await f.get(url + "/messages?fromMs=0&toMs=12000")).json();
+  assert.deepEqual(
+    messages.map((m: { positionMs: number }) => m.positionMs),
+    [1000, 4500, 8500, 10500],
+  );
+  assert.equal(messages[0].pieces[0].text, "line\u2028two\u2029three");
+});
+
+test("a damaged chat image is replaced, and cache write failure still serves the image", async (t) => {
+  const f = await fixture(t);
+  const dir = path.join(f.dataDirectory, "chat", "images");
+  const url = "/api/chat/images/twitch/cache";
+  assert.deepEqual((await f.get(url)).rawPayload, image);
+  const file = path.join(dir, "twitch-cache.img");
+  await writeFile(file, "damaged");
+  assert.deepEqual((await f.get(url)).rawPayload, image);
+  assert.deepEqual(await readFile(file), image);
+  await mkdir(path.join(dir, "twitch-blocked.part"));
+  assert.deepEqual(
+    (await f.get("/api/chat/images/twitch/blocked")).rawPayload,
+    image,
+  );
+  assert.equal(f.requests.length, 3);
+});
+
+test("slow first load is bounded and stale emotes stay available during refresh", async (t) => {
+  const blocked = Promise.withResolvers<Response>();
+  const refreshing = Promise.withResolvers<Response>();
+  const warnings: string[] = [];
+  let refresh = false;
+  const assets = new Assets(
+    async (input) => {
+      const url = String(input);
+      if (url.endsWith("emotes/global"))
+        return refresh
+          ? refreshing.promise
+          : Response.json([{ code: "Wave", id: "w" }]);
+      if (url.endsWith("emote-sets/global")) return blocked.promise;
+      if (url.endsWith("set/global")) return Response.json({ sets: {} });
+      return new Response(null, { status: 404 });
+    },
+    undefined,
+    (name) => warnings.push(name),
+  );
+  const started = Date.now();
+  const first = await assets.sets("mock_cast", "123");
+  assert.ok(Date.now() - started < 3500);
+  assert.ok(first.emotes.has("Wave"));
+  blocked.resolve(Response.json({ emotes: [] }));
+  await sleep(5);
+  refresh = true;
+  t.mock.method(Date, "now", () => started + 7 * 3600000);
+  const old = await Promise.race([
+    assets.sets("mock_cast", "123"),
+    sleep(200).then(() => null),
+  ]);
+  refreshing.resolve(Response.json([]));
+  assert.ok(old?.emotes.has("Wave"));
+  assert.deepEqual(warnings, []);
+});
+
+test("polling an unfinished file leaves the probe cache empty", async (t) => {
+  const f = await fixture(t);
+  const url = await f.clip("mkv");
+  const file = path.join(f.root, stem + ".mkv");
+  for (let i = 0; i < 3; i++) {
+    await utimes(file, new Date(), new Date());
+    assert.equal((await f.get(url)).json().state, "preparing");
+  }
+  await f.restart((db) =>
+    assert.equal(db.prepare("SELECT probe FROM media_file").get()!.probe, null),
+  );
+  assert.equal(f.requests.length, 0);
 });

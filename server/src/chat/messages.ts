@@ -45,18 +45,15 @@ export type Line = {
   tags: Record<string, string>;
   deleted: boolean;
 };
-const response = z.object({
-  messages: z.array(
-    z.object({
-      raw: z.string(),
-      timestamp: z.string(),
-      id: z.string().nullish(),
-      username: z.string().nullish(),
-      text: z.string().nullish(),
-      displayName: z.string().nullish(),
-      deleted: z.boolean().optional(),
-    }),
-  ),
+const response = z.object({ messages: z.array(z.unknown()) });
+const message = z.object({
+  raw: z.string(),
+  timestamp: z.string(),
+  id: z.string().nullish(),
+  username: z.string().nullish(),
+  text: z.string().nullish(),
+  displayName: z.string().nullish(),
+  deleted: z.boolean().optional(),
 });
 
 const escapes: Record<string, string> = { s: " ", ":": ";", n: "\n", r: "\r" };
@@ -74,7 +71,9 @@ function parse(raw: string) {
     raw = raw.slice(space + 1);
   }
   const [, prefix, command, body] =
-    /^(?::(\S+) +)?(\w+) [^:]*?(?: :(.*))?$/.exec(raw.trimEnd()) ?? [];
+    /^(?::(\S+) +)?(\w+) [^:]*?(?: :(.*))?$/s.exec(
+      raw.replace(/[\r\n]+$/, ""),
+    ) ?? [];
   return { tags, command, body, prefix: prefix?.split("!")[0] };
 }
 
@@ -94,12 +93,21 @@ export async function range(
   const data = await json(fetcher, url, { signal }, true);
   const lines: Line[] = [],
     deleted: string[] = [];
+  let skipped = 0;
   if (data !== undefined)
-    for (const row of response.parse(data).messages) {
+    for (const value of response.parse(data).messages) {
+      const parsed = message.safeParse(value);
+      if (!parsed.success) {
+        skipped++;
+        continue;
+      }
+      const row = parsed.data;
       const { tags, command, body, prefix } = parse(row.raw);
       const time = Date.parse(row.timestamp);
-      if (!Number.isFinite(time) || !command)
-        throw new Error("Invalid log message");
+      if (!Number.isFinite(time) || !command) {
+        skipped++;
+        continue;
+      }
       if (time < from || time >= to) continue;
       if (command === "CLEARMSG" && tags["target-msg-id"])
         deleted.push(tags["target-msg-id"]);
@@ -127,7 +135,11 @@ export async function range(
         deleted: !!row.deleted,
       });
     }
-  return { lines: lines.sort((a, b) => a.positionMs - b.positionMs), deleted };
+  return {
+    skipped,
+    lines: lines.sort((a, b) => a.positionMs - b.positionMs),
+    deleted,
+  };
 }
 
 export function render(line: Line, sets: Sets) {

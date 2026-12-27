@@ -395,3 +395,20 @@ test("version 5 preserves the item and its existing preview job", (t) => {
   assert.deepEqual(db.prepare("PRAGMA foreign_key_check").all(), []);
   db.close();
 });
+
+test("version 6 keeps queued chat and adds retry delays", (t) => {
+  const { path } = fixture(t);
+  let db = openDatabase(path, migrations.slice(0, 5));
+  db.exec(`
+    INSERT INTO item(id,root_id,folder,name,kind) VALUES('i','r','','Clip','stream');
+    INSERT INTO media_file(id,root_id,path,size,mtime,item_id) VALUES('f','r','Clip.ts',7,'8','i');
+    INSERT INTO job(id,kind,file_id,state,created_at) VALUES('c','chat','f','queued',1);
+    INSERT INTO chat VALUES('i','c',4,NULL);`);
+  db.close();
+  db = openDatabase(path);
+  assert.equal(
+    db.prepare("SELECT retry_ms FROM chat WHERE job_id='c'").get()!.retry_ms,
+    0,
+  );
+  db.close();
+});
