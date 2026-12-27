@@ -25,6 +25,12 @@ const app = await buildApp(
 try {
   const doc = app.swagger() as import("openapi-types").OpenAPIV3.Document;
   // The byte response bypasses JSON serialization; describe it explicitly for code generation.
+  const image = doc.paths?.["/api/chat/images/{service}/{id}"]?.get;
+  if (image)
+    image.responses["200"] = {
+      description: "Chat image",
+      content: { "image/*": { schema: { type: "string", format: "binary" } } },
+    };
   const contents = [
     doc.paths?.["/api/files/{fileId}/content"],
     doc.paths?.["/api/copies/{copyId}/content"],

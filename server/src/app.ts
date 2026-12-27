@@ -13,6 +13,9 @@ import path from "node:path";
 import type { Config } from "./config.js";
 import { rootSchema } from "./config.js";
 import { openDatabase } from "./db.js";
+import { Chat } from "./chat/chat.js";
+import { imageId, service } from "./chat/assets.js";
+import { statusSchema, messageSchema } from "./chat/messages.js";
 import { Auth } from "./auth.js";
 import { Files } from "./library/files.js";
 import { Items } from "./library/items.js";
@@ -74,6 +77,7 @@ export async function buildApp(
     contractOnly?: boolean;
     /** Replaces the graphics chip in tests. */
     encoder?: Encoder;
+    chatFetch?: typeof fetch;
   } = {},
 ) {
   const app = Fastify({
@@ -152,9 +156,16 @@ export async function buildApp(
     app.log,
     options.encoder,
   );
+  const chat = new Chat(
+    config,
+    db,
+    readFile,
+    app.log,
+    options.chatFetch ?? fetch,
+  );
   const previews = new Previews(config, db, files, readFile, app.log);
   app.addHook("onClose", async () => {
-    await Promise.all([copies.close(), previews.close()]);
+    await Promise.all([copies.close(), previews.close(), chat.close()]);
     db.close();
   });
   app.setErrorHandler((error, request, reply) => {
@@ -399,6 +410,56 @@ export async function buildApp(
       reply.code(204).send(null);
     },
   );
+  const chatParams = z.object({ fileId: z.string() });
+  app.get(
+    "/api/files/:fileId/chat",
+    {
+      preHandler: secured,
+      schema: {
+        description:
+          "Ask again while preparing. Failed downloads retry after five minutes.",
+        params: chatParams,
+        response: { 200: statusSchema, ...errors },
+      },
+    },
+    (req) => chat.status(req.params.fileId),
+  );
+  app.get(
+    "/api/files/:fileId/chat/messages",
+    {
+      preHandler: secured,
+      schema: {
+        description:
+          "Messages from fromMs inclusive to toMs exclusive (up to 300000 ms). Empty until ready.",
+        params: chatParams,
+        querystring: z.object({
+          fromMs: z.coerce.number().int().nonnegative(),
+          toMs: z.coerce.number().int().positive(),
+        }),
+        response: { 200: z.array(messageSchema), ...errors },
+      },
+    },
+    (req) => chat.messages(req.params.fileId, req.query.fromMs, req.query.toMs),
+  );
+  app.get(
+    "/api/chat/images/:service/:id",
+    {
+      preHandler: secured,
+      schema: {
+        params: z.object({ service, id: imageId }),
+        response: { 200: z.unknown(), ...errors },
+      },
+    },
+    async (req, reply) => {
+      if (!config.chat?.rustlogUrl)
+        throw new HttpError(404, "not_found", "Chat disabled");
+      const image = await chat.images.get(req.params.service, req.params.id);
+      return reply
+        .header("X-Content-Type-Options", "nosniff")
+        .type(image.type)
+        .send(image.bytes);
+    },
+  );
   app.post(
     "/api/files/:fileId/previews",
     {
@@ -488,6 +549,7 @@ export async function buildApp(
         .catch((err) =>
           app.log.error({ err }, "Smaller copies are not offered"),
         ),
+      chat.start().catch(() => app.log.error("Chat unavailable")),
       previews
         .start()
         .catch((err) => app.log.error({ err }, "Previews are not made")),
