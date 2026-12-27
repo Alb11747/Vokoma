@@ -326,6 +326,17 @@ void main() {
     expect(find.byType(ChatMessage), findsNothing);
   });
 
+  testWidgets('chat appears once a server that failed the first request answers', (t) async {
+    api.state = 'offline';
+    await show(t);
+    expect(find.byTooltip('Hide chat'), findsNothing);
+    api.state = 'ready';
+    await t.pump(const Duration(seconds: 2));
+    await t.pumpAndSettle();
+    expect(find.byTooltip('Hide chat'), findsOneWidget);
+    expect(api.polls, 2);
+  });
+
   testWidgets('preparing survives a network error and failed preparation is polled slowly', (t) async {
     api.state = 'preparing';
     await show(t);
