@@ -164,21 +164,7 @@ export class Chat {
       await handle.close();
     }
   }
-  private async find(file: string) {
-    const row = this.db
-      .prepare(
-        "SELECT item.id,item.name,item.kind FROM media_file JOIN item ON item.id=item_id WHERE media_file.id=?",
-      )
-      .get(file);
-    if (!row) throw new HttpError(404, "not_found", "File not found");
-    const info = recording(String(row.name));
-    if (!this.config.chat?.rustlogUrl || row.kind !== "stream" || !info) return;
-    if (!this.enabled) return { state: "failed" as const };
-    const itemId = String(row.id);
-    if (await this.growing(file)) {
-      if (!this.lookup(itemId)) this.enqueue(file, itemId);
-      return { state: "preparing" as const };
-    }
+  private async refresh(file: string, itemId: string) {
     const { handle, source, metadata } = await this.read(file);
     await handle.close();
     let job = this.lookup(itemId);
@@ -198,6 +184,32 @@ export class Chat {
       await rm(this.file(job.id), { force: true });
       job = this.lookup(itemId);
     }
+    // The long retry delay is for recordings nobody is watching.
+    if (job?.state === "failed" && Date.now() - job.finished_at! >= retry) {
+      this.db.prepare("UPDATE job SET state='queued' WHERE id=?").run(job.id);
+      job = this.lookup(itemId);
+      this.wake();
+    }
+    return job;
+  }
+  private async find(file: string) {
+    const row = this.db
+      .prepare(
+        "SELECT item.id,item.name,item.kind FROM media_file JOIN item ON item.id=item_id WHERE media_file.id=?",
+      )
+      .get(file);
+    if (!row) throw new HttpError(404, "not_found", "File not found");
+    const info = recording(String(row.name));
+    if (!this.config.chat?.rustlogUrl || row.kind !== "stream" || !info) return;
+    if (!this.enabled) return { state: "failed" as const };
+    const itemId = String(row.id);
+    const growing = await this.growing(file);
+    let job = this.lookup(itemId);
+    if (growing) {
+      if (!job) this.enqueue(file, itemId);
+      // A new archive counts as growing, but its item's chat stays usable.
+      if (job?.state !== "ready") return { state: "preparing" as const };
+    } else job = await this.refresh(file, itemId);
     if (!job) {
       this.enqueue(file, itemId);
     } else
@@ -445,6 +457,9 @@ export class Chat {
       }
     }
     if (skipped) this.log.warn({ skipped }, "Skipped malformed chat rows");
+    // Nothing readable means a changed log format, not a silent chat.
+    if (skipped && !index.blocks.length)
+      throw new Error("No readable chat rows");
     return index;
   }
 }

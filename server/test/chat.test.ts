@@ -566,3 +566,55 @@ test("polling an unfinished file leaves the probe cache empty", async (t) => {
   );
   assert.equal(f.requests.length, 0);
 });
+
+test("a recording being watched retries before its long delay ends", async (t) => {
+  const f = await fixture(t);
+  const url = await f.clip("mkv");
+  f.respond((url, res) => {
+    res.writeHead(500).end();
+  });
+  await f.until(url, "failed");
+  await f.restart((db) => {
+    db.prepare("UPDATE job SET finished_at=? WHERE kind='chat'").run(
+      Date.now() - 600000,
+    );
+    db.exec("UPDATE chat SET retry_ms=86400000");
+  });
+  f.respond((url, res) => {
+    res.writeHead(404).end();
+  });
+  await sleep(200);
+  assert.equal(f.requests.length, 1);
+  await f.until(url, "none");
+  assert.equal(f.requests.length, 2);
+});
+
+test("an answer without a single readable row is a failure, not an empty chat", async (t) => {
+  const f = await fixture(t);
+  const url = await f.clip("mkv");
+  f.respond((url, res) => {
+    res.end(JSON.stringify({ messages: [{ changed: true }] }));
+  });
+  await f.until(url, "failed");
+});
+
+test("chat that is ready stays available while the file still counts as growing", async (t) => {
+  const f = await fixture(t);
+  const url = await f.clip("mkv");
+  f.respond((url, res) => {
+    res.end(
+      JSON.stringify({
+        messages: [
+          {
+            timestamp: instant(3000),
+            raw: ":mock PRIVMSG #mock_cast :here",
+          },
+        ],
+      }),
+    );
+  });
+  await f.until(url, "ready");
+  const now = new Date();
+  await utimes(path.join(f.root, stem + ".mkv"), now, now);
+  assert.equal((await f.get(url)).json().state, "ready");
+});
