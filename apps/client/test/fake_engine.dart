@@ -21,6 +21,9 @@ class FakeEngine implements PlayerEngine {
   double speed = 1.0;
   @override
   bool muted = false;
+  final mutes = StreamController<bool>.broadcast(sync: true);
+  @override
+  Stream<bool> get mutedStream => mutes.stream;
   @override
   bool playing = false;
   @override
@@ -64,6 +67,7 @@ class FakeEngine implements PlayerEngine {
   Future<void> setMuted(bool value) async {
     calls.add('mute $value');
     muted = value;
+    mutes.add(value);
   }
 
   @override

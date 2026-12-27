@@ -152,7 +152,9 @@ file that large; nothing is uploaded otherwise.
 Space play/pause · `←`/`→` 5 s, Shift 30 s, Ctrl 90 s, Alt 1 s · `,`/`.`
 previous/next frame · `[`/`]` speed −/+0.1 (0.25×–4×) · `/` normal ↔ previous
 speed · `F` fullscreen · `Shift+M`/`Ctrl+M` mute · `Esc` leaves fullscreen,
-then the player. Mouse clicks on the video and number keys do nothing.
+then the player. Number keys do nothing.
+
+Moving the mouse over the video shows the controls, which hide after 4 s of playback together with the pointer. Clicks on the video do nothing. The time and preview image under the pointer are above the seek bar. Streams have their chat beside the video. A touch screen works as on Android.
 
 ## Touch (Android)
 

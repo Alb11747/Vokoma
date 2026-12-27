@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
@@ -16,8 +17,11 @@ import '../touch_gestures.dart';
 import 'player_menu.dart';
 import 'seek_bar.dart';
 
-/// The video with the touch interface on top. The gesture rules themselves
-/// are in [TouchGestures].
+/// The video with the controls on top. The rules for fingers are in
+/// [TouchGestures].
+///
+/// On a computer ([onFullscreen] is set) moving the mouse shows the controls,
+/// and clicks on the video do nothing. Its touch screen works as on the phone.
 class TouchPlayer extends StatefulWidget {
   const TouchPlayer({
     super.key,
@@ -26,7 +30,9 @@ class TouchPlayer extends StatefulWidget {
     required this.title,
     required this.inPictureInPicture,
     required this.onPictureInPicture,
-    required this.onRotate,
+    this.onRotate,
+    this.onFullscreen,
+    this.fullscreen = false,
     this.chatButton,
     this.heatmap = const [],
     this.watched,
@@ -45,7 +51,13 @@ class TouchPlayer extends StatefulWidget {
 
   /// Null where the phone has no picture-in-picture.
   final VoidCallback? onPictureInPicture;
-  final ValueChanged<ScreenRotation> onRotate;
+
+  /// Null where the screen does not turn.
+  final ValueChanged<ScreenRotation>? onRotate;
+
+  /// Enters or leaves [fullscreen]. Null on the phone, where turning does it.
+  final VoidCallback? onFullscreen;
+  final bool fullscreen;
 
   /// What was seen of the video, for the seek bar.
   final ValueListenable<List<WatchRange>>? watched;
@@ -73,6 +85,10 @@ class _TouchPlayerState extends State<TouchPlayer> implements TouchActions {
   ZoomState _zoom = ZoomState.none;
   bool _crop = false;
 
+  /// Where the mouse was last. The system also reports a mouse at rest, for
+  /// example when the window changes.
+  Offset? _mouse;
+
   // Resizing the video for chat or rotation must not recreate its surface.
   late final _contained = _engine.buildView();
   late final _covered = _engine.buildView(fit: BoxFit.cover);
@@ -89,6 +105,7 @@ class _TouchPlayerState extends State<TouchPlayer> implements TouchActions {
 
   PlayerController get _controller => widget.controller;
   PlayerEngine get _engine => _controller.engine;
+  bool get _desktop => widget.onFullscreen != null;
 
   @override
   void initState() {
@@ -138,6 +155,19 @@ class _TouchPlayerState extends State<TouchPlayer> implements TouchActions {
     _hideTimer = Timer(TouchPlayer.hideAfter, () {
       if (mounted) setState(() => _controls = false);
     });
+  }
+
+  void _mouseMoved(PointerHoverEvent event) {
+    if (event.kind != PointerDeviceKind.mouse || event.position == _mouse) return;
+    _mouse = event.position;
+    if (_holding) return;
+    _controls ? _scheduleHide() : _setControls(true);
+  }
+
+  void _mouseLeft(PointerExitEvent event) {
+    _mouse = null;
+    // A pressed button means that the seek bar is being dragged.
+    if (_controls && _engine.playing && !event.down) _setControls(false);
   }
 
   void _findSections() {
@@ -210,7 +240,11 @@ class _TouchPlayerState extends State<TouchPlayer> implements TouchActions {
   }
 
   void _toggleFullscreen(bool landscape) {
-    widget.onRotate(landscape ? ScreenRotation.portrait : ScreenRotation.landscape);
+    if (widget.onFullscreen case final toggle?) {
+      toggle();
+    } else {
+      widget.onRotate?.call(landscape ? ScreenRotation.portrait : ScreenRotation.landscape);
+    }
     _scheduleHide();
   }
 
@@ -227,9 +261,12 @@ class _TouchPlayerState extends State<TouchPlayer> implements TouchActions {
         _gestures.resetZoom();
       }),
       rotationLocked: _rotationLocked,
-      onLockRotation: (lock) {
-        _rotationLocked = lock;
-        widget.onRotate(lock ? ScreenRotation.lock : ScreenRotation.follow);
+      onLockRotation: switch (widget.onRotate) {
+        final rotate? => (lock) {
+          _rotationLocked = lock;
+          rotate(lock ? ScreenRotation.lock : ScreenRotation.follow);
+        },
+        null => null,
       },
       onNight: (night) {
         unawaited(_controller.setNight(night));
@@ -251,7 +288,7 @@ class _TouchPlayerState extends State<TouchPlayer> implements TouchActions {
       }
       final bare = widget.inPictureInPicture;
       final section = _section;
-      return Stack(
+      final layers = Stack(
         fit: StackFit.expand,
         children: [
           ClipRect(
@@ -269,13 +306,16 @@ class _TouchPlayerState extends State<TouchPlayer> implements TouchActions {
               onTap: toggleControls,
               child: Listener(
                 behavior: HitTestBehavior.opaque,
-                onPointerDown: (e) => _gestures.down(e.pointer, e.localPosition),
+                onPointerDown: (e) {
+                  if (_desktop && e.kind != PointerDeviceKind.touch) return;
+                  _gestures.down(e.pointer, e.localPosition);
+                },
                 onPointerMove: (e) => _gestures.move(e.pointer, e.localPosition),
                 onPointerUp: (e) => _gestures.up(e.pointer),
                 onPointerCancel: (e) => _gestures.cancel(e.pointer),
               ),
             ),
-            if (!_controls) Center(child: _Spinner(engine: _engine)),
+            if (_desktop || !_controls) Center(child: _Spinner(engine: _engine)),
             AnimatedSwitcher(
               duration: const Duration(milliseconds: 120),
               layoutBuilder: (current, previous) => Stack(
@@ -318,6 +358,16 @@ class _TouchPlayerState extends State<TouchPlayer> implements TouchActions {
           ],
         ],
       );
+      if (!_desktop) return layers;
+      return StreamBuilder<bool>(
+        stream: _engine.playingStream,
+        builder: (context, _) => MouseRegion(
+          cursor: _controls || !_engine.playing ? MouseCursor.defer : SystemMouseCursors.none,
+          onHover: _mouseMoved,
+          onExit: _mouseLeft,
+          child: layers,
+        ),
+      );
     },
   );
 
@@ -330,12 +380,35 @@ class _TouchPlayerState extends State<TouchPlayer> implements TouchActions {
         child: Stack(
           fit: StackFit.expand,
           children: [
-            const IgnorePointer(child: ColoredBox(color: Colors.black45)),
+            // The mouse brings the controls up often, so the picture stays clear.
+            IgnorePointer(
+              child: _desktop
+                  ? const DecoratedBox(
+                      decoration: BoxDecoration(
+                        gradient: LinearGradient(
+                          begin: Alignment.topCenter,
+                          end: Alignment.bottomCenter,
+                          colors: [Colors.black54, Colors.transparent, Colors.transparent, Colors.black87],
+                          stops: [0, 0.2, 0.7, 1],
+                        ),
+                      ),
+                    )
+                  : const ColoredBox(color: Colors.black45),
+            ),
             SafeArea(
               minimum: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
-              child: Column(children: [_topRow(), const Spacer(), _bottom(landscape)]),
+              child: Column(children: [_topRow(), const Spacer(), _bottom(_desktop ? widget.fullscreen : landscape)]),
             ),
-            Center(child: _playButton()),
+            if (!_desktop)
+              Center(
+                child: Stack(
+                  alignment: Alignment.center,
+                  children: [
+                    _Spinner(engine: _engine),
+                    _playButton(56),
+                  ],
+                ),
+              ),
           ],
         ),
       ),
@@ -370,33 +443,39 @@ class _TouchPlayerState extends State<TouchPlayer> implements TouchActions {
 
   // The icon depends on both: seeking back from the end changes only the
   // state, and pausing while buffering changes only [PlayerEngine.playing].
-  Widget _playButton() => StreamBuilder<EngineState>(
+  Widget _playButton(double size) => StreamBuilder<EngineState>(
     stream: _engine.stateStream,
     builder: (context, _) => StreamBuilder<bool>(
       stream: _engine.playingStream,
-      builder: (context, _) => Stack(
-        alignment: Alignment.center,
-        children: [
-          _Spinner(engine: _engine),
-          IconButton(
-            iconSize: 56,
-            icon: Icon(
-              _engine.state == EngineState.ended
-                  ? Icons.replay
-                  : _engine.playing
-                  ? Icons.pause
-                  : Icons.play_arrow,
-              color: Colors.white,
-            ),
-            tooltip: _engine.playing ? 'Pause' : 'Play',
-            onPressed: _togglePlay,
-          ),
-        ],
+      builder: (context, _) => IconButton(
+        iconSize: size,
+        icon: Icon(
+          _engine.state == EngineState.ended
+              ? Icons.replay
+              : _engine.playing
+              ? Icons.pause
+              : Icons.play_arrow,
+          color: Colors.white,
+        ),
+        tooltip: _engine.playing ? 'Pause' : 'Play',
+        onPressed: _togglePlay,
       ),
     ),
   );
 
-  Widget _bottom(bool landscape) => ListenableBuilder(
+  Widget _muteButton() => StreamBuilder<bool>(
+    stream: _engine.mutedStream,
+    builder: (context, _) => IconButton(
+      icon: Icon(_engine.muted ? Icons.volume_off : Icons.volume_up, color: Colors.white),
+      tooltip: _engine.muted ? 'Unmute' : 'Mute',
+      onPressed: () {
+        unawaited(_engine.setMuted(!_engine.muted));
+        _scheduleHide();
+      },
+    ),
+  );
+
+  Widget _bottom(bool full) => ListenableBuilder(
     listenable: Listenable.merge([_controller.seekTarget, widget.watched]),
     builder: (context, _) => StreamBuilder<Duration>(
       stream: _engine.positionStream,
@@ -431,6 +510,7 @@ class _TouchPlayerState extends State<TouchPlayer> implements TouchActions {
             ),
             Row(
               children: [
+                if (_desktop) ...[_playButton(32), _muteButton(), const SizedBox(width: 8)],
                 Expanded(
                   child: IgnorePointer(
                     child: Text(
@@ -464,9 +544,9 @@ class _TouchPlayerState extends State<TouchPlayer> implements TouchActions {
                   ),
                 ),
                 IconButton(
-                  icon: Icon(landscape ? Icons.fullscreen_exit : Icons.fullscreen, color: Colors.white),
-                  tooltip: landscape ? 'Leave fullscreen' : 'Fullscreen',
-                  onPressed: () => _toggleFullscreen(landscape),
+                  icon: Icon(full ? Icons.fullscreen_exit : Icons.fullscreen, color: Colors.white),
+                  tooltip: full ? 'Leave fullscreen' : 'Fullscreen',
+                  onPressed: () => _toggleFullscreen(full),
                 ),
               ],
             ),

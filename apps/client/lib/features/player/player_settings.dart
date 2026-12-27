@@ -38,8 +38,9 @@ class PlayerSettings extends ChangeNotifier {
   bool get allowMetered => _prefs.getBool('player.allowMetered') ?? false;
   Future<void> setAllowMetered(bool allow) => _save(_prefs.setBool('player.allowMetered', allow));
 
-  bool showChat(Orientation orientation) =>
-      _prefs.getBool('player.chat.${orientation.name}') ?? orientation == Orientation.portrait;
+  /// Without a choice it is shown, but not on a phone held sideways.
+  bool showChat(Orientation orientation, {bool desktop = false}) =>
+      _prefs.getBool('player.chat.${orientation.name}') ?? (desktop || orientation == Orientation.portrait);
   Future<void> setChat(Orientation orientation, bool show) =>
       _save(_prefs.setBool('player.chat.${orientation.name}', show));
 
