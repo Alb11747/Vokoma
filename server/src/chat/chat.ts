@@ -143,6 +143,8 @@ export class Chat {
       Job | undefined;
   }
   private enqueue(file: string, itemId: string) {
+    // Two requests can both have found no job before either adds one.
+    if (this.lookup(itemId)) return;
     const id = randomUUID();
     transaction(this.db, () => {
       this.db
