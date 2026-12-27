@@ -199,7 +199,8 @@ test("a failed backup stops startup without changing the database", (t) => {
 
 test("concurrent openers recheck the version after acquiring the write lock", async (t) => {
   const { path } = fixture(t);
-  const locker = new DatabaseSync(path);
+  // An opener may still be reading when this commits.
+  const locker = new DatabaseSync(path, { timeout: 5000 });
   locker.exec("BEGIN IMMEDIATE");
   t.after(() => locker.close());
   const children = [0, 1].map(() => {
