@@ -30,9 +30,7 @@ class WebWatch {
 
 /// The browser owns the database and its lifetime lock until the release callback completes.
 class SyncedWebWatch extends WebWatch {
-  SyncedWebWatch(this._sync, {required Future<void> Function() flush, required Future<void> Function() release})
-    : _flush = flush,
-      _release = release {
+  SyncedWebWatch(this._sync, {required this._flush, required this._release}) {
     _store.addListener(_changed);
     _sync.result.addListener(_status);
   }

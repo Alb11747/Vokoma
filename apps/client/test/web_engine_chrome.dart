@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:js_interop';
 import 'dart:ui_web' as ui_web;
 
 import 'package:fake_async/fake_async.dart';
@@ -14,6 +15,23 @@ void main() {
   final fixture = Uri.base.resolve('/engine_fixture.webm');
   final invalid = Uri.base.resolve('/engine_invalid.webm');
   late BrowserEngine engine;
+
+  setUpAll(() async {
+    final workers = web.window.navigator.serviceWorker;
+    final registration = await workers.register('/engine_ranges.js'.toJS).toDart;
+    addTearDown(() async {
+      await registration.unregister().toDart;
+    });
+    if (workers.controller == null) {
+      final controlled = Completer<void>();
+      workers.addEventListener(
+        'controllerchange',
+        ((web.Event _) => controlled.complete()).toJS,
+        web.AddEventListenerOptions(once: true),
+      );
+      await controlled.future;
+    }
+  });
 
   setUp(() => engine = WebEngine());
   tearDown(() => engine.dispose());
@@ -56,6 +74,18 @@ void main() {
   }
 
   testWidgets('mounts the decoded video with crop and leaves input to Flutter', (tester) async {
+    // Flutter's widget test environment discards platform messages, including
+    // the one that creates the actual HTML host. Enable it for this test only.
+    final environment = ui_web.TestEnvironment.instance;
+    addTearDown(() => ui_web.TestEnvironment.setUp(environment));
+    ui_web.TestEnvironment.setUp(
+      ui_web.TestEnvironment(
+        forceTestFonts: environment.forceTestFonts,
+        disableFontFallbacks: environment.disableFontFallbacks,
+        keepSemanticsDisabledOnUpdate: environment.keepSemanticsDisabledOnUpdate,
+        defaultToTestUrlStrategy: environment.defaultToTestUrlStrategy,
+      ),
+    );
     await tester.runAsync(() => engine.open(fixture, play: false));
     await tester.pumpWidget(
       Directionality(

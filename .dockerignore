@@ -20,11 +20,16 @@
 !apps/client/build/web/canvaskit/*.wasm
 !apps/client/build/web/canvaskit/chromium/*.js
 !apps/client/build/web/canvaskit/chromium/*.wasm
+!apps/client/build/web/canvaskit/webparagraph/*.js
+!apps/client/build/web/canvaskit/webparagraph/*.wasm
 !apps/client/build/web/assets/AssetManifest.bin
 !apps/client/build/web/assets/AssetManifest.bin.json
 !apps/client/build/web/assets/AssetManifest.json
 !apps/client/build/web/assets/FontManifest.json
 !apps/client/build/web/assets/fonts/*.otf
+!apps/client/build/web/assets/fonts/fallback/Roboto-Regular.ttf
+!apps/client/build/web/assets/packages/media_kit/assets/web/hls*.js
+!apps/client/build/web/assets/packages/wakelock_plus/assets/no_sleep.js
 !apps/client/build/web/assets/shaders/*.frag
 !apps/client/build/web/assets/NOTICES
 **/*.map

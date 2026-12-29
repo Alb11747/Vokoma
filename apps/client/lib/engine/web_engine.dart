@@ -86,10 +86,7 @@ class WebEngine implements BrowserEngine {
           PlaybackFailure.format,
           'Video unavailable or unsupported in this browser. Check your session or try the native app.',
         ),
-        _ => (
-          PlaybackFailure.transfer,
-          'Video transfer failed. Check the connection and sign in again if necessary.',
-        ),
+        _ => (PlaybackFailure.transfer, 'Video transfer failed. Check the connection and sign in again if necessary.'),
       };
       _fail(source, failure, message);
       return;
