@@ -9,6 +9,20 @@ import 'hotkeys.dart';
 import 'loudness.dart';
 import 'tracks.dart';
 
+/// Identity is the generation of this attempt. Replacing a destination also
+/// replaces its classification, but carries the last committed origin and intent.
+class PartSwitch {
+  PartSwitch(this.origin, this.target, this.kind, this.play);
+
+  final Duration origin;
+  final PartPosition target;
+  final SwitchKind kind;
+  bool play;
+  Duration get position => Duration(milliseconds: target.part.offsetMs + target.positionMs);
+}
+
+enum SwitchKind { jump, scrub, advance }
+
 /// Player behaviour on top of a [PlayerEngine]: speed rules, the pacing of
 /// frame steps and touch seeks, holding, and track choices. Window actions
 /// (fullscreen, leaving) belong to the screen.
@@ -20,9 +34,12 @@ class PlayerController {
     this.timeline,
     this.activePart,
     this.switchPart,
+    this.beginSwitch,
+    this.cancelReadiness,
   })
     : trackPreference = tracks ?? TrackPreference() {
     _positions = engine.positionStream.listen((position) {
+      if (switching) return;
       // A 0 can also be left from before the engine went to the start position.
       if (position > Duration.zero || _openedAt == Duration.zero) _openedAt = null;
     });
@@ -34,15 +51,13 @@ class PlayerController {
   final PlayerEngine engine;
   final BroadcastTimeline? timeline;
   BroadcastPart? activePart;
-  final Future<void> Function(PartPosition target, bool play, bool Function() current, VoidCallback onOpened)? switchPart;
-  bool switching = false;
+  final Future<void> Function(PartSwitch request)? switchPart;
+  final bool Function()? beginSwitch;
+  PartSwitch? _switch;
+  PartSwitch? get pendingSwitch => _switch;
+  bool get switching => _switch != null;
+  final VoidCallback? cancelReadiness;
 
-  // A paused engine can already contain a different file while its tracks
-  // are loading. Until commit, even returning to activePart needs an open.
-  BroadcastPart? staging;
-  VoidCallback? cancelReadiness;
-  Future<void>? resumedSwitch;
-  int _seekVersion = 0;
   bool pauseRequested = false;
 
   Duration get offset => Duration(milliseconds: activePart?.offsetMs ?? 0);
@@ -88,7 +103,7 @@ class PlayerController {
   double _gain = 0;
   bool _night = false;
 
-  ({Duration position, SeekMode mode, bool scrub, bool advance})? _nextSeek;
+  ({Duration position, SeekMode mode, PartSwitch? request, bool scrub})? _nextSeek;
   Future<void>? _seeking;
   bool _disposed = false;
   late final StreamSubscription<Duration> _positions;
@@ -204,6 +219,7 @@ class PlayerController {
     _disposed = true;
     _steps.clear();
     _nextSeek = null;
+    _switch = null;
     unawaited(_positions.cancel());
     seekTarget.dispose();
   }
@@ -211,7 +227,7 @@ class PlayerController {
   // A failed seek can settle at the old time after the stream was closed.
   Duration? _suspendedAt;
   Duration get position => _suspendedAt ?? seekTarget.value ?? actualPosition;
-  Duration get actualPosition => _openedAt ?? globalSample(engine.position);
+  Duration get actualPosition => _switch?.origin ?? _openedAt ?? globalSample(engine.position);
 
   /// Call right after the engine opened a file at [start].
   void opened(Duration start) {
@@ -235,61 +251,85 @@ class PlayerController {
       _touchSeek(position, mode: mode, scrubbing: false);
 
   /// Only the screen can distinguish EOF from a broken network stream.
-  void advance({bool play = true}) {
+  void advance() {
     final part = activePart!;
     final end = Duration(milliseconds: part.offsetMs + part.durationMs);
     if (end < duration && seekTarget.value == null && !scrubbing) {
-      _touchSeek(end, mode: SeekMode.exact, scrubbing: !play, advance: true);
+      _touchSeek(end, mode: SeekMode.exact, scrubbing: false, advance: true);
     }
   }
 
   void _touchSeek(Duration position, {required SeekMode mode, required bool scrubbing, bool advance = false}) {
     if (_disposed) return;
-    _seekVersion++;
-    cancelReadiness?.call();
     final target = _inside(position);
-    // A cross-file target is only a proposal until its source is available.
-    if (timeline == null) {
+    final local = timeline?.locate(target.inMilliseconds);
+    if (local == null) {
       onSeek?.call(this.position, target, scrubbing: scrubbing);
       if (_openedAt != null) _openedAt = target;
+    } else if (switching || local.part != activePart) {
+      final previous = _switch;
+      final play = previous?.play ??
+          (!_pausing && !pauseRequested &&
+              (advance || (_held?.playing ?? _scrubResumes ?? _wantedPlaying ?? engine.playing)));
+      final kind = advance ? SwitchKind.advance : scrubbing ? SwitchKind.scrub : SwitchKind.jump;
+      final request = PartSwitch(actualPosition, local, kind, play);
+      if (previous == null) {
+        if (beginSwitch?.call() == false) return;
+        _toggle++;
+        _wantedPlaying = null;
+        _steps.clear();
+      }
+      _switch = request;
+      cancelReadiness?.call();
     }
-    _nextSeek = (position: target, mode: mode, scrub: scrubbing, advance: advance);
+    _queue(target, mode, scrub: scrubbing);
+  }
+
+  // The panel interrupts the gesture. Its eventual pointer-up must not
+  // replace a retry or wake the engine behind the panel.
+  void holdSwitch() {
+    _scrubResumes = null;
+    holdEnd();
+  }
+
+  void retrySwitch({required bool play}) {
+    final previous = _switch!;
+    _switch = PartSwitch(previous.origin, previous.target, previous.kind, previous.play && play);
+    _queue(previous.position, SeekMode.exact);
+  }
+
+  void _queue(Duration target, SeekMode mode, {bool scrub = false}) {
+    _nextSeek = (position: target, mode: mode, request: _switch, scrub: scrub);
     seekTarget.value = target;
     _seeking ??= _drainSeeks();
+  }
+
+  /// Publish the owner before the recorder observes the winning seek.
+  bool commitSwitch(PartSwitch request, VoidCallback startRecording) {
+    assert(request == _switch);
+    activePart = request.target.part;
+    opened(request.position);
+    _switch = null;
+    startRecording();
+    if (request.kind != SwitchKind.advance) {
+      onSeek?.call(request.origin, request.position, scrubbing: request.kind == SwitchKind.scrub);
+    }
+    return request.play && !scrubbing;
   }
 
   /// Completes when no touch seek is waiting or running.
   Future<void> get seeksIdle => _seeking ?? Future.value();
 
   Future<void> _drainSeeks() async {
-    Duration? origin;
-    bool? interruptedPlay;
     try {
-      // Consent and retry can continue a switch outside the original drain.
-      // Let its cancellation finish before dispatching the replacement.
-      if (resumedSwitch case final opening?) await opening;
       for (var next = _nextSeek; next != null; next = _nextSeek) {
         _nextSeek = null;
-        final target = timeline?.locate(next.position.inMilliseconds);
-        if (target != null && (staging != null || target.part != activePart)) {
-          final from = origin ?? actualPosition;
-          final version = _seekVersion;
-          bool current() => !_disposed && version == _seekVersion;
-          switching = true;
-          final request = next;
-          final play = !_pausing && !pauseRequested && !request.scrub &&
-              (request.advance || (_wantedPlaying ?? interruptedPlay ?? engine.playing));
-          await switchPart!(target, play, current, () {
-            if (current() && !request.advance) onSeek?.call(from, request.position, scrubbing: request.scrub);
-          });
-          interruptedPlay = current() ? null : play;
-          origin = current() ? null : from;
-          switching = false;
+        if (next.request case final request?) {
+          await switchPart!(request);
           continue;
         }
-        if (target != null) {
-          onSeek?.call(origin ?? actualPosition, next.position, scrubbing: next.scrub);
-          origin = null;
+        if (timeline != null) {
+          onSeek?.call(actualPosition, next.position, scrubbing: next.scrub);
           if (_openedAt != null) _openedAt = next.position;
         }
         await engine.seekAndSettle(next.position - offset, mode: next.mode);
@@ -300,9 +340,8 @@ class PlayerController {
       // The engine rejects commands once it is disposed.
       if (!_disposed) rethrow;
     } finally {
-      switching = false;
       _seeking = null;
-      if (!_disposed && _scrubResumes == null) seekTarget.value = null;
+      if (!_disposed && !switching && !scrubbing) seekTarget.value = null;
     }
   }
 
@@ -323,7 +362,7 @@ class PlayerController {
   /// the picture.
   void scrubStart() {
     if (_scrubResumes != null) return;
-    _scrubResumes = engine.playing;
+    _scrubResumes = _switch?.play ?? _wantedPlaying ?? engine.playing;
     if (engine.playing) unawaited(engine.pause());
   }
 
@@ -335,15 +374,18 @@ class PlayerController {
   void scrubEnd(Duration position) {
     final resume = _scrubResumes;
     if (_disposed || resume == null) return;
-    _scrubResumes = null;
     _touchSeek(position, mode: SeekMode.responsive, scrubbing: true);
-    if (resume) {
+    _scrubResumes = null;
+    if (resume && !switching) {
       if (timeline == null) {
         unawaited(engine.play());
       } else {
-        final command = _toggle;
+        final command = ++_toggle;
+        _wantedPlaying = true;
         unawaited(seeksIdle.then((_) async {
-          if (!_disposed && command == _toggle && _suspendedAt == null && !scrubbing) await engine.play();
+          if (_disposed || command != _toggle) return;
+          _wantedPlaying = null;
+          if (_suspendedAt == null && !scrubbing && !switching) await engine.play();
         }));
       }
     }
@@ -370,7 +412,12 @@ class PlayerController {
   int _toggle = 0;
 
   Future<void> togglePlay() async {
-    if (switching) return;
+    if (_switch case final request?) {
+      request.play = !request.play;
+      pauseRequested = !request.play;
+      if (scrubbing) _scrubResumes = request.play;
+      return;
+    }
     final command = ++_toggle;
     _wantedPlaying = !(_wantedPlaying ?? engine.playing);
     pauseRequested = !_wantedPlaying!;
@@ -390,6 +437,7 @@ class PlayerController {
     _toggle++;
     _wantedPlaying = null;
     pauseRequested = true;
+    _switch?.play = false;
     _pausing = true;
     if (_held case final held?) _held = (speed: held.speed, playing: false);
     if (_scrubResumes != null) _scrubResumes = false;

@@ -152,6 +152,20 @@ void main() {
     controller = tester.widget<TouchPlayer>(find.byType(TouchPlayer)).controller;
   }
 
+  List<String> recordPlayback() {
+    final played = <String>[];
+    final subscription = engine.playingStream.listen((playing) {
+      if (playing) played.add(engine.uri!.pathSegments.last);
+    });
+    addTearDown(subscription.cancel);
+    return played;
+  }
+
+  void ready() {
+    engine.tracks = const [MediaTrack(id: '1', kind: TrackKind.video)];
+    engine.tracksOpened.add(engine.tracks);
+  }
+
   Future<(_Library, _Copies)> playSaved(WidgetTester tester, {
     bool requireLocal = false,
     bool play = true,
@@ -224,15 +238,14 @@ void main() {
 
   testWidgets('a delayed switch superseded by a seek back earns no credit', (tester) async {
     final pending = Completer<PartSource?>();
-    await open(tester, resolve: (_) => pending.future);
+    await open(tester, resolve: (part) async => part.itemId == 'i1' ? await pending.future : source(part));
     controller.touchSeek(const Duration(seconds: 31));
     await tester.pump();
     controller.touchSeek(const Duration(seconds: 20));
     pending.complete(source(timeline.parts[1]));
     await tester.pump();
-    engine.finishSeek();
     await tester.pump(const Duration(seconds: 2));
-    expect(engine.calls.where((c) => c.startsWith('open ')), ['open f0.ts 20']);
+    expect(engine.calls.where((c) => c.startsWith('open ')), ['open f0.ts 20', 'open f0.ts 20']);
     expect(store.item('i0')!.ranges, isEmpty);
     expect(store.item('i1')!.ranges, isEmpty);
     expect(store.item('i1')!.position, isNull);
@@ -241,11 +254,7 @@ void main() {
 
   testWidgets('a playing switch superseded during track readiness never commits the stale part', (tester) async {
     await open(tester, play: true);
-    final played = <String>[];
-    final subscription = engine.playingStream.listen((playing) {
-      if (playing) played.add(engine.uri!.pathSegments.last);
-    });
-    addTearDown(subscription.cancel);
+    final played = recordPlayback();
     engine.opens = false;
     controller.touchSeek(const Duration(seconds: 31));
     await tester.pump();
@@ -268,6 +277,180 @@ void main() {
     expect(store.item('i1')!.position, isNull);
     expect(store.item('i1')!.ranges, isEmpty);
     await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('pause after returning to A wins while its replacement tracks load', (tester) async {
+    await open(tester, play: true);
+    final played = recordPlayback();
+    engine.opens = false;
+    controller.touchSeek(const Duration(seconds: 31));
+    await tester.pump();
+    final abandoned = engine.uri!;
+    controller.touchSeek(const Duration(seconds: 20));
+    await tester.pump();
+    expect(engine.uri!.pathSegments.last, 'f0.ts');
+    final host = tester.state(find.byType(PlayerScreen)) as PlayerHostEvents;
+    host.onPauseRequested();
+    engine.failures.add(abandoned);
+    ready();
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 1));
+    expect(controller.switching, isFalse);
+    expect(controller.position, const Duration(seconds: 20));
+    expect(played, isEmpty);
+    expect(store.item('i1')!.position, isNull);
+    expect(store.item('i0')!.ranges, isEmpty);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('missing C after delayed B stays stopped until retry resolves C', (tester) async {
+    var missing = true;
+    final resolved = <String>[];
+    await open(tester, play: true, resolve: (part) async {
+      resolved.add(part.itemId);
+      return missing && part.itemId == 'i2' ? null : source(part);
+    });
+    final played = recordPlayback();
+    engine.opens = false;
+    controller.touchSeek(const Duration(seconds: 31));
+    await tester.pump();
+    expect(engine.uri!.pathSegments.last, 'f1.ts');
+    controller.touchSeek(const Duration(seconds: 66));
+    await tester.pump();
+    await tester.pump();
+    expect(find.byType(CannotPlayPanel), findsOneWidget);
+    ready();
+    engine.positions.add(const Duration(seconds: 12));
+    engine.states.add(EngineState.ended);
+    engine.failures.add(engine.uri!);
+    await tester.pump(const Duration(seconds: 6));
+    expect(controller.actualPosition, const Duration(seconds: 20));
+    expect(controller.position, const Duration(seconds: 66));
+    expect(controller.activePart!.itemId, 'i0');
+    expect(store.item('i0')!.position!.ms, 20000);
+    expect(store.item('i1')!.position, isNull);
+    expect(store.item('i2')!.position, isNull);
+    expect(played, isEmpty);
+    missing = false;
+    engine.opens = true;
+    await tester.tap(find.text('Try again'));
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 1));
+    expect(resolved, ['i1', 'i2', 'i2']);
+    expect(played, ['f2.ts']);
+    expect(controller.activePart!.itemId, 'i2');
+    expect(store.item('i2')!.position!.ms, 6000);
+    for (final part in timeline.parts) {
+      expect(store.item(part.itemId)!.ranges, isEmpty);
+    }
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  Future<PlayerHostEvents> retryDelayed(WidgetTester tester, {required bool metered, required bool play}) async {
+    var attempts = 0;
+    await open(tester, play: play, resolve: (part) async {
+      final copy = source(part);
+      // A copy becomes available between the hold and consent. No real
+      // transport is needed to exercise the second download check.
+      if (part.itemId != 'i1' || ++attempts > 1) return copy;
+      if (!metered) return null;
+      return (file: copy.file, place: copy.place, local: null, previews: null, image: null);
+    });
+    final host = tester.state(find.byType(PlayerScreen)) as PlayerHostEvents;
+    if (metered) host.onNetwork(false);
+    engine.opens = false;
+    controller.touchSeek(const Duration(seconds: 31));
+    await tester.pump();
+    await tester.pump();
+    await tester.tap(find.text(metered ? 'Stream this time' : 'Try again'));
+    await tester.pump();
+    expect(attempts, 2);
+    expect(engine.uri!.pathSegments.last, 'f1.ts');
+    expect(controller.activePart!.itemId, 'i0');
+    expect(engine.playing, isFalse);
+    return host;
+  }
+
+  for (final metered in [true, false]) {
+    for (final intent in ['playing', 'paused', 'pause during retry']) {
+      testWidgets('supersede delayed ${metered ? "consent" : "retry"} while $intent', (tester) async {
+        final host = await retryDelayed(tester, metered: metered, play: intent != 'paused');
+        final played = recordPlayback();
+        if (intent == 'pause during retry') host.onPauseRequested();
+        controller.touchSeek(const Duration(seconds: 66));
+        await tester.pump();
+        expect(engine.uri!.pathSegments.last, 'f2.ts');
+        expect(controller.actualPosition, const Duration(seconds: 20));
+        ready();
+        await tester.pump();
+        await tester.pump(const Duration(seconds: 1));
+        expect(played, intent == 'playing' ? ['f2.ts'] : isEmpty);
+        expect(controller.activePart!.itemId, 'i2');
+        expect(store.item('i1')!.position, isNull);
+        expect(store.item('i2')!.position!.ms, 6000);
+        // 20 to 66 is too far for a skim. Using B as the origin would credit 35 seconds.
+        for (final part in timeline.parts) {
+          expect(store.item(part.itemId)!.ranges, isEmpty);
+        }
+        await tester.pumpWidget(const SizedBox());
+      });
+    }
+  }
+
+  testWidgets('a PiP toggle and a scrub supersede retry without playing or skimming', (tester) async {
+    final host = await retryDelayed(tester, metered: false, play: true);
+    final played = recordPlayback();
+    host.onPictureInPicture(true);
+    host.onToggleRequested();
+    controller.scrubStart();
+    controller.scrubEnd(const Duration(seconds: 61));
+    await tester.pump();
+    ready();
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 2));
+    expect(played, isEmpty);
+    expect(store.item('i2')!.position!.ms, 1000);
+    for (final part in timeline.parts) {
+      expect(store.item(part.itemId)!.ranges, isEmpty);
+    }
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('a second failure retains the target and a lifecycle pause survives retry', (tester) async {
+    await retryDelayed(tester, metered: false, play: true);
+    final played = recordPlayback();
+    engine.failures.add(engine.uri!);
+    await tester.pump();
+    expect(find.byType(CannotPlayPanel), findsOneWidget);
+    final observer = tester.state(find.byType(PlayerScreen)) as WidgetsBindingObserver;
+    observer.didChangeAppLifecycleState(AppLifecycleState.hidden);
+    observer.didChangeAppLifecycleState(AppLifecycleState.resumed);
+    ready();
+    await tester.pump();
+    expect(controller.activePart!.itemId, 'i0');
+    expect(store.item('i1')!.position, isNull);
+    engine.opens = true;
+    await tester.tap(find.text('Try again'));
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 1));
+    expect(played, isEmpty);
+    expect(controller.activePart!.itemId, 'i1');
+    expect(store.item('i1')!.position!.ms, 1000);
+    expect(store.item('i0')!.ranges.single.startMs, 20000);
+    expect(store.item('i1')!.ranges.single.endMs, 1000);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('closing during retry readiness discards the staged source', (tester) async {
+    await retryDelayed(tester, metered: false, play: true);
+    final played = recordPlayback();
+    await tester.pumpWidget(const SizedBox());
+    ready();
+    await tester.pump();
+    expect(played, isEmpty);
+    expect(store.item('i1')!.position, isNull);
+    expect(store.item('i0')!.position!.ms, 20000);
+    expect(store.item('i0')!.ranges, isEmpty);
   });
 
   testWidgets('remote offers use the latest timestamp across the frozen group', (tester) async {

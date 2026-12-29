@@ -107,6 +107,8 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     _engine,
     timeline: _timeline,
     activePart: _timeline?.parts.firstWhere((p) => p.itemId == _itemId),
+    beginSwitch: _beginSwitch,
+    cancelReadiness: _cancelOpening,
     switchPart: _switchPart,
     tracks: switch (_place) {
       final place? => widget.sync.store.tracks(place.rootId, place.folder, itemId: _itemId),
@@ -131,8 +133,8 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     _file.fileId,
     saved: saved,
     imageFile: image,
-    part: _controller.staging ?? _controller.activePart,
-    mayLoad: () => _blocked == null && _gate.mayLoadExtras,
+    part: _controller.pendingSwitch?.target.part ?? _controller.activePart,
+    mayLoad: () => _blocked == null && !_awaitingSource && _gate.mayLoadExtras,
   );
   MediaProxy? _proxy;
   final _subscriptions = <StreamSubscription<Object?>>[];
@@ -150,9 +152,10 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
   /// Counts openings, so an outdated one does not go on after its wait.
   int _opening = 0;
 
-  /// Where and how to go on once the network may be used or is back; null
-  /// unless playback is held back.
-  ({Duration position, bool play, String? audio, String? subtitle, _Hold why})? _blocked;
+  /// Reason for showing a retry or consent panel.
+  _Hold? _blocked;
+  // A part switch already owns its destination and play intent.
+  ({Duration position, bool play, String? audio, String? subtitle})? _resume;
 
   /// What the engine was told to open for [_opening], null before that. Each
   /// time a stream has another address, so a failure of the last one is known.
@@ -196,6 +199,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     _subscriptions.addAll([_engine.errorStream.listen(_onEngineError), _engine.stateStream.listen(_onState)]);
     _subscriptions.add(
       _engine.playingStream.listen((playing) {
+        if (_controller.switching || playing != _engine.playing) return;
         if (playing) _dismissContinue();
         _heard |= playing;
         if (playing) _controller.pauseRequested = false;
@@ -209,7 +213,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     _subscriptions.add(
       _engine.failedStream.listen((uri) {
         // A stream that has played before is not damaged.
-        if (uri == _uri && _switchCurrent?.call() != false) _block(_broken || _opened && _local == null ? _Hold.lost : _Hold.failed);
+        if (uri == _uri) _block(_broken || _opened && _local == null ? _Hold.lost : _Hold.failed);
       }),
     );
     // While the finger moves, [_checkConnection] waits, too.
@@ -282,7 +286,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     if (_heard || _controller.loudness != null || _previews.loudness == null) return;
     _controller.loudness = _previews.loudness;
     final audio = selected(_engine.tracks, TrackKind.audio)?.id;
-    if (_pending == null && audio != null) unawaited(_controller.selectAudio(audio));
+    if (!_controller.switching && _pending == null && audio != null) unawaited(_controller.selectAudio(audio));
   }
 
   Future<void> _start() async {
@@ -301,7 +305,8 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     if (_gate.allowed && !_broken) return _open(widget.start, play: widget.play);
     final why = _broken ? _Hold.lost : _Hold.metered;
     _controller.opened(widget.start);
-    setState(() => _blocked = (position: widget.start, play: widget.play, audio: null, subtitle: null, why: why));
+    _resume = (position: widget.start, play: widget.play, audio: null, subtitle: null);
+    setState(() => _blocked = why);
   }
 
   void _saveTracks(void Function(TrackPreference) edit) {
@@ -317,7 +322,8 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
   void _resumeDraft() {
     final draft = _interruptedDraft;
     // The small window has no room for it.
-    if (draft == null || _blocked != null || _inPip || !(ModalRoute.of(context)?.isActive ?? false)) return;
+    if (draft == null || _controller.switching || _blocked != null || _inPip) return;
+    if (!(ModalRoute.of(context)?.isActive ?? false)) return;
     _interruptedDraft = null;
     unawaited(showBookmarkEditor(context, _bookmarks, _controller, draft: draft));
   }
@@ -354,7 +360,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
   /// The engine can also just stop, without an error or the end of the file,
   /// for example when a seek needs data and the network is gone.
   void _checkConnection() {
-    if (_local != null || _resolving) return;
+    if (_local != null || _awaitingSource) return;
     final waiting =
         _blocked == null &&
         !_controller.scrubbing &&
@@ -375,9 +381,9 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
   Future<void> _reopenWhenBack() async {
     final opening = _opening;
     bool mayReopen() =>
-        mounted && opening == _opening && _blocked?.why == _Hold.lost && !_offline && _gate.allowed && _visible;
+        mounted && opening == _opening && _blocked == _Hold.lost && !_offline && _gate.allowed && _visible;
     if (_probe != null || !mayReopen()) return;
-    final position = _blocked!.position;
+    final position = _controller.pendingSwitch?.position ?? _resume!.position;
     final last = _reopenedAt;
     if (last != null && (position - last).abs() < const Duration(seconds: 10)) return;
     final probe = _probe = Completer<void>();
@@ -397,100 +403,92 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     _unblock();
   }
 
-  // Carry a cross-file jump through a metered hold or retry. Only a
-  // successful open may record it, and only once.
-  VoidCallback? _afterSwitch;
-  bool Function()? _switchCurrent;
-  bool _resolving = false;
-  bool _retryAdvance = false;
+  // Before resolution the file and gate may still describe an abandoned
+  // source. Network changes update policy, but cannot hold that source.
+  bool get _awaitingSource => _controller.switching && _blocked == null && _cancelOpen == null;
   Completer<void>? _cancelOpen;
 
-  /// The controller serializes switches with seeks. Do not transfer ownership
-  /// until the new file is known, or a missing download could earn progress.
-  Future<void> _switchPart(
-    PartPosition target,
-    bool play,
-    bool Function() current,
-    VoidCallback onOpened,
-  ) async {
-    if (!mounted || _blocked != null || _pending != null || (!_opened && _controller.staging == null)) return;
+  void _closeSource() {
+    _uri = null;
+    final proxy = _proxy;
+    _proxy = null;
+    if (proxy != null) unawaited(proxy.close());
+  }
+
+  void _cancelOpening() {
+    _opening++;
+    if (_cancelOpen?.isCompleted == false) _cancelOpen!.complete();
+    _cancelOpen = null;
+    _pending = null;
+    _closeSource();
+    _previews.networkChanged();
+  }
+
+  bool _beginSwitch() {
+    // In particular, wait for the host's first network policy and the
+    // initial resume position before accepting a cross-file seek.
+    if (!_opened || _pending != null || _blocked != null) return false;
+    _recorder.stop();
+    _dismissContinue();
+    setState(() => _opened = _heard = _wasPlaying = false);
+    _reopenedAt = null;
+    return true;
+  }
+
+  /// The engine may still contain any abandoned destination. Even returning
+  /// to the original owner goes through resolution and a fresh paused open.
+  Future<void> _switchPart(PartSwitch request) async {
     final generation = ++_opening;
-    final position = Duration(milliseconds: target.part.offsetMs + target.positionMs);
-    _resolving = true;
-    _pending = (position: _controller.actualPosition, play: play);
+    bool current() => mounted && generation == _opening && request == _controller.pendingSwitch;
     try {
-      final source = await widget.broadcast!.resolve(target.part);
-      if (!mounted || generation != _opening) return;
-      if (!current()) {
-        _pending = null;
-        return;
-      }
-      if (source == null) {
-        if (_engine.state == EngineState.ended) {
-          _retryAdvance = true;
-          _block(_Hold.failed);
-          return;
-        }
-        _pending = null;
-        _showError('Local copy unavailable. Check storage.');
-        return;
-      }
-      _recorder.stop();
-      _controller.staging = target.part;
+      _cancelProbe();
+      _blocked = null;
+      _resume = null;
+      _gate.streaming = false;
       await _engine.pause();
-      if (!mounted || generation != _opening) return;
-      if (!current()) {
-        _pending = null;
+      if (!current()) return;
+      final source = await widget.broadcast!.resolve(request.target.part);
+      if (!current()) return;
+      if (source == null) {
+        _block(_Hold.failed);
         return;
       }
-      final resume = _pending!.play;
-      _pending = (position: position, play: resume);
-      _uri = null;
-      final oldProxy = _proxy;
-      _proxy = null;
-      if (oldProxy != null) unawaited(oldProxy.close());
       _watch.reset();
-      _reopenedAt = null;
-      _dismissContinue();
       _previews.dispose();
       setState(() {
         _file = source.file;
         _place = source.place;
         _local = source.local;
         _gate.streaming = _local == null;
-
-        _opened = _heard = _wasPlaying = false;
         _previews = _makePreviews(source.previews, source.image)..addListener(_onPreviews);
         _controller.loudness = _previews.loudness;
       });
-      _switchCurrent = current;
-      _afterSwitch = onOpened;
-      _resolving = false;
       if (!_gate.allowed || _broken) {
         _block(!_gate.allowed ? _Hold.metered : _Hold.lost);
         return;
       }
-      await _open(position, play: resume);
+      await _open(request.position, request: request);
     } catch (error) {
-      if (mounted && generation == _opening && current()) {
-        if (_engine.state == EngineState.ended) _retryAdvance = true;
+      if (current()) {
         debugPrint('Part switch failed: ${error.runtimeType}');
         _block(_Hold.failed);
       }
-    } finally {
-      if (mounted && generation == _opening && !current()) _pending = null;
-      _resolving = false;
     }
   }
 
   /// Opens the file paused, chooses its tracks, then plays, so nothing is
   /// heard from the wrong track.
-  Future<void> _open(Duration position, {required bool play, String? audio, String? subtitle}) async {
+  Future<void> _open(
+    Duration position, {
+    bool play = false,
+    String? audio,
+    String? subtitle,
+    PartSwitch? request,
+  }) async {
     final opening = ++_opening;
     final cancel = _cancelOpen = Completer<void>();
-    final current = _switchCurrent;
-    bool outdated() => !mounted || opening != _opening || current?.call() == false;
-    _pending = (position: position, play: play);
+    bool outdated() => !mounted || opening != _opening || request != _controller.pendingSwitch;
+    if (request == null) _pending = (position: position, play: play);
     _uri = null;
     final previews = _previews.ask();
     try {
@@ -516,7 +514,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
       // another one than its original.
       final name = _local?.pathSegments.last ?? _file.name;
       _uri = uri;
-      final stage = _controller.staging;
+      final stage = request?.target.part;
       final offset = stage == null ? _controller.offset : Duration(milliseconds: stage.offsetMs);
       await _engine.open(uri, httpHeaders: headers, fileName: name, play: false, start: position - offset);
       if (outdated()) return;
@@ -524,14 +522,9 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
       // Goes on with the next file, or ends with the engine, if this one
       // cannot be opened; then `failedStream` or [_checkConnection] says it.
       if (_engine.tracks.isEmpty) {
-        if (stage != null) {
-          _controller.cancelReadiness = () {
-            if (!cancel.isCompleted) cancel.complete();
-          };
-        }
         final ready = Completer<void>();
         final tracks = _engine.tracksStream.listen((tracks) {
-          if (!ready.isCompleted && tracks.isNotEmpty) ready.complete();
+          if (!ready.isCompleted && tracks.isNotEmpty && _engine.tracks.isNotEmpty) ready.complete();
         }, onError: (Object error, StackTrace stack) {
           if (!ready.isCompleted) ready.completeError(error, stack);
         }, onDone: () {
@@ -564,31 +557,27 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
       if (outdated()) return;
       // One commit point after every asynchronous readiness operation.
       // Nothing from a superseded file participates in tracking or playback.
-      if (stage != null) {
-        _switchCurrent = null;
-        _controller.cancelReadiness = null;
-        _controller.staging = null;
-        _controller.activePart = stage;
-        _controller.opened(position);
-        _itemId = stage.itemId;
+      final bool resume;
+      if (request != null) {
+        _itemId = request.target.part.itemId;
         setState(() => _opened = true);
+        resume = _controller.commitSwitch(request, _recorder.start);
+        _resumeDraft();
+      } else {
+        resume = _pending!.play;
+        _pending = null;
+        _recorder.start();
       }
-      final resume = _pending!.play && _visible;
-      _pending = null;
-      _recorder.start();
-      final afterSwitch = _afterSwitch;
-      _afterSwitch = null;
-      afterSwitch?.call();
       final positionFromSync = _deferredPosition;
       _deferredPosition = null;
-      if (resume) {
+      if (resume && _visible) {
         await _engine.play();
       } else if (positionFromSync != null) {
         _considerPosition(positionFromSync);
       }
     } catch (error) {
       debugPrint('Could not open the file: $error');
-      if (!outdated()) {
+      if (mounted && opening == _opening) {
         if (_timeline != null) {
           _block(_Hold.failed);
         } else {
@@ -596,18 +585,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
         }
       }
     } finally {
-      if (mounted && opening == _opening) {
-        _controller.cancelReadiness = null;
-        if (current?.call() == false && _controller.staging != null) {
-          _afterSwitch = null;
-          _switchCurrent = null;
-          _pending = null;
-          _uri = null;
-          final proxy = _proxy;
-          _proxy = null;
-          if (proxy != null) unawaited(proxy.close());
-        }
-      }
+      if (_cancelOpen == cancel) _cancelOpen = null;
     }
   }
 
@@ -626,35 +604,29 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
   void _block(_Hold why) {
     if (_blocked != null) return;
     _dismissContinue();
-    final pending = _pending;
-    final position = pending?.position ?? (_timeline == null ? _controller.position : _controller.actualPosition);
-    _recorder
-      ..saveAndSend()
-      ..stop();
-    // For the engine a broken connection can be the end, where it stops by
-    // itself. A video that is really over stays stopped.
-    final cutOff = why == _Hold.lost && _engine.state == EngineState.ended;
-    final playing = _controller.suspend(at: position, playing: pending?.play ?? (cutOff ? _wasPlaying : null));
-    _opening++;
-    if (_cancelOpen?.isCompleted == false) _cancelOpen!.complete();
-    _cancelOpen = null;
-    _pending = null;
+    if (_controller.switching) {
+      _controller.holdSwitch();
+    } else {
+      final pending = _pending;
+      final position = pending?.position ?? (_timeline == null ? _controller.position : _controller.actualPosition);
+      _recorder
+        ..saveAndSend()
+        ..stop();
+      final cutOff = why == _Hold.lost && _engine.state == EngineState.ended;
+      final playing = _controller.suspend(at: position, playing: pending?.play ?? (cutOff ? _wasPlaying : null));
+      _resume = (
+        position: position,
+        play: playing,
+        audio: _opened ? selected(_engine.tracks, TrackKind.audio)?.id : null,
+        subtitle: _opened ? selected(_engine.tracks, TrackKind.subtitle)?.id : null,
+      );
+    }
+    _cancelOpening();
     _interruptedDraft = _bookmarks.draft ?? _interruptedDraft;
     // An open menu would hide the question.
     final route = ModalRoute.of(context);
     if (route != null && route.isActive) Navigator.of(context).popUntil((r) => r == route);
-    final proxy = _proxy;
-    _proxy = null;
-    if (proxy != null) unawaited(proxy.close());
-    setState(
-      () => _blocked = (
-        position: position,
-        play: playing,
-        why: why,
-        audio: _opened ? selected(_engine.tracks, TrackKind.audio)?.id : null,
-        subtitle: _opened ? selected(_engine.tracks, TrackKind.subtitle)?.id : null,
-      ),
-    );
+    setState(() => _blocked = why);
     if (why == _Hold.lost) unawaited(_reopenWhenBack());
   }
 
@@ -664,27 +636,17 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
   }
 
   void _unblock({bool play = true}) {
-    final from = _blocked;
-    // The network can have changed since the button was shown.
-    if (from == null || !_gate.allowed) return;
+    if (_blocked == null || !_gate.allowed) return;
     _cancelProbe();
     setState(() => _blocked = null);
     _watch.reset();
-    if (_retryAdvance) {
-      _retryAdvance = false;
-      _controller.opened(from.position);
-      _controller.advance(play: from.play && play);
+    if (_controller.switching) {
+      _controller.retrySwitch(play: play);
       return;
     }
-    final opening = _open(from.position, play: from.play && play, audio: from.audio, subtitle: from.subtitle);
-    if (_controller.staging != null) {
-      _controller.resumedSwitch = opening;
-      unawaited(opening.whenComplete(() {
-        if (_controller.resumedSwitch == opening) _controller.resumedSwitch = null;
-      }));
-    } else {
-      unawaited(opening);
-    }
+    final from = _resume!;
+    _resume = null;
+    unawaited(_open(from.position, play: from.play && play, audio: from.audio, subtitle: from.subtitle));
     _resumeDraft();
   }
 
@@ -701,8 +663,8 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
   @override
   void onPauseRequested() {
     if (_pending case final p?) _pending = (position: p.position, play: false);
-    if (_blocked case final b?) {
-      _blocked = (position: b.position, play: false, audio: b.audio, subtitle: b.subtitle, why: b.why);
+    if (_resume case final b?) {
+      _resume = (position: b.position, play: false, audio: b.audio, subtitle: b.subtitle);
     }
     unawaited(_controller.pause());
   }
@@ -734,10 +696,13 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     _offline = unmetered == null;
     setState(() => _gate.network(unmetered)); // It decides which panel is shown.
     _previews.networkChanged();
+    if (_awaitingSource) return;
     if (_offline || !_gate.allowed) _cancelProbe();
-    if (!_gate.allowed) {
+    if (_offline && _controller.switching && _local == null) {
+      _block(_Hold.lost);
+    } else if (!_gate.allowed) {
       _block(_Hold.metered);
-    } else if (back && _visible && _blocked?.why != _Hold.failed) {
+    } else if (back && _visible && _blocked != _Hold.failed) {
       _unblock();
     }
   }
@@ -745,10 +710,12 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     // Android can end the app at any time from here on.
-    if (state == AppLifecycleState.hidden || state == AppLifecycleState.detached) _recorder.saveAndSend();
+    final leaving = state == AppLifecycleState.hidden || state == AppLifecycleState.detached;
+    if (_controller.switching && (leaving || state == AppLifecycleState.paused)) onPauseRequested();
+    if (leaving) _recorder.saveAndSend();
     // Wi-Fi may have come back while the app was away. It was left on
     // purpose, so the video waits for the user.
-    if (state == AppLifecycleState.resumed && _gate.unmetered == true && _blocked?.why != _Hold.failed) {
+    if (state == AppLifecycleState.resumed && _gate.unmetered == true && _blocked != _Hold.failed) {
       _unblock(play: false);
     }
   }
@@ -835,7 +802,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
           unawaited(showBookmarkEditor(context, _bookmarks, _controller));
         }
       default:
-        if (_blocked != null || _controller.switching && action is! SeekBy) break;
+        if (_blocked != null || _controller.switching && action is! SeekBy && action is! TogglePlay) break;
         unawaited(_controller.perform(action, isRepeat: isRepeat).then(_flashOsd));
     }
     return KeyEventResult.handled;
@@ -976,7 +943,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
                   _unblock();
                 },
               )
-            else if (_blocked?.why == _Hold.failed)
+            else if (_blocked == _Hold.failed)
               CannotPlayPanel(small: _inPip, onRetry: _unblock)
             else if (_blocked != null)
               ConnectionLostPanel(

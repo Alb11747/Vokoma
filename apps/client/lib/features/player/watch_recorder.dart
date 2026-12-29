@@ -79,6 +79,7 @@ class WatchRecorder {
   /// Call before the file is closed or opened again. Saves first.
   void stop() {
     save();
+    _settle?.cancel();
     _recording = false;
     _stopTimers();
   }
