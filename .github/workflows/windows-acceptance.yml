@@ -1,8 +1,17 @@
-# One-off check of a published Windows build on a throwaway runner. Independent
-# of the client and release workflows. See tools/windows-acceptance/README.md.
+# Checks a published Windows nightly on a throwaway runner. It starts after the
+# release is public and cannot hold it back. See tools/windows-acceptance/README.md.
 name: Windows acceptance
 
 on:
+  workflow_run:
+    workflows: [Release]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Published nightly, such as 0.1.1-nightly.31 (empty for the newest)
+        type: string
   pull_request:
     paths:
       - tools/windows-acceptance/**
@@ -12,21 +21,38 @@ permissions:
   contents: read
 
 concurrency:
-  group: windows-acceptance-${{ github.ref }}
+  group: windows-acceptance-${{ github.event.workflow_run.head_sha || github.ref }}
   cancel-in-progress: true
-
-env:
-  VERSION: 0.1.1-nightly.31
 
 jobs:
   # The Windows image has no ffmpeg.
   media:
+    # A manual release run can be a dry run, which publishes nothing.
+    if: >-
+      github.event_name != 'workflow_run' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_branch == 'main')
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    outputs:
+      version: ${{ steps.release.outputs.version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+      - name: Choose the published nightly
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_SHA: ${{ github.event.workflow_run.head_sha }}
+          # Pull requests keep to one nightly while it exists, to compare timings.
+          WANTED_VERSION: ${{ github.event_name == 'pull_request' && '0.1.1-nightly.31' || inputs.version }}
+        run: |
+          set -euo pipefail
+          version=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" | node tools/windows-acceptance/select-release.mjs)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "Published nightly: $version" | tee -a "$GITHUB_STEP_SUMMARY"
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg fonts-dejavu-core
       - run: bash tools/windows-acceptance/media.sh "$RUNNER_TEMP/acceptance.ts"
       # Only the generated video. Nothing recorded from a screen is uploaded.
@@ -41,6 +67,8 @@ jobs:
     needs: media
     runs-on: windows-latest
     timeout-minutes: 25
+    env:
+      VERSION: ${{ needs.media.outputs.version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:

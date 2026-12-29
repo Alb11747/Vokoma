@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Net;
@@ -23,6 +24,7 @@ namespace Acceptance;
 /// The real server needs Linux. The shapes are those of server/src/schemas.ts.
 /// It listens on loopback only and keeps everything in memory.
 /// </summary>
+/// <remarks>Every request is timed under a general name, never with its content.</remarks>
 sealed class Server : IAsyncDisposable {
     public const int DurationSeconds = 3600;
     public const string FileName = "acceptance.ts";
@@ -45,6 +47,8 @@ sealed class Server : IAsyncDisposable {
     int _contentRequests, _logins, _rejectedLogins, _rejectedTokens;
     readonly List<int> _delays = new();
     readonly SortedSet<string> _outside = new();
+    readonly List<Request> _requests = new();
+    readonly Stopwatch _clock = Stopwatch.StartNew();
     long _cursor;
     (long Ms, long At, DateTime Received)? _position;
     readonly List<(long Start, long End, long At)> _ranges = new();
@@ -62,6 +66,54 @@ sealed class Server : IAsyncDisposable {
     public int[] Delays { get { lock (_lock) return _delays.ToArray(); } }
     public string[] Outside { get { lock (_lock) return _outside.ToArray(); } }
     public (long Ms, long At, DateTime Received)? Position { get { lock (_lock) return _position; } }
+
+    /// Times are milliseconds on [Now]. [Offset] and [Length] are the bytes asked
+    /// for, and [Sent] what was handed to Windows; only media has them.
+    public sealed record Request(string Name, long Arrived) {
+        public long? Finished { get; set; }
+        public string Outcome { get; set; } = "open";
+        public long? Offset { get; set; }
+        public long? Length { get; set; }
+        public long? Delay { get; set; }
+        public long Sent { get; set; }
+    }
+
+    public long Now => _clock.ElapsedMilliseconds;
+
+    /// Copies, in the order of arrival.
+    public List<Request> Requests() { lock (_lock) return _requests.Select(r => r with { }).ToList(); }
+
+    static string NameOf(HttpRequest request) => HttpMethods.IsConnect(request.Method) ? "refused connection" : (request.Path.Value ?? "") switch {
+        "/api/server" => "server information",
+        "/api/auth/login" or "/api/auth/refresh" => "sign-in",
+        "/api/roots" => "library",
+        $"/api/roots/{RootId}/entries" => "listing",
+        $"/api/files/{FileId}" => "metadata",
+        $"/api/files/{FileId}/content" => HttpMethods.IsHead(request.Method) ? "media check" : "media",
+        $"/api/files/{FileId}/previews" => "previews",
+        $"/api/files/{FileId}/chat" => "chat status",
+        $"/api/files/{FileId}/chat/messages" => "chat messages",
+        "/api/sync" => "sync",
+        _ => "other",
+    };
+
+    async Task Handle(HttpContext context) {
+        var entry = new Request(NameOf(context.Request), Now);
+        lock (_lock) _requests.Add(entry);
+        var failed = true;
+        try {
+            await Serve(context, entry);
+            failed = false;
+        } finally {
+            lock (_lock) {
+                entry.Finished = Now;
+                entry.Outcome = entry.Length is { } length && entry.Sent == length ? "finished"
+                    : context.RequestAborted.IsCancellationRequested ? "cancelled"
+                    : failed ? "failed"
+                    : context.Response.StatusCode >= 400 ? $"HTTP {context.Response.StatusCode}" : "finished";
+            }
+        }
+    }
 
     public async Task Start() {
         var builder = WebApplication.CreateBuilder();
@@ -81,7 +133,7 @@ sealed class Server : IAsyncDisposable {
         if (_app != null) await _app.DisposeAsync();
     }
 
-    async Task Handle(HttpContext context) {
+    async Task Serve(HttpContext context, Request entry) {
         var request = context.Request;
         if (HttpMethods.IsConnect(request.Method)) {
             // The app's proxy for https; see App.Start. Nothing leaves the runner.
@@ -138,7 +190,7 @@ sealed class Server : IAsyncDisposable {
                 await Json(context, Metadata());
                 break;
             case $"/api/files/{FileId}/content":
-                await Content(context);
+                await Content(context, entry);
                 break;
             case $"/api/files/{FileId}/previews":
                 await Json(context, new JsonObject {
@@ -259,7 +311,7 @@ sealed class Server : IAsyncDisposable {
         };
     }
 
-    async Task Content(HttpContext context) {
+    async Task Content(HttpContext context, Request entry) {
         var response = context.Response;
         response.Headers.AcceptRanges = "bytes";
         response.Headers.ETag = "\"generated\"";
@@ -276,9 +328,15 @@ sealed class Server : IAsyncDisposable {
             delay = _random.Next(500, 1001);
             _delays.Add(delay);
         }
+        var match = Regex.Match(context.Request.Headers.Range.ToString(), @"^bytes=(\d+)-(\d*)$");
+        lock (_lock) {
+            entry.Offset = match.Success ? long.Parse(match.Groups[1].Value) : 0;
+            entry.Length = (match.Success && match.Groups[2].Length > 0 ? long.Parse(match.Groups[2].Value) + 1 : _size) - entry.Offset;
+        }
         try {
+            var held = Stopwatch.StartNew();
             await Task.Delay(delay, context.RequestAborted);
-            var match = Regex.Match(context.Request.Headers.Range.ToString(), @"^bytes=(\d+)-(\d*)$");
+            lock (_lock) entry.Delay = held.ElapsedMilliseconds;
             if (match.Success) {
                 start = long.Parse(match.Groups[1].Value);
                 if (match.Groups[2].Length > 0) end = Math.Min(end, long.Parse(match.Groups[2].Value));
@@ -294,13 +352,14 @@ sealed class Server : IAsyncDisposable {
             await using var file = File.OpenRead(_media);
             file.Position = start;
             var buffer = new byte[64 * 1024];
-            var clock = System.Diagnostics.Stopwatch.StartNew();
+            var clock = Stopwatch.StartNew();
             for (long sent = 0; sent < response.ContentLength;) {
                 var read = await file.ReadAsync(
                     buffer.AsMemory(0, (int)Math.Min(buffer.Length, response.ContentLength.Value - sent)), context.RequestAborted);
                 if (read == 0) throw new EndOfStreamException();
                 await response.Body.WriteAsync(buffer.AsMemory(0, read), context.RequestAborted);
                 sent += read;
+                lock (_lock) entry.Sent = sent;
                 var ahead = sent * 1000 / BytesPerSecond - clock.ElapsedMilliseconds;
                 if (ahead > 0) await Task.Delay((int)ahead, context.RequestAborted);
             }

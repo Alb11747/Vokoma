@@ -40,6 +40,8 @@ sealed class Test {
     Process? _app;
     IntPtr _window;
     string? _aborted;
+    readonly List<Timeline> _timelines = new();
+    long _slowestRead;
 
     public Test(string folder, string media) {
         _folder = folder;
@@ -136,11 +138,15 @@ sealed class Test {
         throw new Stop(Login, Result.Failed, "The file is not listed");
 
     void Play() {
-        var file = Center(File());
+        var (file, lookup) = FindFile();
+        Input.Move(file);
+        var click = _server.Now;
         var clock = Stopwatch.StartNew();
-        Input.Click(file);
+        PressAndRelease();
         // The first proof that this runner can show video at all.
-        var first = WaitMarker(clock, 0, 10, 45) ?? throw new Stop(Start, Result.Inconclusive,
+        var picture = WaitMarker(clock, 0, 10, 45);
+        Trace(Start, new[] { click }, lookup, picture?.After);
+        var first = picture ?? throw new Stop(Start, Result.Inconclusive,
             $"No readable picture within 45 s ({_server.ContentRequests} range requests). The app or the runner's graphics can be the cause");
         Set(Start, Result.Passed, $"First picture after {Seconds(first.After)}, at second {first.Marker}");
         Steady(Playing, 10);
@@ -172,11 +178,16 @@ sealed class Test {
     void SaveAndResume() {
         var saved = Leave(Progress);
         if (saved is not { } position) return;
+        // Reading the accessibility tree takes seconds, which are not the app's.
+        var (file, lookup) = FindFile();
+        Input.Move(file);
+        var click = _server.Now;
         var clock = Stopwatch.StartNew();
-        Input.Click(Center(File()));
+        PressAndRelease();
         var first = WaitMarker(clock, position - 10, position + 10, 45);
+        Trace(Resume, new[] { click }, lookup, first?.After);
         Set(Resume, first == null ? Result.Failed : Result.Passed, first is { } f
-            ? $"Saved at {position} s, resumed at {f.Marker} s after {Seconds(f.After)}"
+            ? $"Saved at {position} s, resumed at {f.Marker} s, {Seconds(f.After)} after the click"
             : $"Saved at {position} s, but the picture did not return near it within 45 s");
         if (first == null) throw new Stop(Resume, Result.Failed, _checks[Resume].Detail);
         Thread.Sleep(5000);
@@ -195,6 +206,7 @@ sealed class Test {
         var target = (int)(Server.DurationSeconds * fraction);
         // A message, for example about the missing sound device, can cover the bar
         // for a few seconds. A click that asks for no data has not arrived.
+        var clicks = new List<long>();
         for (var attempt = 1; attempt <= 3; attempt++) {
             ShowControls();
             if (Ui.Find(_window, "Seek bar", 5) is not { } bar) {
@@ -203,10 +215,9 @@ sealed class Test {
             }
             var requests = _server.ContentRequests;
             Input.Move(new Point(bar.X + (int)(bar.Width * fraction), bar.Y + bar.Height / 2));
+            clicks.Add(_server.Now);
             var clock = Stopwatch.StartNew();
-            Input.Press();
-            Thread.Sleep(40);
-            Input.Release();
+            PressAndRelease();
             Input.Move(Resting());
             if (!Wait(3, () => _server.ContentRequests > requests)) {
                 Thread.Sleep(4000);
@@ -214,6 +225,7 @@ sealed class Test {
             }
             // The player goes to a keyframe near the place in .ts files.
             var landed = WaitMarker(clock, target - 12, target + 12, 45);
+            Trace(check, clicks, null, landed?.After);
             if (landed is not { } l) {
                 throw new Stop(check, Result.Failed, $"No picture near {target} s within 45 s, last seen {Marker()?.ToString() ?? "none"}");
             }
@@ -224,8 +236,33 @@ sealed class Test {
                 (moving is { } m ? $"next second after {Seconds(m.After)}" : "but it does not go on"));
             return moving != null;
         }
+        Trace(check, clicks, null, null);
         Set(check, Result.Inconclusive, "The click on the seek bar did not arrive in three attempts");
         return false;
+    }
+
+    /// [Lookup] is how long the test needed to find the file, before the click.
+    record Timeline(string Check, IReadOnlyList<long> Clicks, long? Lookup, long? Picture, long End, long SlowestRead,
+        List<Server.Request> AtEnd);
+
+    /// Notes what the server was asked for until the picture came. [picture] is
+    /// counted from the last click.
+    void Trace(string check, IReadOnlyList<long> clicks, long? lookup, long? picture) {
+        if (clicks.Count == 0) return;
+        var end = picture is { } p ? clicks[^1] + p : _server.Now;
+        _timelines.Add(new Timeline(check, clicks, lookup, picture, end, _slowestRead, _server.Requests()));
+    }
+
+    (Point Place, long Took) FindFile() {
+        var clock = Stopwatch.StartNew();
+        var place = Center(File());
+        return (place, clock.ElapsedMilliseconds);
+    }
+
+    static void PressAndRelease() {
+        Input.Press();
+        Thread.Sleep(40);
+        Input.Release();
     }
 
     void Steady(string check, int seconds) {
@@ -424,7 +461,11 @@ sealed class Test {
 
     (int Marker, long After)? WaitMarker(Stopwatch clock, int from, int to, int seconds) {
         (int, long)? found = null;
+        _slowestRead = 0;
+        var last = clock.ElapsedMilliseconds;
         Wait(seconds, () => {
+            _slowestRead = Math.Max(_slowestRead, clock.ElapsedMilliseconds - last);
+            last = clock.ElapsedMilliseconds;
             if (Marker() is { } marker && marker >= from && marker <= to) found = (marker, clock.ElapsedMilliseconds);
             return found != null;
         }, 30);
@@ -482,9 +523,37 @@ sealed class Test {
         }
         text.AppendLine($"Requests with a wrong token: {_server.RejectedTokens}. HTTPS proxy requests refused: " +
                         (_server.Outside.Length == 0 ? "none seen." : string.Join(", ", _server.Outside) + "."));
+        foreach (var timeline in _timelines) Describe(timeline, text);
+        text.AppendLine();
         text.AppendLine("Not covered: sound, hardware decoding, and how smooth the picture looks on a real screen.");
         Console.WriteLine(text);
         if (Environment.GetEnvironmentVariable("GITHUB_STEP_SUMMARY") is { Length: > 0 } summary) System.IO.File.AppendAllText(summary, text.ToString());
         return complete ? 0 : 1;
+    }
+
+    /// Everything the app asked for from the first click to the picture, and what
+    /// was still open at the click.
+    void Describe(Timeline timeline, StringBuilder text) {
+        var click = timeline.Clicks[^1];
+        string At(long time) => FormattableString.Invariant($"{(time - click) / 1000.0:+0.000;-0.000;0.000}");
+        // The list only grows, so a request has the same place in both.
+        var now = _server.Requests();
+        var shown = timeline.AtEnd.Select((before, i) => (Before: before, After: now[i]))
+            .Where(r => r.Before.Arrived <= timeline.End && (r.After.Finished ?? long.MaxValue) >= timeline.Clicks[0]).ToList();
+        var first = shown.FirstOrDefault(r => r.Before.Name == "media" && r.Before.Arrived >= click).Before;
+        text.AppendLine().AppendLine($"### Timeline: {timeline.Check}").AppendLine();
+        text.AppendLine("Seconds from the click. " +
+            (timeline.Lookup is { } lookup ? $"Finding the file took {Seconds(lookup)} before it. " : "") +
+            (timeline.Clicks.Count > 1 ? $"Earlier clicks without an effect: {string.Join(", ", timeline.Clicks.SkipLast(1).Select(At))}. " : "") +
+            $"First media request: {(first == null ? "none" : At(first.Arrived))}. " +
+            $"Correct picture: {(timeline.Picture == null ? "none" : At(timeline.End))}. " +
+            $"The screen was read at least every {timeline.SlowestRead} ms.");
+        text.AppendLine().AppendLine("| Arrived | Request | Offset | Asked for (bytes) | Held back (ms) | Sent until the picture | Sent in all | Ended | How |");
+        text.AppendLine("| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |");
+        foreach (var (before, after) in shown) {
+            var media = after.Name == "media";
+            text.AppendLine($"| {At(after.Arrived)} | {after.Name} | {after.Offset} | {after.Length} | {after.Delay} | " +
+                $"{(media ? before.Sent : "")} | {(media ? after.Sent : "")} | {(after.Finished is { } finished ? At(finished) : "")} | {after.Outcome} |");
+        }
     }
 }
