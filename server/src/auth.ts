@@ -7,9 +7,13 @@ import { HttpError } from "./errors.js";
 import { concurrencyLimit } from "./concurrency.js";
 const hash = (token: string) =>
   createHash("sha256").update(token).digest("hex");
-// A device stays signed in until it signs out or is revoked: this is one
-// person's player, and a phone left in a drawer must still work. Nothing reads
-// `refresh_expires` any more; it is written so that going back to an older server,
+// Older servers only look up bare hex digests, even when they ignore expiry.
+// Keep browser credentials outside that namespace across upgrades and rollback.
+const browserHash = (token: string) => "web:" + hash(token);
+export const browserSeconds = 365 * 24 * 60 * 60;
+// A native device stays signed in until it signs out or is revoked: this is one
+// person's player, and a phone left in a drawer must still work. Native refresh ignores
+// `refresh_expires`. It is written so that going back to an older server,
 // which does check it, keeps devices signed in.
 const never = Date.UTC(9999, 0);
 export class Auth {
@@ -22,13 +26,8 @@ export class Auth {
   ) {
     this.key = new TextEncoder().encode(config.tokenSecret);
   }
-  async login(
-    input: {
-      username: string;
-      password: string;
-      deviceName: string;
-      platform: string;
-    },
+  private async checkPassword(
+    input: { username: string; password: string },
     ip: string,
   ) {
     const now = Date.now();
@@ -49,14 +48,48 @@ export class Auth {
     if (input.username !== this.config.account.username || !valid)
       throw new HttpError(401, "invalid_credentials", "Invalid credentials");
     this.db.prepare("DELETE FROM login_limit WHERE ip=?").run(ip);
+  }
+  async login(
+    input: {
+      username: string;
+      password: string;
+      deviceName: string;
+      platform: string;
+    },
+    ip: string,
+    browser: boolean,
+  ) {
+    await this.checkPassword(input, ip);
     const id = randomUUID();
-    const refresh = randomBytes(32).toString("base64url");
+    const token = randomBytes(32).toString("base64url");
     this.db
       .prepare(
         "INSERT INTO device(id,name,platform,refresh_hash,refresh_expires) VALUES (?,?,?,?,?)",
       )
-      .run(id, input.deviceName, input.platform, hash(refresh), never);
-    return this.tokens(id, refresh);
+      .run(
+        id,
+        input.deviceName,
+        input.platform,
+        browser ? browserHash(token) : hash(token),
+        browser ? Date.now() + browserSeconds * 1000 : never,
+      );
+    return browser ? { cookie: token } : this.tokens(id, token);
+  }
+  authorizeBrowser(token: string) {
+    const now = Date.now();
+    // Check and extend atomically. Concurrent tabs and media ranges all
+    // continue using the same opaque credential, in any response order.
+    const row = this.db
+      .prepare(
+        `UPDATE device SET refresh_expires=?
+         WHERE refresh_hash=? AND revoked=0 AND refresh_expires>? RETURNING id`,
+      )
+      .get(now + browserSeconds * 1000, browserHash(token), now) as
+      | { id: string }
+      | undefined;
+    if (!row)
+      throw new HttpError(401, "invalid_token", "Invalid browser session");
+    return row.id;
   }
   async tokens(id: string, refreshToken: string) {
     const accessToken = await new SignJWT({})

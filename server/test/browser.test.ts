@@ -1,0 +1,283 @@
+import assert from "node:assert/strict";
+import { createHash, randomBytes } from "node:crypto";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { after, before, test } from "node:test";
+import argon2 from "argon2";
+import { buildApp } from "../src/app.js";
+import { configSchema } from "../src/config.js";
+import { openDatabase } from "../src/db.js";
+
+const origin = "https://example.invalid";
+const login = "/api/auth/login";
+const session = "/api/auth/session";
+const logout = "/api/auth/logout";
+const credentials = { username: "fixture", password: "fixture +&%=" };
+const native = { ...credentials, deviceName: "fixture", platform: "web" };
+const form = { "content-type": "application/x-www-form-urlencoded" };
+const payload = new URLSearchParams(credentials).toString();
+const year = 365 * 24 * 60 * 60 * 1000;
+let scratch: string;
+let app: Awaited<ReturnType<typeof buildApp>>;
+let db: ReturnType<typeof openDatabase>;
+
+before(async () => {
+  scratch = await mkdtemp(path.join(tmpdir(), "vokoma-browser-"));
+  const root = path.join(scratch, "media");
+  await mkdir(root);
+  await writeFile(path.join(root, "fixture.mp4"), "0123456789");
+  const config = configSchema.parse({
+    dataDirectory: path.join(scratch, "data"),
+    account: {
+      username: credentials.username,
+      passwordHash: await argon2.hash(credentials.password),
+    },
+    tokenSecret: randomBytes(32).toString("hex"),
+    roots: [{ id: "media", name: "Media", kind: "anime", path: root }],
+    browserOrigin: origin,
+  });
+  app = await buildApp(config);
+  db = openDatabase(path.join(config.dataDirectory, "vokoma.sqlite"));
+});
+after(async () => {
+  db?.close();
+  await app?.close();
+  if (scratch) await rm(scratch, { recursive: true, force: true });
+});
+
+async function signIn() {
+  const response = await app.inject({
+    method: "POST",
+    url: login,
+    headers: { ...form, origin },
+    payload,
+  });
+  assert.equal(response.statusCode, 303);
+  assert.equal(response.headers.location, "/");
+  assert.equal(response.body, "");
+  assert.equal(response.headers["cache-control"], "private, no-store");
+  const issued = String(response.headers["set-cookie"]);
+  assert.match(
+    issued,
+    /^__Host-vokoma=[\w-]{43}; Max-Age=31536000; Path=\/; Secure; HttpOnly; SameSite=Strict$/,
+  );
+  const cookie = issued.split(";")[0]!;
+  const identity = await app.inject({ url: session, headers: { cookie } });
+  assert.equal(identity.statusCode, 200);
+  const { deviceId } = identity.json();
+  assert.equal(typeof deviceId, "string");
+  assert.deepEqual(identity.json(), { deviceId });
+  return { cookie, deviceId, issued };
+}
+
+test("browser mode requires a configured canonical origin", async () => {
+  for (const invalid of [
+    "http://example.invalid",
+    origin + "/",
+    origin + ":443",
+    origin + "/page",
+    "https://",
+  ])
+    assert.equal(
+      configSchema.shape.browserOrigin.safeParse(invalid).success,
+      false,
+    );
+  const disabled = await buildApp(
+    configSchema.parse({
+      dataDirectory: ".",
+      account: { username: "fixture", passwordHash: "$argon2id$fixture" },
+      tokenSecret: randomBytes(32).toString("hex"),
+      roots: [],
+    }),
+    { contractOnly: true },
+  );
+  try {
+    const { cookie } = await signIn();
+    const result = await disabled.inject({
+      method: "POST",
+      url: login,
+      headers: { ...form, origin },
+      payload,
+    });
+    assert.equal(result.statusCode, 403);
+    assert.equal(
+      (await disabled.inject({ url: session, headers: { cookie } })).statusCode,
+      403,
+    );
+  } finally {
+    await disabled.close();
+  }
+});
+
+test("origin and credential checks precede renewal or mutation", async () => {
+  const { cookie } = await signIn();
+  for (const headers of [
+    {},
+    { origin: "null" },
+    { origin: origin + ".invalid" },
+    { origin, "sec-fetch-site": "cross-site" },
+    { origin, "sec-fetch-site": "same-site" },
+  ]) {
+    for (const request of [
+      { url: login, headers: { ...form, ...headers }, payload },
+      { url: logout, headers: { cookie, ...headers } },
+    ]) {
+      const res = await app.inject({ method: "POST", ...request });
+      assert.equal(res.statusCode, 403);
+      assert.equal(res.headers["set-cookie"], undefined);
+    }
+    if (headers.origin) {
+      const res = await app.inject({
+        url: session,
+        headers: { cookie, ...headers },
+      });
+      assert.equal(res.statusCode, 403);
+      assert.equal(res.headers["set-cookie"], undefined);
+    }
+  }
+  for (const headers of [
+    { cookie: cookie + "; " + cookie },
+    { cookie, authorization: "Basic invalid" },
+    { cookie, authorization: "Bearer invalid" },
+    { cookie: "__Host-vokoma=" },
+  ]) {
+    const res = await app.inject({ url: "/api/roots", headers });
+    assert.equal(res.statusCode, 401);
+    assert.equal(res.headers["set-cookie"], undefined);
+  }
+  const sync = (headers: Record<string, string>) =>
+    app.inject({
+      method: "POST",
+      url: "/api/sync",
+      headers,
+      payload: { since: 0, deviceTime: Date.now(), changes: [] },
+    });
+  assert.equal((await sync({ cookie })).statusCode, 403);
+  assert.equal((await sync({ cookie, origin })).statusCode, 200);
+  const res = await app.inject({
+    method: "POST",
+    url: logout,
+    headers: { cookie, origin },
+  });
+  assert.equal(res.statusCode, 204);
+  assert.match(
+    String(res.headers["set-cookie"]),
+    /^__Host-vokoma=; Max-Age=0;/,
+  );
+  const replay = await app.inject({ url: session, headers: { cookie } });
+  assert.equal(replay.statusCode, 401);
+});
+
+test("range and HEAD requests renew a stable session, expiry and CLI revocation stop it", async () => {
+  const { cookie, deviceId, issued } = await signIn();
+  const list = await app.inject({
+    url: "/api/roots/media/entries",
+    headers: { cookie },
+  });
+  const url = `/api/files/${list.json().entries[0].fileId}/content`;
+  const expire = db.prepare("UPDATE device SET refresh_expires=? WHERE id=?");
+  expire.run(Date.now() + 60_000, deviceId);
+  const start = Date.now();
+  const [head, part, beyond] = await Promise.all(
+    [
+      { method: "HEAD", range: "bytes=0-1" },
+      { method: "GET", range: "bytes=2-4" },
+      { method: "GET", range: "bytes=10-" },
+    ].map(({ method, range }) =>
+      app.inject({ method, url, headers: { cookie, range } }),
+    ),
+  );
+  assert.equal(head!.statusCode, 200);
+  assert.equal(head!.body, "");
+  assert.equal(part!.statusCode, 206);
+  assert.equal(part!.body, "234");
+  assert.equal(beyond!.statusCode, 416);
+  assert.equal(beyond!.headers["content-range"], "bytes */10");
+  for (const response of [head!, part!, beyond!]) {
+    assert.equal(String(response.headers["set-cookie"]), issued);
+    assert.equal(response.headers["cache-control"], "private, no-store");
+  }
+  const row = db
+    .prepare("SELECT refresh_expires FROM device WHERE id=?")
+    .get(deviceId) as { refresh_expires: number };
+  assert.ok(row.refresh_expires >= start + year);
+  assert.ok(row.refresh_expires <= Date.now() + year);
+  expire.run(Date.now(), deviceId);
+  const denied = await app.inject({ url, headers: { cookie } });
+  assert.equal(denied.statusCode, 401);
+  assert.equal(denied.headers["set-cookie"], undefined);
+  const other = await signIn();
+  db.prepare("UPDATE device SET revoked=1 WHERE id=?").run(other.deviceId);
+  const revoked = await app.inject({ url, headers: { cookie: other.cookie } });
+  assert.equal(revoked.statusCode, 401);
+});
+
+test("rollback-safe digest isolation in both directions, independent of platform", async () => {
+  const { cookie, deviceId } = await signIn();
+  const token = cookie.split("=")[1]!;
+  const digest = createHash("sha256").update(token).digest("hex");
+  const row = db
+    .prepare(
+      "SELECT refresh_hash, previous_refresh_hash FROM device WHERE id=?",
+    )
+    .get(deviceId) as {
+    refresh_hash: string;
+    previous_refresh_hash: string | null;
+  };
+  assert.equal(row.refresh_hash, "web:" + digest);
+  assert.equal(row.previous_refresh_hash, null);
+  // The old refresh handler looks up this exact bare hash, even on rollback.
+  assert.equal(
+    db.prepare("SELECT id FROM device WHERE refresh_hash=?").get(digest),
+    undefined,
+  );
+  const refresh = (refreshToken: string) =>
+    app.inject({
+      method: "POST",
+      url: "/api/auth/refresh",
+      payload: { refreshToken },
+    });
+  assert.equal((await refresh(token)).statusCode, 401);
+  const loginResult = await app.inject({
+    method: "POST",
+    url: login,
+    payload: native,
+  });
+  assert.equal(loginResult.statusCode, 200);
+  assert.equal(loginResult.headers["set-cookie"], undefined);
+  const { accessToken, refreshToken } = loginResult.json();
+  const authorization = "Bearer " + accessToken;
+  for (const headers of [
+    { cookie: "__Host-vokoma=" + refreshToken },
+    { cookie, authorization },
+    { authorization },
+  ])
+    assert.equal((await app.inject({ url: session, headers })).statusCode, 401);
+  assert.equal((await refresh(refreshToken)).statusCode, 200);
+});
+
+test("form failures never echo fields and share the native limiter", async () => {
+  const post = (body: string) =>
+    app.inject({
+      method: "POST",
+      url: login,
+      headers: { ...form, origin },
+      payload: body,
+    });
+  const duplicate = await post(payload + "&password=secret-marker");
+  assert.equal(duplicate.statusCode, 400);
+  assert.doesNotMatch(duplicate.body, /fixture|secret-marker/);
+  for (let i = 0; i < 5; i++) {
+    const failure = await post("username=fixture&password=secret-marker");
+    assert.equal(failure.statusCode, 401);
+    assert.doesNotMatch(failure.body, /fixture|secret-marker/);
+    assert.equal(failure.headers["set-cookie"], undefined);
+  }
+  const limited = await app.inject({
+    method: "POST",
+    url: login,
+    payload: native,
+  });
+  assert.equal(limited.statusCode, 429);
+});

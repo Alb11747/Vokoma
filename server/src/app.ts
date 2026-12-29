@@ -17,6 +17,13 @@ import { Chat } from "./chat/chat.js";
 import { imageId, service } from "./chat/assets.js";
 import { statusSchema, messageSchema } from "./chat/messages.js";
 import { Auth } from "./auth.js";
+import {
+  browserToken,
+  checkOrigin,
+  cookieName,
+  parseLoginForm,
+  sessionCookie,
+} from "./browser.js";
 import { broadcast, broadcastSchema } from "./library/broadcast.js";
 import {
   downloadCandidates,
@@ -50,6 +57,7 @@ const { version } = JSON.parse(
 ) as { version: string };
 declare module "fastify" {
   interface FastifyRequest {
+    browserLogin: boolean;
     deviceId: string;
     receivedAt: number;
   }
@@ -90,7 +98,10 @@ export async function buildApp(
       ? {
           redact: [
             "req.headers.authorization",
+            "req.headers.cookie",
             "req.body",
+            "res.body",
+            'res.headers["set-cookie"]',
             "res.headers.authorization",
           ],
         }
@@ -105,9 +116,12 @@ export async function buildApp(
     openapi: {
       info: { title: "Vokoma M0 API", version },
       components: {
-        securitySchemes: { bearerAuth: { type: "http", scheme: "bearer" } },
+        securitySchemes: {
+          bearerAuth: { type: "http", scheme: "bearer" },
+          browserSession: { type: "apiKey", in: "cookie", name: cookieName },
+        },
       },
-      security: [{ bearerAuth: [] }],
+      security: [{ bearerAuth: [] }, { browserSession: [] }],
     },
     transform: jsonSchemaTransform,
   });
@@ -206,7 +220,11 @@ export async function buildApp(
               ? { code: "internal_error", message: "Request failed" }
               : {
                   code: statusCodes[status] ?? "invalid_request",
-                  message: err.validation ? "Invalid request" : err.message,
+                  message:
+                    err.validation ||
+                    request.routeOptions.url === "/api/auth/login"
+                      ? "Invalid request"
+                      : err.message,
                 },
       });
   });
@@ -224,10 +242,29 @@ export async function buildApp(
     429: errorSchema,
     500: errorSchema,
   };
+  app.addHook("onRequest", async (_request, reply) => {
+    reply.header("Cache-Control", "private, no-store");
+  });
+  app.decorateRequest("browserLogin", false);
+  app.addContentTypeParser(
+    "application/x-www-form-urlencoded",
+    { parseAs: "string" },
+    async (request, body) => parseLoginForm(request, body.toString()),
+  );
   app.decorateRequest("deviceId", "");
   app.decorateRequest("receivedAt", 0);
-  const secured = async (request: import("fastify").FastifyRequest) => {
-    request.deviceId = await auth.authorize(request.headers.authorization);
+  const secured = async (
+    request: import("fastify").FastifyRequest,
+    reply: import("fastify").FastifyReply,
+  ) => {
+    const token = browserToken(request);
+    if (token === undefined) {
+      request.deviceId = await auth.authorize(request.headers.authorization);
+      return;
+    }
+    checkOrigin(request, config.browserOrigin);
+    request.deviceId = auth.authorizeBrowser(token);
+    reply.header("Set-Cookie", sessionCookie(token));
   };
   app.get(
     "/api/server",
@@ -254,7 +291,31 @@ export async function buildApp(
         response: { 200: tokenSchema, ...errors },
       },
     },
-    async (req) => auth.login(req.body, req.ip),
+    async (req, reply) => {
+      const token = browserToken(req);
+      if (req.browserLogin) checkOrigin(req, config.browserOrigin);
+      else if (token !== undefined)
+        throw new HttpError(401, "unauthorized", "Multiple credentials");
+      const result = await auth.login(req.body, req.ip, req.browserLogin);
+      if (!("cookie" in result)) return result;
+      reply.header("Set-Cookie", sessionCookie(result.cookie));
+      return reply.redirect("/", 303);
+    },
+  );
+  app.get(
+    "/api/auth/session",
+    {
+      preHandler: secured,
+      schema: {
+        security: [{ browserSession: [] }],
+        response: { 200: z.object({ deviceId: z.string() }), ...errors },
+      },
+    },
+    async (req) => {
+      if (req.headers.authorization !== undefined)
+        throw new HttpError(401, "unauthorized", "Browser session required");
+      return { deviceId: req.deviceId };
+    },
   );
   app.post(
     "/api/auth/refresh",
@@ -265,13 +326,22 @@ export async function buildApp(
         response: { 200: tokenSchema, ...errors },
       },
     },
-    async (req) => auth.refresh(req.body.refreshToken),
+    async (req) => {
+      if (browserToken(req) !== undefined)
+        throw new HttpError(401, "unauthorized", "Multiple credentials");
+      return auth.refresh(req.body.refreshToken);
+    },
   );
   app.post(
     "/api/auth/logout",
     { preHandler: secured, schema: { response: { 204: z.null(), ...errors } } },
     async (req, reply) => {
       auth.revoke(req.deviceId);
+      if (req.headers.authorization === undefined) {
+        // Fastify appends Set-Cookie headers. Replace the renewal on logout.
+        reply.removeHeader("Set-Cookie");
+        reply.header("Set-Cookie", sessionCookie(""));
+      }
       // Stops a copy that only this device wanted.
       await copies.sweep();
       reply.code(204).send(null);

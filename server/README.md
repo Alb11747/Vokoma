@@ -16,8 +16,7 @@ cp config.example.json config.json
 VOKOMA_CONFIG=config.json pnpm dev
 ```
 
-Do not commit passwords, configuration, key files, or database files. Send passwords
-in the login JSON body over HTTPS; access tokens go in Authorization headers. The
+Do not commit passwords, configuration, key files, or database files. Native apps send passwords in the login JSON body over HTTPS; access tokens go in Authorization headers. The
 API never accepts credentials in query parameters. Put the service behind TLS for
 remote access. Set `trustProxy` (passed to Fastify) to the reverse proxy's address
 so clients are told apart by `X-Forwarded-For`; otherwise every client behind the
@@ -35,6 +34,12 @@ signed in until it logs out or is revoked. They rotate on use and are stored onl
 SHA-256 hashes. Until the new token is used, the previous one still works and returns
 the same new token, so a client that lost the response stays logged in. Logout
 immediately revokes both token types for that device. Already running byte transfers finish normally.
+
+Browser sessions are off unless `browserOrigin` is set to the exact public HTTPS origin (scheme, canonical host and any non-default port, no trailing slash). Serve the UI and API together there. Preserve Origin, Sec-Fetch-Site, Cookie and Set-Cookie through the proxy. Never log those cookies or authentication bodies.
+
+Browsers POST only `username` and `password` to `/api/auth/login` as `application/x-www-form-urlencoded`. This uses the same account and limiter. Older JSON-only servers reject that media type. Success sets a Secure, HttpOnly, SameSite=Strict host cookie and redirects with 303 to `/` with no tokens in the body. Send the exact Origin on login and all cookie-authenticated writes. GET and HEAD can omit Origin. Cross-site and sibling-origin requests are refused. Keep Authorization and refresh credentials out of cookie requests.
+
+`GET /api/auth/session` returns only the browser's `deviceId`. Each authenticated request, including a byte range, renews the same cookie and its server expiry for 365 days. `POST /api/auth/logout` revokes the device and expires its cookie. Browser devices use the same CLI as native devices. Disabling browser access suspends acceptance of existing cookies. Revoke devices to invalidate them permanently before re-enabling it.
 
 `pnpm build` produces `dist/`; `node dist/main.js api` runs the server (with `tsx
 src/main.ts` the same commands work from source). `devices` lists registered devices
