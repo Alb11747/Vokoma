@@ -13,6 +13,8 @@ import '../../platform/player_host.dart';
 import '../../platform/window.dart';
 import '../../sync/sync_client.dart';
 import '../../sync/watch_state.dart';
+import '../downloads/downloads.dart';
+import '../downloads/scope_consent.dart';
 import 'bookmarks.dart';
 import 'chat/chat_layout.dart';
 import 'connection_watch.dart';
@@ -54,6 +56,8 @@ class PlayerScreen extends StatefulWidget {
     this.savedPreviews,
     this.previewFile,
     this.onDownloads,
+    this.downloads,
+    this.listing,
   });
 
   @visibleForTesting
@@ -68,6 +72,12 @@ class PlayerScreen extends StatefulWidget {
 
   /// Shows the downloads, after the player has closed.
   final VoidCallback? onDownloads;
+
+  /// Offers to download the next videos; null where that is not offered.
+  final Downloads? downloads;
+
+  /// The folder listing that the video was opened from, if any.
+  final List<Json>? listing;
   final Api api;
   final FileEntry file;
   final VoidCallback releasePlayback;
@@ -156,6 +166,10 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
   /// Whether playback was wanted before the engine reported the end.
   bool _wasPlaying = false;
 
+  /// Set when a held back video goes on by itself, until the user pauses it.
+  /// What plays then was not started on purpose.
+  bool _recovering = false;
+
   final _watch = ConnectionWatch();
   Timer? _watchTimer;
 
@@ -186,6 +200,9 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
         if (playing) _dismissContinue();
         _heard |= playing;
         if (_engine.state != EngineState.ended) _wasPlaying = playing;
+        if (!playing && _recovering && _blocked == null && _pending == null && !_controller.scrubbing) {
+          setState(() => _recovering = false);
+        }
       }),
     );
     _subscriptions.add(
@@ -419,6 +436,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
       _recorder.start();
       final positionFromSync = _deferredPosition;
       _deferredPosition = null;
+      if (!resume && _recovering) setState(() => _recovering = false);
       if (resume) {
         await _engine.play();
       } else if (positionFromSync != null) {
@@ -485,7 +503,10 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     // The network can have changed since the button was shown.
     if (from == null || !_gate.allowed) return;
     _cancelProbe();
-    setState(() => _blocked = null);
+    setState(() {
+      _blocked = null;
+      _recovering = true;
+    });
     _watch.reset();
     unawaited(_open(from.position, play: from.play && play, audio: from.audio, subtitle: from.subtitle));
     _resumeDraft();
@@ -759,6 +780,15 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
                 showControls: !widget.play || !PlayerHost.supported,
               ),
             ),
+            if (widget.downloads case final downloads?)
+              ScopeOffer(
+                api: widget.api,
+                downloads: downloads,
+                itemId: widget.itemId,
+                controller: _controller,
+                listing: widget.listing,
+                enabled: _opened && _blocked == null && !_recovering && !_offline && !_inPip && _continueAt == null,
+              ),
             if (_osd != null)
               Positioned(
                 left: 16,

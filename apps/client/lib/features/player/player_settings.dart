@@ -3,6 +3,8 @@ import 'dart:math';
 import 'package:flutter/material.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../downloads/downloads.dart';
+import '../downloads/scope_consent.dart';
 import 'hotkeys.dart';
 import 'player_controller.dart';
 
@@ -115,11 +117,14 @@ class PlayerSettings extends ChangeNotifier {
 }
 
 class PlayerSettingsScreen extends StatelessWidget {
-  const PlayerSettingsScreen({super.key, required this.phone});
+  const PlayerSettingsScreen({super.key, required this.phone, this.downloads});
 
   /// Whether there is a metered-network test. Everything else is shown on every
   /// device: a computer can have a touch screen, and a phone a keyboard.
   final bool phone;
+
+  /// Null where nothing can be downloaded.
+  final Downloads? downloads;
 
   static Widget _heading(BuildContext context, String text) => Padding(
     padding: const EdgeInsets.fromLTRB(16, 24, 16, 8),
@@ -214,6 +219,10 @@ class PlayerSettingsScreen extends StatelessWidget {
                   value: settings.allowMetered,
                   onChanged: settings.setAllowMetered,
                 ),
+              ],
+              if (downloads case final downloads?) ...[
+                _heading(context, 'Automatic downloads'),
+                ScopeConsentSettings(downloads: downloads),
               ],
             ],
           ),

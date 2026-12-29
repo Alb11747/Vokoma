@@ -76,6 +76,9 @@ class PlayerController {
 
   ({double speed, bool playing})? _held;
 
+  /// Whether a finger holds the video, which plays it even if it was paused.
+  bool get holding => _held != null;
+
   /// Whether to play on after scrubbing; null when not scrubbing.
   bool? _scrubResumes;
 
