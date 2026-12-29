@@ -24,6 +24,7 @@ import { configSchema, type Config } from "../src/config.js";
 import { migrations, openDatabase } from "../src/db.js";
 import { inventory } from "../src/library/overflow.js";
 import { Files } from "../src/library/files.js";
+import { parseSeries } from "../src/library/series.js";
 import { Items } from "../src/library/items.js";
 import { Sync } from "../src/sync/sync.js";
 import type { syncItemSchema, syncResponseSchema } from "../src/schemas.js";
@@ -147,6 +148,50 @@ const only = (answer: Pick<Answer, "items">): Item => {
   assert.equal(answer.items.length, 1);
   return answer.items[0]!;
 };
+
+test("series hints leave folder and stream entries, file IDs and order intact", async () => {
+  const device = await login();
+  const names = ["Show - 2.mkv", "Show - 10.mkv"];
+  for (const name of names) {
+    await writeFile(path.join(anime, "Show", name), "x");
+    await writeFile(stream(name), "x");
+  }
+  assert.deepEqual(await device.list("anime", ""), [
+    { type: "folder", name: "Show" },
+  ]);
+  const files = await device.list("anime", "Show");
+  assert.deepEqual(
+    files.map((file) => file.name),
+    names,
+  );
+  const key = parseSeries("anime", "anime", "Show/Show - 2.mkv")!.key;
+  for (const [i, file] of files.entries()) {
+    assert.ok(file.fileId && file.itemId);
+    assert.deepEqual(file, {
+      type: "file",
+      name: names[i],
+      fileId: file.fileId,
+      itemId: file.itemId,
+      sizeBytes: 1,
+      series: { key, title: "Show", episode: i === 0 ? 2 : 10 },
+    });
+  }
+  assert.deepEqual(await device.list("anime", "Show"), files);
+  const recordings = await device.list("streams", "channel");
+  assert.deepEqual(
+    recordings.map((file) => file.name),
+    names,
+  );
+  for (const file of recordings) {
+    assert.deepEqual(file, {
+      type: "file",
+      name: file.name,
+      fileId: file.fileId,
+      itemId: file.itemId,
+      sizeBytes: 1,
+    });
+  }
+});
 
 test("a paused video is found by another device with all it needs to open it", async () => {
   const pc = await login();
