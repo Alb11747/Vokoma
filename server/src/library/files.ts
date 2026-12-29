@@ -13,6 +13,11 @@ import { metadataSchema, type Metadata } from "../schemas.js";
 import { smallerCopyBytes } from "../media/copies.js";
 import { inventory, type Inventory, type Recording } from "./overflow.js";
 
+function missing(error: unknown) {
+  const code = (error as NodeJS.ErrnoException).code;
+  return code === "ENOENT" || code === "ENOTDIR";
+}
+
 const unavailable = () =>
   new HttpError(
     503,
@@ -94,8 +99,13 @@ export class Files {
       relative.split("/").includes("..")
     )
       throw new HttpError(403, "unsafe_path", "Path refused");
-    // Outside the try: a missing or unreadable root is a configuration error (500).
-    const base = await realpath(mount ?? root.path);
+    // A local disk can disappear after startup. Only an overflow root
+    // has another source to consult, and access failures still propagate.
+    const base = await realpath(mount ?? root.path).catch((error) => {
+      if (!mount && root.overflow && missing(error))
+        throw new HttpError(404, "not_found", "Local root unavailable");
+      throw error;
+    });
     let handle: FileHandle | undefined;
     try {
       // O_NONBLOCK keeps a FIFO from blocking the open; it is rejected below.
@@ -126,7 +136,7 @@ export class Files {
     } catch (error) {
       await handle?.close();
       const code = (error as NodeJS.ErrnoException).code;
-      if (code === "ENOENT" || code === "ENOTDIR")
+      if (missing(error))
         throw new HttpError(404, "not_found", "Entry not found");
       if (code === "EACCES" || code === "EPERM" || code === "ELOOP")
         throw new HttpError(403, "forbidden", "Access refused");
@@ -193,7 +203,7 @@ export class Files {
     const files: Recording[] = [];
     // Files that could not be checked: neither listed nor known to be gone.
     const unknown = new Set<string>();
-    let available = true;
+    let nonempty = false;
     try {
       const listing = dir
         ? await readdir(`/proc/self/fd/${dir.fd}`, {
@@ -201,7 +211,7 @@ export class Files {
             withFileTypes: true,
           })
         : [];
-      if (!listing.length) available = await this.available(rootId);
+      nonempty = listing.length > 0;
       for (const dirent of listing) {
         const raw = dirent.name;
         const name = raw.toString("utf8");
@@ -245,7 +255,11 @@ export class Files {
       if (entry === "folder") entries.push({ name, type: "folder" });
       else files.push(entry);
     }
-    available = available && (await this.current(rootId, snapshot));
+    // The local root can disappear while checking the listed entries.
+    const available =
+      ((snapshot === undefined && nonempty) ||
+        (await this.available(rootId))) &&
+      (await this.current(rootId, snapshot));
     // Synchronous from here: one transaction, and only new or changed rows are written.
     transaction(this.db, () => {
       const changed = new Set<string>();
@@ -319,7 +333,12 @@ export class Files {
   private async available(rootId: string): Promise<boolean> {
     const root = this.config.roots.find((r) => r.id === rootId);
     if (!root) return false;
-    if ((await readdir(root.path)).length) return true;
+    try {
+      if ((await readdir(root.path)).length) return true;
+    } catch (error) {
+      if (root.overflow && missing(error)) return false;
+      throw error;
+    }
     this.log.warn({ rootId }, "Library folder is empty; is its disk mounted?");
     return false;
   }

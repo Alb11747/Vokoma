@@ -799,6 +799,8 @@ test("verified overflow survives missing folders, mount outages and a local retu
   assert.equal(only(await d.sync()).file, null);
   await unlink(path.join(streams, "marker"));
   await publish(row);
+  assert.equal((await d.list("streams", ""))[0]?.name, "channel");
+  await rename(streams, streams + ".offline");
   // A sync can rediscover a missing item without browsing or a mounted drive.
   assert.deepEqual(only(await d.sync()), saved);
   assert.deepEqual(await d.list("streams", ""), [
@@ -842,6 +844,7 @@ test("verified overflow survives missing folders, mount outages and a local retu
   assert.deepEqual(only(await d.sync()), saved);
   await rename(mountPath + ".offline", mountPath);
   assert.equal((await read()).body, "recording");
+  await rename(streams + ".offline", streams);
   await rename(path.join(scratch, "away"), path.join(streams, "channel"));
   await writeFile(mounted, "different");
   assert.equal((await read()).body, "recording");
@@ -989,5 +992,39 @@ test("overflow publication during a scan cannot publish a missing file", async (
   } finally {
     db.close();
   }
+  assert.deepEqual(only(await d.sync()), saved);
+});
+
+test("a missing overflow root preserves local-only siblings during listing and sync", async () => {
+  const inventoryFile = path.join(scratch, "inventory");
+  config.roots[0]!.overflow = {
+    inventoryFile,
+    mountPath: path.join(scratch, "mount"),
+  };
+  await writeFile(
+    inventoryFile,
+    JSON.stringify({
+      version: 1,
+      recordings: [
+        {
+          original_path: "other.ts",
+          drive_path: "other.ts",
+          relative_path: "channel/other.ts",
+          size_bytes: 9,
+          sha256: "a".repeat(64),
+          mtime_ns: "1700000000000000000",
+        },
+      ],
+    }),
+  );
+  await restart();
+  const d = await login();
+  const local = await addStream(d);
+  const saved = only(await d.sync([d.position(local.itemId, 42)]));
+  await rename(streams, streams + ".offline");
+  assert.deepEqual(
+    (await d.list("streams", "channel")).map((entry) => entry.name),
+    ["other.ts"],
+  );
   assert.deepEqual(only(await d.sync()), saved);
 });

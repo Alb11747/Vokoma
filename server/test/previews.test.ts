@@ -443,6 +443,7 @@ test("overflow keeps matching previews and offers no new scans", async () => {
   const ready = await phone.until(name);
   await rename(file, remote);
   await utimes(remote, new Date(), new Date());
+  await rename(root, root + ".offline");
   const list = (await phone.send("GET", "/api/roots/s/entries")).json().entries;
   assert.equal(list.length, 1);
   assert.equal(list[0].smallerCopyBytes, undefined);
