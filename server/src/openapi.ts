@@ -24,6 +24,83 @@ const app = await buildApp(
 );
 try {
   const doc = app.swagger() as import("openapi-types").OpenAPIV3.Document;
+  // Fastify validates the parsed form against the native login schema.
+  // Document the two wire formats separately, reusing the credential limits.
+  const login = doc.paths?.["/api/auth/login"]?.post;
+  const body = login?.requestBody;
+  const content = body && "content" in body ? body.content : undefined;
+  const schema = content?.["application/json"]?.schema;
+  const fields =
+    schema && "properties" in schema ? schema.properties : undefined;
+  if (!login || !content || !fields?.username || !fields.password)
+    throw new Error("Expected inline native login credentials");
+  content["application/x-www-form-urlencoded"] = {
+    schema: {
+      type: "object",
+      additionalProperties: false,
+      required: ["username", "password"],
+      properties: { username: fields.username, password: fields.password },
+    },
+  };
+  login.description =
+    "Native JSON login returns tokens with 200 and rejects Origin and Fetch Metadata headers. Browser forms require Origin matching the configured HTTPS browserOrigin exactly. Successful forms replace any presented browser session and return 303 without tokens in the body.";
+  login.responses["303"] = {
+    description:
+      "Browser forms only. Invalid credentials and rate limits redirect only when Accept explicitly permits text/html. Otherwise they return JSON with 401 or 429. Origin failures remain 403.",
+    headers: {
+      Location: {
+        required: true,
+        description:
+          "Success redirects to /. Invalid credentials redirect to /login.html#invalid and rate limits to /login.html#limited.",
+        schema: {
+          type: "string",
+          enum: ["/", "/login.html#invalid", "/login.html#limited"],
+        },
+      },
+      "Set-Cookie": {
+        description:
+          "Success only. Sets the host-only __Host-vokoma cookie with Secure, HttpOnly, SameSite=Strict, Path=/ and a rolling 365-day lifetime. Error redirects leave the cookie unchanged.",
+        schema: { type: "string" },
+      },
+    },
+  };
+
+  const schemes = doc.components?.securitySchemes;
+  const session = doc.paths?.["/api/auth/session"]?.get;
+  const sync = doc.paths?.["/api/sync"]?.post;
+  const logout = doc.paths?.["/api/auth/logout"]?.post;
+  const cookie = schemes?.browserSession;
+  if (!schemes || !cookie || !("type" in cookie))
+    throw new Error("Expected an inline browser cookie scheme");
+  if (!session || !sync || !logout)
+    throw new Error("Expected browser session and device-bound operations");
+  cookie.description =
+    "Use the session cookie without Authorization. Cookie-authenticated writes require an Origin matching the configured HTTPS browserOrigin exactly. GET and HEAD may omit Origin.";
+  schemes.browserDevice = {
+    type: "apiKey",
+    in: "header",
+    name: "X-Vokoma-Device",
+    description:
+      "The deviceId returned by GET /api/auth/session for this tab. A missing or mismatched ID returns 401 without applying changes or clearing the cookie.",
+  };
+  session.security = [{ browserSession: [] }];
+  session.description =
+    "Returns the current browser deviceId using the session cookie alone. Origin may be omitted on GET and HEAD. When present it must match browserOrigin exactly.";
+  for (const operation of [sync, logout]) {
+    // Schemes in one object are required together. Separate objects are alternatives.
+    operation.security = [
+      { bearerAuth: [] },
+      { browserSession: [], browserDevice: [] },
+    ];
+    operation.description = [
+      operation.description,
+      operation === sync &&
+        "Retry changes only for the same device. Never replay an old tab's changes under a replacement device ID.",
+      "Native clients use bearer authentication. Browser clients must send the session cookie, X-Vokoma-Device and an Origin matching the configured HTTPS browserOrigin exactly.",
+    ]
+      .filter(Boolean)
+      .join(" ");
+  }
   // The byte response bypasses JSON serialization; describe it explicitly for code generation.
   const image = doc.paths?.["/api/chat/images/{service}/{id}"]?.get;
   if (image)
@@ -64,7 +141,7 @@ try {
     }
   }
   for (const [route, description] of [
-    [doc.paths?.["/api/auth/logout"]?.post, "Device revoked"],
+    [logout, "Device revoked and browser cookie expired for cookie requests"],
     [doc.paths?.["/api/copies/{copyId}/saved"]?.post, "Noted"],
     [doc.paths?.["/api/copies/{copyId}"]?.delete, "Withdrawn"],
   ] as const)
