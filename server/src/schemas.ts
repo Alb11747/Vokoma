@@ -80,6 +80,14 @@ export const copySchema = z.object({
   error: z.string().nullable().describe("A sentence to show to the user."),
 });
 export type CopyStatus = z.infer<typeof copySchema>;
+const windows = z.array(
+  z.object({ startMs: z.int().nonnegative(), endMs: z.int().positive() }),
+);
+export const chatSpikesSchema = windows
+  .optional()
+  .describe(
+    "Protected chat bursts including a 15-second lead, in half-open part-local milliseconds. Omitted without cached chat.",
+  );
 export const previewsSchema = z.object({
   previewId: z.string(),
   state: z.enum(["queued", "running", "ready", "failed"]),
@@ -97,6 +105,13 @@ export const previewsSchema = z.object({
     .nullable()
     .describe(
       "Image n shows the time from n times `intervalMs`, counted like positions. Later times show the last one. The images are in JPEG sheets of `columns` times `rows`, row by row, which start at `offsets` in the content. Every image is stretched to `width` times `height`, whatever the shape of the video. Null until ready, and for a file without video.",
+    ),
+  chatSpikes: chatSpikesSchema,
+  silenceByTrack: z
+    .array(windows)
+    .optional()
+    .describe(
+      "Silent intervals in half-open part-local milliseconds, in loudness track order. Omitted for older previews and when unavailable.",
     ),
   loudness: z
     .array(z.number().nullable())

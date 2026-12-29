@@ -16,6 +16,7 @@ import { transaction, type Database } from "../db.js";
 import { HttpError } from "../errors.js";
 import type { Metadata } from "../schemas.js";
 import type { Files } from "../library/files.js";
+import { chatSpikes } from "../media/auto-speed.js";
 import { settled } from "../media/copies.js";
 import { recording, timeline, type Point } from "./clock.js";
 import { range, render, type Line, type Status } from "./messages.js";
@@ -243,11 +244,28 @@ export class Chat {
             : ("preparing" as const),
     };
   }
+  /** Preview requests must never trigger find(), which can open media,
+   * enqueue chat or refresh a job. Only variants of this item share chat. */
+  cachedSpikes(file: string, source: string) {
+    if (!this.enabled) return;
+    const row = this.db
+      .prepare(
+        `SELECT json_extract(chat.result, '$.heatmap') AS bins
+         FROM media_file AS f JOIN chat ON chat.item_id=f.item_id
+         JOIN job ON job.id=chat.job_id
+         WHERE f.id=? AND job.state='ready'
+           AND (job.file_id<>f.id OR job.source=?)`,
+      )
+      .get(file, source);
+    if (typeof row?.bins === "string") return chatSpikes(JSON.parse(row.bins));
+  }
+
   async status(file: string): Promise<Status> {
     const result = await this.find(file);
     return {
       state: result?.state ?? "none",
       heatmap: result?.index?.heatmap ?? [],
+      chatSpikes: result?.index && chatSpikes(result.index.heatmap),
     };
   }
   async messages(file: string, from: number, to: number) {

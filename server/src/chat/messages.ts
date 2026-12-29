@@ -1,9 +1,11 @@
 import { z } from "zod";
+import { chatSpikesSchema } from "../schemas.js";
 import { imagePath, type Sets } from "./assets.js";
 import { json } from "./request.js";
 
 export const statusSchema = z.object({
   state: z.enum(["ready", "preparing", "none", "failed"]),
+  chatSpikes: chatSpikesSchema,
   heatmap: z
     .array(z.int().nonnegative())
     .describe(

@@ -177,7 +177,7 @@ export async function buildApp(
     app.log,
     options.chatFetch ?? fetch,
   );
-  const previews = new Previews(config, db, files, readLocal, app.log);
+  const previews = new Previews(config, db, files, readLocal, app.log, chat);
   app.addHook("onClose", async () => {
     await Promise.all([copies.close(), previews.close(), chat.close()]);
     db.close();
