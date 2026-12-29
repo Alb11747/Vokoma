@@ -28,6 +28,17 @@ void main() {
     expect(nextFiles(folder, '12', 2, {}), isEmpty);
   });
 
+  test('completed exact downloads win, then completed item copies, then the exact queue row', () {
+    final exact = <String, dynamic>{'status': 'completed'};
+    final item = <String, dynamic>{'status': 'completed'};
+    final index = {'file': exact, 'item': item};
+    expect(preferredDownload(index, 'file', 'item'), same(exact));
+    exact['status'] = 'queued';
+    expect(preferredDownload(index, 'file', 'item'), same(item));
+    item['status'] = 'active';
+    expect(preferredDownload(index, 'file', 'item'), same(exact));
+  });
+
   test('only completed downloads bypass the media proxy', () {
     final path = File('local video.ts').absolute.path;
     expect(playbackFile({'status': 'completed', 'path': path})?.toFilePath(), path);

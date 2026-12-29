@@ -180,6 +180,27 @@ void main() {
     await leave(tester);
   });
 
+  for (final open in [true, false]) {
+    testWidgets('offline ${open ? 'startup' : 'Continue'} uses the saved recording while its archive queues', (
+      tester,
+    ) async {
+      watched('i1');
+      downloads = [
+        {...download('i1'), 'id': 'original', 'name': 'Episode i1.ts', 'path': '/videos/Episode i1.ts'},
+        {...download('i1'), 'status': 'queued', 'bytes': 0}..remove('path'),
+      ];
+      await start(tester, unmetered: null, open: open);
+      if (!open) {
+        await tester.tap(find.text('Episode i1'));
+        await tester.pumpAndSettle();
+      }
+      expect(engines.single.uri, Uri.file('/videos/Episode i1.ts'));
+      expect(engines.single.calls.first, 'open Episode i1.ts 300');
+      expect(engines.single.playing, !open);
+      await leave(tester);
+    });
+  }
+
   testWidgets('the app opens the last video paused, at the place from the other device', (tester) async {
     watched('i1');
     answers['/api/sync'] = () => answer([fromServer('i2')]);
