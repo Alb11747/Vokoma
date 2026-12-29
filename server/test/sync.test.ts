@@ -6,6 +6,7 @@ import {
   readdir,
   readlink,
   truncate,
+  utimes,
   readFile,
   rename,
   rm,
@@ -32,7 +33,12 @@ import type { z } from "zod";
 type App = Awaited<ReturnType<typeof buildApp>>;
 type Answer = z.infer<typeof syncResponseSchema>;
 type Item = z.infer<typeof syncItemSchema>;
-type Entry = { name: string; fileId: string; itemId: string };
+type Entry = {
+  series?: Item["series"];
+  name: string;
+  fileId: string;
+  itemId: string;
+};
 const minute = 60_000;
 
 let passwordHash: string;
@@ -202,6 +208,7 @@ test("a paused video is found by another device with all it needs to open it", a
     serverTime: empty.serverTime,
     items: [],
     trackPrefs: [],
+    seriesTrackPrefs: [],
     bookmarks: [],
     ignored: [],
     cursor: 0,
@@ -1255,7 +1262,8 @@ test("one-row pages share a cursor across bookmarks, items and preferences", asy
   const items = new Items(db, config);
   const files = new Files(config, db, items, { warn: assert.fail } as never);
   await writeFile(path.join(anime, "Show", "01.mkv"), "fixture");
-  const { itemId } = (await files.list("anime", "Show")).entries[0] as Entry;
+  const { itemId, series } = (await files.list("anime", "Show"))
+    .entries[0] as Entry;
   const sync = new Sync(db, items, files, 1);
   const page = (since: number, changes: object[] = []) =>
     sync.run("a", 200, { since, deviceTime: 200, changes });
@@ -1266,18 +1274,40 @@ test("one-row pages share a cursor across bookmarks, items and preferences", asy
     at: 1,
     choice: { audioLanguage: null, subtitles: {} },
   };
-  const first = await page(0, [pref, bookmark(itemId)]);
+  const first = await page(0, [
+    pref,
+    {
+      type: "seriesTrackPref",
+      itemId,
+      seriesKey: series!.key,
+      at: 2,
+      choice: pref.choice,
+    },
+    bookmark(itemId),
+  ]);
   const second = await page(first.cursor);
   const third = await page(second.cursor);
+  const fourth = await page(third.cursor);
+  assert.ok(third.cursor < fourth.cursor);
   assert.ok(first.cursor < second.cursor && second.cursor < third.cursor);
-  assert.deepEqual([first.more, second.more, third.more], [true, true, false]);
-  const pages = [first, second, third];
+  assert.deepEqual(
+    [first.more, second.more, third.more, fourth.more],
+    [true, true, true, false],
+  );
+  const pages = [first, second, third, fourth];
   for (const p of pages)
-    assert.equal(p.items.length + p.trackPrefs.length + p.bookmarks.length, 1);
+    assert.equal(
+      p.seriesTrackPrefs.length +
+        p.items.length +
+        p.trackPrefs.length +
+        p.bookmarks.length,
+      1,
+    );
   assert.equal(pages.flatMap((p) => p.items)[0]!.kind, "anime");
   assert.equal(pages.flatMap((p) => p.bookmarks)[0]!.itemId, itemId);
   assert.equal(pages.flatMap((p) => p.trackPrefs)[0]!.folder, "Show");
-  assert.equal((await page(third.cursor)).cursor, third.cursor);
+  assert.equal(second.seriesTrackPrefs[0]!.seriesKey, series!.key);
+  assert.equal((await page(fourth.cursor)).cursor, fourth.cursor);
 });
 
 test("last bookmark deletion leaves only tombstones in either write order", async (t) => {
@@ -1359,4 +1389,328 @@ test("bookmark file checks rotate past the first ten items", async () => {
   const changed = only(await device.sync([], first.cursor));
   assert.equal(changed.itemId, last.itemId);
   assert.equal(changed.file, null);
+});
+
+test("series choices validate indexed evidence independently and coexist with legacy folder writes", async () => {
+  const device = await login();
+  const stream = await addStream(device);
+  for (const name of ["Sky [One] - 01.ts", "Sky [Two] - 02.mkv"])
+    await writeFile(path.join(anime, "Show", name), "fixture");
+  const files = await device.list("anime", "Show");
+  const one = files.find((entry) => entry.name.endsWith(".ts"))!;
+  const two = files.find((entry) => entry.name.endsWith(".mkv"))!;
+  const series = one.series!;
+  const choice = { audioLanguage: "ja", subtitles: {} };
+  const pref = {
+    type: "seriesTrackPref",
+    itemId: one.itemId,
+    seriesKey: series.key,
+    at: device.now(),
+    choice,
+  };
+  const answer = await device.sync([
+    { ...pref, itemId: stream.itemId },
+    { ...pref, itemId: two.itemId },
+    { ...pref, itemId: "unknown" },
+    { ...pref, seriesKey: "fake" },
+    { ...pref, choice: { audioLanguage: 2 } },
+    pref,
+    device.position(one.itemId, 20),
+  ]);
+  assert.deepEqual(
+    answer.ignored,
+    ["invalid", "invalid", "unknown_item", "invalid", "invalid"].map(
+      (reason, index) => ({ index, reason }),
+    ),
+  );
+  assert.deepEqual(only(answer).series, series);
+  assert.equal(answer.seriesTrackPrefs.length, 1);
+  assert.equal(answer.seriesTrackPrefs[0]!.seriesKey, series.key);
+  assert.deepEqual(answer.trackPrefs, []);
+  const legacy = await device.sync([
+    {
+      type: "trackPref",
+      rootId: "anime",
+      folder: "Show",
+      at: device.now(),
+      choice: { audioLanguage: "en", subtitles: {} },
+    },
+  ]);
+  assert.deepEqual(legacy.seriesTrackPrefs, answer.seriesTrackPrefs);
+  assert.equal(legacy.trackPrefs[0]!.choice.audioLanguage, "en");
+
+  await unlink(path.join(anime, "Show", one.name));
+  const absent = only(await device.sync());
+  assert.equal(absent.file, null);
+  assert.deepEqual(absent.series, series);
+  const update = await device.sync([
+    { ...pref, at: device.now(), choice: { ...choice, audioLanguage: "ko" } },
+  ]);
+  assert.deepEqual(update.ignored, []);
+  assert.equal(update.seriesTrackPrefs[0]!.choice.audioLanguage, "ko");
+  await writeFile(
+    path.join(anime, "Show", one.name.replace(/\.ts$/, ".mkv")),
+    "archive",
+  );
+  await restart();
+  const replaced = await device.sync();
+  assert.equal(only(replaced).itemId, one.itemId);
+  assert.match(only(replaced).file!.name, /\.mkv$/);
+  assert.deepEqual(only(replaced).series, series);
+  assert.deepEqual(replaced.seriesTrackPrefs, update.seriesTrackPrefs);
+});
+
+test("startup republishes historical series descriptors once from indexed stems", async () => {
+  const device = await login();
+  await writeFile(path.join(anime, "Show", "Sky - 01.5.mkv"), "fixture");
+  const entry = (await device.list("anime", "Show"))[0]!;
+  const initial = await device.sync([bookmark(entry.itemId)]);
+  await app.close();
+  const db = openDatabase(path.join(config.dataDirectory, "vokoma.sqlite"));
+  db.exec("UPDATE item SET published=json_remove(published,'$.series')");
+  db.close();
+  app = await buildApp(config);
+  const refreshed = await device.sync([], initial.cursor);
+  assert.deepEqual(only(refreshed).series, entry.series);
+  assert.equal(entry.series!.episode, 1.5);
+  await restart();
+  assert.deepEqual((await device.sync([], refreshed.cursor)).items, []);
+});
+
+test("series retries use canonical subtitles, adjusted time, device and value order", async (t) => {
+  const device = await login();
+  await writeFile(path.join(anime, "Show", "01.mkv"), "fixture");
+  const entry = (await device.list("anime", "Show"))[0]!;
+  const sync = direct(t);
+  const ja = { kind: "full", language: "en" };
+  const en = { kind: "off", language: null };
+  const send = (
+    id: string,
+    audioLanguage: string,
+    at = 30,
+    subtitles = { ja, en },
+  ) =>
+    sync.run(id, 100, {
+      since: 0,
+      deviceTime: 50,
+      changes: [
+        {
+          type: "seriesTrackPref",
+          itemId: entry.itemId,
+          seriesKey: entry.series!.key,
+          at,
+          choice: { audioLanguage, subtitles },
+        },
+      ],
+    });
+  const first = await send("a", "ja");
+  assert.equal(first.seriesTrackPrefs[0]!.at, 80);
+  assert.equal((await send("a", "ja", 30, { en, ja })).cursor, first.cursor);
+  assert.equal((await send("z", "ko", 29)).cursor, first.cursor);
+  const next = await send("b", "en");
+  assert.equal(next.seriesTrackPrefs[0]!.choice.audioLanguage, "en");
+  assert.equal((await send("a", "ja")).cursor, next.cursor);
+  assert.equal(
+    (await send("b", "ja")).seriesTrackPrefs[0]!.choice.audioLanguage,
+    "ja",
+  );
+});
+
+// Plain text fixtures with synthetic cached probes. A request that tried to
+// probe the content could never derive a usable duration from these files.
+async function broadcastFixture(t: import("node:test").TestContext) {
+  const d = await login();
+  const db = openDatabase(path.join(config.dataDirectory, "vokoma.sqlite"));
+  t.after(() => db.close());
+  const epoch = Date.UTC(2025, 0, 1);
+  const url = (id: string) => "/api/items/" + id + "/broadcast";
+  const get = (id: string) =>
+    app.inject({ url: url(id), headers: d.headers() });
+  const probe = ({ name, fileId }: Entry, durationMs: number | null) => {
+    db.prepare("UPDATE media_file SET probe=? WHERE id=?").run(
+      JSON.stringify({
+        name,
+        fileId,
+        sizeBytes: 9,
+        durationMs,
+        container: "mpegts",
+        video: null,
+        audioTracks: [],
+        subtitleTracks: [],
+        chapters: [],
+      }),
+      fileId,
+    );
+  };
+  const add = async (
+    start: number,
+    duration: number | null,
+    suffix = "mock_cast - Title",
+    ext = "ts",
+  ) => {
+    const stamp = new Date(epoch + start).toISOString().replaceAll(":", "-");
+    const name = `[${stamp}] ${suffix}.${ext}`;
+    await writeFile(stream(name), "recording");
+    await utimes(stream(name), epoch / 1000, epoch / 1000);
+    const entry = (await d.list("streams", "channel")).find(
+      (e) => e.name === name,
+    )!;
+    probe(entry, duration);
+    return entry;
+  };
+  return { d, db, get, url, probe, add, epoch };
+}
+
+test("broadcast uses canonical archive, strict gap boundaries and stable membership", async (t) => {
+  const { d, get, url, probe, add } = await broadcastFixture(t);
+  const b = await add(2 * minute, minute, "Mock_Cast - Title");
+  const a = await add(0, 2 * minute);
+  assert.equal((await app.inject({ url: url(a.itemId) })).statusCode, 401);
+  assert.equal((await get("unknown")).statusCode, 404);
+  const initial = (await get(a.itemId)).json();
+  assert.deepEqual(initial.parts, [
+    { itemId: a.itemId, fileId: a.fileId, durationMs: 2 * minute, offsetMs: 0 },
+    {
+      itemId: b.itemId,
+      fileId: b.fileId,
+      durationMs: minute,
+      offsetMs: 2 * minute,
+    },
+  ]);
+  assert.equal(initial.durationMs, 3 * minute);
+  assert.deepEqual((await get(b.itemId)).json(), initial);
+  const c = await add(13 * minute, minute);
+  assert.equal((await get(c.itemId)).statusCode, 404);
+  probe(b, minute + 1);
+  const extended = (await get(c.itemId)).json();
+  assert.equal(extended.parts[2].offsetMs, 3 * minute + 1);
+  assert.notEqual(extended.revision, initial.revision);
+  probe(c, minute + 1);
+  const resized = (await get(c.itemId)).json();
+  assert.notEqual(resized.revision, extended.revision);
+  const archive = await add(0, 2 * minute, "mock_cast - Title", "mkv");
+  assert.equal(archive.itemId, a.itemId);
+  const current = (await get(a.itemId)).json();
+  assert.notEqual(current.revision, resized.revision);
+  assert.equal(current.parts.length, 3);
+  assert.equal(current.parts[0].fileId, archive.fileId);
+  probe(archive, null);
+  await d.sync([d.position(a.itemId, 1, 0, 2 * minute)]);
+  assert.equal((await get(a.itemId)).statusCode, 404);
+  probe(archive, 2 * minute);
+  assert.deepEqual((await get(a.itemId)).json(), current);
+});
+
+test("broadcast refuses overlaps, different titles, empty titles and unknown middle parts", async (t) => {
+  const { get, probe, add, db } = await broadcastFixture(t);
+  const a = await add(0, minute);
+  const b = await add(2 * minute, minute);
+  const middle = await add(minute, minute);
+  probe(a, minute + 1);
+  assert.equal((await get(b.itemId)).statusCode, 404);
+  probe(a, minute);
+  for (const duration of [null, 0, -1, 1.5]) {
+    probe(middle, duration);
+    assert.equal((await get(a.itemId)).statusCode, 404);
+  }
+  probe(middle, minute);
+  db.prepare("UPDATE media_file SET missing=1 WHERE id=?").run(middle.fileId);
+  assert.equal((await get(b.itemId)).statusCode, 404);
+  const other = await add(3 * minute, minute, "mock_cast - Different");
+  assert.equal((await get(other.itemId)).statusCode, 404);
+  const blank = await add(0, minute, "empty - ");
+  await add(minute, minute, "empty - ");
+  assert.equal((await get(blank.itemId)).statusCode, 404);
+  await add(minute, minute, "mock_cast - Simultaneous");
+  assert.equal((await get(b.itemId)).statusCode, 404);
+});
+
+test("broadcast checks the cached predecessor used to prove a gap", async (t) => {
+  const { add, get, epoch } = await broadcastFixture(t);
+  const prior = await add(0, minute);
+  const a = await add(15 * minute, minute);
+  const b = await add(16 * minute, minute);
+  const initial = (await get(a.itemId)).json();
+  assert.deepEqual(
+    initial.parts.map((part: Entry) => part.itemId),
+    [a.itemId, b.itemId],
+  );
+  // The first recording grew after indexing. Its old end no longer
+  // establishes a separate broadcast even though both later probes match.
+  await truncate(stream(prior.name), 15 * 9);
+  await utimes(stream(prior.name), epoch / 1000, epoch / 1000);
+  for (const part of [a, b])
+    assert.equal((await get(part.itemId)).statusCode, 404);
+});
+
+for (const order of [
+  ["Different", "Title"],
+  ["Title", "Different"],
+]) {
+  test(`broadcast rejects simultaneous continuations inserted as ${order.join(" then ")}`, async (t) => {
+    const { add, get } = await broadcastFixture(t);
+    const a = await add(0, minute);
+    const b = await add(minute, minute);
+    const parts = [a, b];
+    for (const title of order)
+      parts.push(await add(2 * minute, minute, "mock_cast - " + title));
+    for (const part of parts)
+      assert.equal((await get(part.itemId)).statusCode, 404);
+  });
+}
+
+test("broadcast judges the middle once, clips excess credit and preserves revision across watch changes", async (t) => {
+  const { d, add, get } = await broadcastFixture(t);
+  const a = await add(0, 60 * minute);
+  const b = await add(60 * minute, 60 * minute);
+  await d.sync([
+    d.range(a.itemId, 0, 90 * minute),
+    d.range(b.itemId, 10 * minute, 60 * minute),
+  ]);
+  const before = (await get(a.itemId)).json();
+  assert.equal(before.watched, false);
+  await d.sync([d.mark("markWatched", b.itemId)]);
+  const after = (await get(b.itemId)).json();
+  assert.equal(after.watched, true);
+  assert.equal(before.revision, after.revision);
+});
+
+test("broadcast verifies local and offline overflow metadata without retiring files", async (t) => {
+  const inventoryFile = path.join(scratch, "inventory");
+  config.roots[0]!.overflow = {
+    inventoryFile,
+    mountPath: path.join(scratch, "offline"),
+  };
+  const publish = (recordings: object[]) =>
+    writeFile(inventoryFile, JSON.stringify({ version: 1, recordings }));
+  await publish([]);
+  await restart();
+  const { add, get, db, epoch } = await broadcastFixture(t);
+  const a = await add(0, minute);
+  const b = await add(minute, minute);
+  const initial = (await get(a.itemId)).json();
+  assert.equal(initial.parts.length, 2);
+  const local = stream(b.name);
+  const row = {
+    original_path: local,
+    drive_path: "stored/" + b.name,
+    relative_path: "channel/" + b.name,
+    size_bytes: 9,
+    mtime_ns: String(BigInt(epoch) * 1000000n),
+    sha256: "a".repeat(64),
+  };
+  await publish([row]);
+  await utimes(local, epoch / 1000 + 1, epoch / 1000 + 1);
+  assert.equal((await get(a.itemId)).statusCode, 404);
+  await rename(local, path.join(scratch, "away"));
+  assert.deepEqual((await get(a.itemId)).json(), initial);
+  await publish([{ ...row, size_bytes: 10 }]);
+  assert.equal((await get(a.itemId)).statusCode, 404);
+  await rename(inventoryFile, inventoryFile + ".old");
+  assert.equal((await get(a.itemId)).statusCode, 404);
+  assert.equal(
+    db.prepare("SELECT missing FROM media_file WHERE id=?").get(b.fileId)!
+      .missing,
+    0,
+  );
 });

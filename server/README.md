@@ -71,7 +71,7 @@ changed rows in one transaction. Stable opaque file IDs persist in SQLite. Renam
 create new IDs. Entries whose name starts with a dot or is not valid UTF-8 are not
 listed; an entry that cannot be opened is skipped with a warning in the log.
 
-Anime, TV and movie listing files may include a best-effort `series` hint from their relative path. Its key groups titles within a root and release path across recognized season and special folders. Use `fileId` and `itemId` for playback and saved state.
+Anime, TV and movie listing files may include a best-effort `series` hint from their relative path. Its key groups titles within a root and release path across recognized season and special folders. Bracketed release tags anywhere in the filename distinguish editions in a shared folder. A tag repeated from the release folder keeps the same key. Use `fileId` and `itemId` for playback and saved state.
 
 Symlinks are followed when the file they resolve to is inside the root; anything that
 resolves outside is refused (and omitted from listings). Containment is checked on
@@ -106,8 +106,16 @@ writable data directory first. `docker compose -f deploy/compose.example.yaml up
 --build` starts it. Media mounts are read
 only and only the API port is published, on loopback for a reverse proxy.
 
-No scanning jobs, series/broadcast model, recorder behavior, web
+No scanning jobs, persistent series or broadcast model, recorder behavior, web
 player or nginx deployment are included.
+
+## Combined recordings
+
+Authenticated `GET /api/items/{itemId}/broadcast` returns the same read-only view for any member of a verified split recording. A 404 means to play the requested item on its own. The response contains `durationMs`, `watched`, an opaque `revision` and ordered `parts`. Each part has its existing `itemId`, offered `fileId`, positive `durationMs` and cumulative `offsetMs`. Gaps between recordings add no playback time. Rebuild the timeline when the revision changes. It covers ordered membership, offered files and durations, independently of watch state. Sync still uses part IDs and part-relative times.
+
+The index has no broadcast ID yet. A chat clock does not establish identity. The server orders indexed recordings by strict downloader UTC timestamp for each login, compares exact nonblank titles and requires a gap from the previous verified end of at least zero and less than ten minutes. Overlaps and unknown intervening parts prevent grouping. The archive takes precedence over the original as in sync. Only already indexed files can participate. Opening a folder refreshes that index.
+
+The request never probes or reads media bytes. It checks cached probes against the selected local files’ size and nanosecond modification time, or the verified inventory on local absence. The Drive mount can be offline. The modification time and expected recording end must both be at least five minutes old. Missing or stale evidence leaves the recordings separate without retiring files. Manual marks cover their own part. The server clips played and skimmed ranges to each duration, shifts them by the part offset and applies the stream watched rules once to the whole timeline.
 
 ## Sync
 
@@ -115,14 +123,15 @@ player or nginx deployment are included.
 
 The request has `since` (the `cursor` of the last answer, 0 at first), `deviceTime` (the device's clock when sending) and up to 10,000 `changes` in at most 1 MiB. A device with more to send splits them; the order does not matter. All times are milliseconds since 1970 UTC. Each change has `at`, the time it happened on the device's clock:
 
-| `type`          | Fields                                                       | Effect                                                     |
-| --------------- | ------------------------------------------------------------ | ---------------------------------------------------------- |
-| `position`      | `itemId`, `positionMs`, `durationMs` or null                 | The newest one wins                                        |
-| `range`         | `itemId`, `kind` (`played` or `skimmed`), `startMs`, `endMs` | Added to what was watched                                  |
-| `markWatched`   | `itemId`                                                     | Watched until marked otherwise                             |
-| `markUnwatched` | `itemId`                                                     | Drops ranges and marks up to this time; the position stays |
-| `bookmark`      | All bookmark fields below                                    | The newest one wins as a whole                             |
-| `trackPref`     | `rootId`, `folder`, `choice`                                 | The newest one wins as a whole                             |
+| `type`            | Fields                                                       | Effect                                                     |
+| ----------------- | ------------------------------------------------------------ | ---------------------------------------------------------- |
+| `position`        | `itemId`, `positionMs`, `durationMs` or null                 | The newest one wins                                        |
+| `range`           | `itemId`, `kind` (`played` or `skimmed`), `startMs`, `endMs` | Added to what was watched                                  |
+| `markWatched`     | `itemId`                                                     | Watched until marked otherwise                             |
+| `markUnwatched`   | `itemId`                                                     | Drops ranges and marks up to this time; the position stays |
+| `bookmark`        | All bookmark fields below                                    | The newest one wins as a whole                             |
+| `trackPref`       | `rootId`, `folder`, `choice`                                 | The newest one wins as a whole                             |
+| `seriesTrackPref` | `itemId`, `seriesKey`, `choice`                              | The newest choice wins for that series                     |
 
 - Set `deviceTime` again for every attempt. The server turns `at` into its own time by the age of the change, so the device's clock may be wrong.
 - Positions and ranges count from the first picture, not from the time stamps in the file, because a `.ts` can start at any value.
@@ -130,6 +139,10 @@ The request has `since` (the `cursor` of the last answer, 0 at first), `deviceTi
 - `more` means that another page follows: ask again with the new `cursor`. An item that changes in between comes again later. Change numbers are unique and grow, but have gaps.
 - `ignored` lists changes that were not used, with the reason. They are finished; do not send them again.
 - `file` is the file to open now, or null if none exists. The server checks the items in the answer and the 10 most recently played of each library folder on every request. It also rotates through up to 10 distinct items with live bookmarks per request. Opening a folder checks its files immediately. If a library folder is empty, its disk is probably not mounted, and its files keep their last known state.
+
+Sync items carry the same optional `series` as listings, derived from the indexed folder and extensionless name even when the file is missing. On upgrade the server republishes changed descriptors. For a `seriesTrackPref`, send the item's `series.key` as `seriesKey`. Unknown items return `unknown_item`. Streams, items without a series and mismatched keys return `invalid`. The item proves membership and needs no watch history.
+
+Every page includes `seriesTrackPrefs` (possibly empty), each with `seriesKey`, `at` and `choice`, sharing the cursor with all other records. Use the series choice first and fall back to the independent folder `trackPrefs`. Both use the same audio language and per-audio-language subtitle choices, ranked by adjusted time, device ID and canonical choice JSON with sorted subtitle keys. Older clients can keep sending folder changes. On first seeing `seriesTrackPrefs`, sync from cursor 0 for choices earlier clients skipped. When the field is absent, retain pending series changes locally.
 
 Every page includes a `bookmarks` array, even when empty. Clients seeing this field for the first time should sync from cursor 0 to recover bookmarks skipped by earlier clients. When it is absent, keep pending bookmark edits locally. Items, track preferences and bookmarks share one cursor and may arrive on separate pages.
 
@@ -221,6 +234,8 @@ makes a consistent file copy (including committed WAL data) at `vokoma.sqlite.ba
 Only the latest completed backup is retained. Keep enough free space for that copy;
 a backup failure prevents migration. Stop the server before restoring a backup,
 and preserve/remove any SQLite WAL/SHM sidecars together with the replaced database.
+
+Version 8 adds an empty `series_pref` table and leaves folder preferences intact. The version 7 binary refuses version 8. To roll back, stop all database users, set aside the upgraded database with its WAL and SHM files, copy the pre-upgrade version 7 backup to `vokoma.sqlite`, then start the previous binary. Restoring loses all writes since that snapshot, including watch history and bookmarks. Keep the upgraded copy for recovery.
 
 Published images set the runtime package version with the `VOKOMA_VERSION` build
 argument. Local builds default to `0.0.0`; source package metadata and the committed
