@@ -18,6 +18,7 @@ import { imageId, service } from "./chat/assets.js";
 import { statusSchema, messageSchema } from "./chat/messages.js";
 import { Auth } from "./auth.js";
 import {
+  acceptsHtml,
   browserToken,
   checkOrigin,
   cookieName,
@@ -30,7 +31,7 @@ import {
   downloadCandidatesSchema,
 } from "./library/download-candidates.js";
 import { Files } from "./library/files.js";
-import { Items } from "./library/items.js";
+import { Items, mediaType } from "./library/items.js";
 import { Sync } from "./sync/sync.js";
 import { probe } from "./media/probe.js";
 import { Copies, smallerCopyBytes } from "./media/copies.js";
@@ -198,6 +199,16 @@ export async function buildApp(
   });
   app.setErrorHandler((error, request, reply) => {
     const err = error as Error & { statusCode?: number; validation?: unknown };
+    if (
+      request.browserLogin &&
+      err instanceof HttpError &&
+      acceptsHtml(request.headers.accept)
+    ) {
+      if (err.code === "invalid_credentials")
+        return reply.redirect("/login.html#invalid", 303);
+      if (err.code === "rate_limited")
+        return reply.redirect("/login.html#limited", 303);
+    }
     // Only HttpError and Fastify's own 4xx errors reach the client as such; any
     // other failure is a server fault, logged in full.
     const status = err.validation
@@ -487,8 +498,8 @@ export async function buildApp(
       response: { ...errors, 416: errorSchema },
     },
     handler: async (req, reply) => {
-      const { handle, remote } = await files.get(req.params.fileId);
-      await sendContent(req, reply, handle, remote);
+      const { handle, remote, row } = await files.get(req.params.fileId);
+      await sendContent(req, reply, handle, remote, mediaType(row.path));
       return reply;
     },
   });

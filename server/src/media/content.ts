@@ -13,6 +13,7 @@ export async function sendContent(
   reply: FastifyReply,
   handle: FileHandle,
   remote = false,
+  contentType = "application/octet-stream",
 ) {
   let transferred = false;
   try {
@@ -28,7 +29,7 @@ export async function sendContent(
     const etag = `"${tag}"`;
     reply.header("ETag", etag);
     const validator = request.headers["if-range"];
-    reply.header("Accept-Ranges", "bytes").type("application/octet-stream");
+    reply.header("Accept-Ranges", "bytes").type(contentType);
     let start = 0,
       end = size - 1,
       status = 200;

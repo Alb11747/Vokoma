@@ -34,6 +34,19 @@ export function checkOrigin(request: FastifyRequest, expected?: string) {
     throw new HttpError(403, "forbidden", "Browser request refused");
 }
 
+// A navigation normally offers HTML alongside several other types. A
+// wildcard alone (the fetch default) must keep the JSON error contract.
+export function acceptsHtml(accept?: string) {
+  return accept?.split(",").some((entry) => {
+    const [type, ...parameters] = entry.split(";");
+    if (type?.trim().toLowerCase() !== "text/html") return false;
+    const weight = parameters.find((part) => /^\s*q\s*=/i.test(part));
+    if (!weight) return true;
+    const quality = Number(weight.split("=")[1]);
+    return quality > 0 && quality <= 1;
+  });
+}
+
 // The parser, never a user-supplied JSON field, selects cookie issuance.
 // A server predating browser support rejects this media type with 415.
 export function parseLoginForm(request: FastifyRequest, body: string) {

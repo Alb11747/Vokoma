@@ -321,10 +321,13 @@ test("range and HEAD requests renew a stable session, expiry and CLI revocation 
     ),
   );
   assert.equal(head!.statusCode, 200);
+  assert.equal(head!.headers["content-type"], "video/mp4");
   assert.equal(head!.body, "");
   assert.equal(part!.statusCode, 206);
+  assert.equal(part!.headers["content-type"], "video/mp4");
   assert.equal(part!.body, "234");
   assert.equal(beyond!.statusCode, 416);
+  assert.match(String(beyond!.headers["content-type"]), /^application\/json/);
   assert.equal(beyond!.headers["content-range"], "bytes */10");
   const burst = [head!, part!, beyond!];
   for (const response of burst)
@@ -401,26 +404,51 @@ test("rollback-safe digest isolation in both directions, independent of platform
 });
 
 test("form failures never echo fields and share the native limiter", async () => {
-  const post = (body: string) =>
+  const html = "text/html,application/xhtml+xml,*/*;q=0.8";
+  const wrong = "username=fixture&password=secret-marker";
+  const post = (body: string, accept: string, source = origin) =>
     app.inject({
       method: "POST",
       url: login,
-      headers: { ...form, origin },
+      headers: { ...form, origin: source, accept },
       payload: body,
     });
-  const duplicate = await post(payload + "&password=secret-marker");
+  const duplicate = await post(payload + "&password=secret-marker", html);
   assert.equal(duplicate.statusCode, 400);
   assert.doesNotMatch(duplicate.body, /fixture|secret-marker/);
-  for (let i = 0; i < 5; i++) {
-    const failure = await post("username=fixture&password=secret-marker");
+  const foreign = await post(wrong, html, "null");
+  assert.equal(foreign.statusCode, 403);
+  assert.equal(foreign.headers.location, undefined);
+  assert.equal(foreign.json().error.code, "forbidden");
+  const invalid = await post(wrong, html);
+  assert.equal(invalid.statusCode, 303);
+  assert.equal(invalid.headers.location, "/login.html#invalid");
+  assert.equal(invalid.headers["set-cookie"], undefined);
+  assert.equal(invalid.body, "");
+  for (const accept of [
+    "application/json",
+    "*/*",
+    "text/html;q=0, */*",
+    "text/html-extra",
+  ]) {
+    const failure = await post(wrong, accept);
     assert.equal(failure.statusCode, 401);
+    assert.equal(failure.json().error.code, "invalid_credentials");
     assert.doesNotMatch(failure.body, /fixture|secret-marker/);
     assert.equal(failure.headers["set-cookie"], undefined);
   }
+  const blocked = await post(payload, "text/html");
+  assert.equal(blocked.statusCode, 303);
+  assert.equal(blocked.headers.location, "/login.html#limited");
+  assert.equal(blocked.headers["set-cookie"], undefined);
+  assert.equal(blocked.body, "");
+  assert.equal((await post(payload, "application/json")).statusCode, 429);
   const limited = await app.inject({
     method: "POST",
     url: login,
+    headers: { accept: html },
     payload: native,
   });
   assert.equal(limited.statusCode, 429);
+  assert.equal(limited.json().error.code, "rate_limited");
 });
