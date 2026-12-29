@@ -352,6 +352,7 @@ Future<void> playFile(
   bool play = true,
   Duration? start,
   VoidCallback? onDownloads,
+  VoidCallback? onClosed,
 }) async {
   final updates = UpdateService.instance;
   if (updates.installing || updates.playerOpen) return;
@@ -427,7 +428,10 @@ Future<void> playFile(
           api: api,
           broadcast: session,
           file: initial?.file ?? file,
-          releasePlayback: release,
+          releasePlayback: () {
+            release();
+            onClosed?.call();
+          },
           settings: settings,
           sync: sync,
           itemId: initial?.file.itemId ?? itemId,

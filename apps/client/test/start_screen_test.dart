@@ -1071,6 +1071,60 @@ void main() {
     });
   });
 
+  testWidgets('Back from direct folder playback refreshes combined completion at the same position', (tester) async {
+    const folder = MediaPlace('r1', '', kind: 'stream');
+    String name(int i) => '[2026-01-01T00-0$i-00.000Z] sample - part.ts';
+    final first = WatchItem(
+      itemId: 'i0',
+      name: name(0),
+      place: folder,
+      file: FileEntry(name(0), fileId: 'f-i0', itemId: 'i0', sizeBytes: 100),
+      durationMs: 60000,
+      position: (ms: 20000, at: 100),
+    );
+    answers['/api/sync'] = () => answer([first]);
+    answers['/api/roots'] = () => {
+      'roots': [
+        {'id': 'r1', 'name': 'Recordings', 'kind': 'stream'},
+      ],
+    };
+    answers['/api/roots/r1/entries'] = () => {
+      'path': '',
+      'entries': [
+        for (var i = 0; i < 2; i++)
+          {'type': 'file', 'name': name(i), 'fileId': 'f-i$i', 'itemId': 'i$i', 'sizeBytes': 100},
+      ],
+    };
+    var complete = false;
+    answers['/api/items/i0/broadcast'] = () => {
+      'revision': 'same',
+      'durationMs': 120000,
+      'watched': complete,
+      'parts': [
+        for (var i = 0; i < 2; i++)
+          {'itemId': 'i$i', 'fileId': 'f-i$i', 'offsetMs': i * 60000, 'durationMs': 60000},
+      ],
+    };
+    downloads = [
+      {...download('i0'), 'name': name(0), 'kind': 'stream', 'folder': ''},
+    ];
+    await start(tester, open: false);
+    expect(find.text('Continue'), findsOneWidget);
+    await tester.tap(find.widgetWithText(ListTile, 'Recordings'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text(name(0)));
+    await tester.pumpAndSettle();
+    expect(player, findsOneWidget);
+    complete = true;
+    tester.state<NavigatorState>(find.byType(Navigator)).pop();
+    await tester.pumpAndSettle();
+    await tester.tap(find.byIcon(Icons.arrow_back));
+    await tester.pumpAndSettle();
+    expect(find.text('Continue'), findsNothing);
+    expect(find.text('Recordings'), findsOneWidget);
+    await leave(tester);
+  });
+
   testWidgets('file lists show progress and the watched mark, and the menu changes it', (tester) async {
     answers['/api/roots'] = () => {
       'roots': [

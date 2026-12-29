@@ -36,6 +36,12 @@ class PlayerController {
   BroadcastPart? activePart;
   final Future<void> Function(PartPosition target, bool play, bool Function() current, VoidCallback onOpened)? switchPart;
   bool switching = false;
+
+  // A paused engine can already contain a different file while its tracks
+  // are loading. Until commit, even returning to activePart needs an open.
+  BroadcastPart? staging;
+  VoidCallback? cancelReadiness;
+  Future<void>? resumedSwitch;
   int _seekVersion = 0;
   bool pauseRequested = false;
 
@@ -240,6 +246,7 @@ class PlayerController {
   void _touchSeek(Duration position, {required SeekMode mode, required bool scrubbing, bool advance = false}) {
     if (_disposed) return;
     _seekVersion++;
+    cancelReadiness?.call();
     final target = _inside(position);
     // A cross-file target is only a proposal until its source is available.
     if (timeline == null) {
@@ -256,20 +263,26 @@ class PlayerController {
 
   Future<void> _drainSeeks() async {
     Duration? origin;
+    bool? interruptedPlay;
     try {
+      // Consent and retry can continue a switch outside the original drain.
+      // Let its cancellation finish before dispatching the replacement.
+      if (resumedSwitch case final opening?) await opening;
       for (var next = _nextSeek; next != null; next = _nextSeek) {
         _nextSeek = null;
         final target = timeline?.locate(next.position.inMilliseconds);
-        if (target != null && target.part != activePart) {
+        if (target != null && (staging != null || target.part != activePart)) {
           final from = origin ?? actualPosition;
           final version = _seekVersion;
           bool current() => !_disposed && version == _seekVersion;
           switching = true;
           final request = next;
-          final play = !_pausing && !request.scrub && (request.advance || (_wantedPlaying ?? engine.playing));
+          final play = !_pausing && !pauseRequested && !request.scrub &&
+              (request.advance || (_wantedPlaying ?? interruptedPlay ?? engine.playing));
           await switchPart!(target, play, current, () {
             if (current() && !request.advance) onSeek?.call(from, request.position, scrubbing: request.scrub);
           });
+          interruptedPlay = current() ? null : play;
           origin = current() ? null : from;
           switching = false;
           continue;

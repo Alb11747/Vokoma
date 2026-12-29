@@ -239,6 +239,37 @@ void main() {
     await tester.pumpWidget(const SizedBox());
   });
 
+  testWidgets('a playing switch superseded during track readiness never commits the stale part', (tester) async {
+    await open(tester, play: true);
+    final played = <String>[];
+    final subscription = engine.playingStream.listen((playing) {
+      if (playing) played.add(engine.uri!.pathSegments.last);
+    });
+    addTearDown(subscription.cancel);
+    engine.opens = false;
+    controller.touchSeek(const Duration(seconds: 31));
+    await tester.pump();
+    expect(engine.uri!.pathSegments.last, 'f1.ts');
+    expect(controller.activePart!.itemId, 'i0');
+    expect(engine.playing, isFalse);
+
+    // A late track callback must not start the abandoned file. Returning
+    // to the original owner still requires replacing the paused engine file.
+    engine.opens = true;
+    controller.touchSeek(const Duration(seconds: 20));
+    engine.tracksOpened.add(const [MediaTrack(id: 'old', kind: TrackKind.video)]);
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 6));
+    expect(played, ['f0.ts']);
+    expect(engine.position, const Duration(seconds: 20));
+    expect(controller.seekTarget.value, isNull);
+    expect(store.item('i0')!.position!.ms, 20000);
+    expect(store.item('i0')!.ranges, isEmpty);
+    expect(store.item('i1')!.position, isNull);
+    expect(store.item('i1')!.ranges, isEmpty);
+    await tester.pumpWidget(const SizedBox());
+  });
+
   testWidgets('remote offers use the latest timestamp across the frozen group', (tester) async {
     await open(tester);
     void send(String id, int at) {

@@ -72,6 +72,7 @@ class _BrowserScreenState extends State<BrowserScreen> {
 
   Map<String, BroadcastTimeline> _groups = {};
   String? _groupKey;
+  int _groupGeneration = 0;
   Future<void>? _discovering;
 
   // Bound discovery independently of the number of rows or rebuilds. Share
@@ -86,6 +87,7 @@ class _BrowserScreenState extends State<BrowserScreen> {
       for (final item in candidates) if (item.itemId == lastHere) item.itemId,
     };
     final key = jsonEncode([
+      _groupGeneration,
       widget.sync.result.value == SyncResult.failed,
       for (final i in candidates) if (ids.contains(i.itemId)) [i.itemId, i.file!.fileId, i.position?.at, i.watched, i.markedWatchedAt, i.markedUnwatchedAt],
     ]);
@@ -115,6 +117,21 @@ class _BrowserScreenState extends State<BrowserScreen> {
 
   void _refreshGroups() {
     if (mounted && ModalRoute.of(context)?.isCurrent == true) unawaited(_discover());
+  }
+
+  void _playerReturned() {
+    if (!mounted) return;
+    // A server watch decision can change without a new local position.
+    // Never let an older response with the same position replace this one.
+    final generation = _groupGeneration;
+    // Disposal starts a final sync. Its result may change watched without
+    // changing any of the timestamps used as discovery keys.
+    unawaited(widget.sync.settled.timeout(BrowserScreen.syncWait, onTimeout: () => null).then((_) async {
+      if (mounted && generation == _groupGeneration) {
+        _groupGeneration++;
+        await _discover();
+      }
+    }));
   }
 
   bool _resumeSaved(WatchItem item) {
@@ -255,11 +272,8 @@ class _BrowserScreenState extends State<BrowserScreen> {
       play: play,
       start: at,
       onDownloads: _onDownloads,
+      onClosed: _playerReturned,
     );
-    if (mounted) {
-      _groupKey = null;
-      _refreshGroups();
-    }
   }
 
   /// A download can still lead to a video that the server has not sent yet.
@@ -309,7 +323,7 @@ class _BrowserScreenState extends State<BrowserScreen> {
       MaterialPageRoute<void>(
         builder: (_) => DownloadsScreen(api: widget.api, downloads: downloads, sync: widget.sync),
       ),
-    );
+    ).whenComplete(_playerReturned);
   }
 
   /// Queues [files], after asking which version if the server offers one.
@@ -681,6 +695,7 @@ class _BrowserScreenState extends State<BrowserScreen> {
         place: place,
         listing: files,
         onDownloads: _onDownloads,
+        onClosed: _playerReturned,
       ),
     );
   }
