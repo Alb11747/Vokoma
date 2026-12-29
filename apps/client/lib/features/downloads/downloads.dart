@@ -27,24 +27,96 @@ Json describeFile(FileEntry file, MediaPlace place) => {
   'folder': place.folder,
   'kind': ?place.kind,
   'copySize': ?file.smallerCopyBytes,
+  'series': ?file.series?.toJson(),
 };
 
-FileEntry asFile(Json row) => FileEntry(row['name'], fileId: row['id'], sizeBytes: row['size'], itemId: row['itemId']);
+SeriesInfo? _savedSeries(Json row) => row['series'] == null ? null : SeriesInfo.fromJson(row['series'] as Json);
+
+FileEntry asFile(Json row, {SeriesInfo? series}) => FileEntry(
+  row['name'],
+  fileId: row['id'],
+  sizeBytes: row['size'],
+  itemId: row['itemId'],
+  series: series ?? _savedSeries(row),
+);
 
 /// The key of a folder's auto-download setting.
 String folderKey(MediaPlace place) => jsonEncode([place.rootId, place.folder]);
 
-/// The server supplies natural order. Cache the listing on opt-in so playing
-/// from Downloads can move the window without even a metadata request.
-/// [existing] holds the ids of files and items that are here already.
-List<Json> nextFiles(List<Json> folder, String? after, int count, Set<String> existing) {
+typedef _Episode = ({int season, num number});
+
+_Episode? _episode(Json? series) {
+  if (series == null || series['special'] != null || series['episode'] is! num) return null;
+  final season = series['season'] as int? ?? 1;
+  return season > 0 ? (season: season, number: series['episode'] as num) : null;
+}
+
+int _compareEpisodes(_Episode a, _Episode b) =>
+    a.season == b.season ? a.number.compareTo(b.number) : a.season.compareTo(b.season);
+
+/// Only the opted-in folder's cached listing participates, even offline.
+/// Both sets can contain file and item ids, including those of other variants.
+List<Json> nextFiles(
+  List<Json> folder,
+  String? after,
+  int count,
+  Set<String> existing, {
+  Set<String> watched = const {},
+  Iterable<SeriesInfo> watchedSeries = const [],
+  Iterable<SeriesInfo> existingSeries = const [],
+}) {
   final index = after == null ? -1 : folder.indexWhere((e) => e['id'] == after);
-  if (after != null && index < 0) return [];
-  return folder
-      .skip(index + 1)
+  if (after != null && (index < 0 || folder.lastIndexWhere((e) => e['id'] == after) != index)) return [];
+  bool matches(Json row, Set<String> ids) => ids.contains(row['id']) || ids.contains(row['itemId']);
+
+  // A watched episode frees a slot. A queued or saved episode occupies one,
+  // so replaying the same file cannot keep extending the window.
+  List<Json> window<T>(Map<T, List<Json>> groups, Iterable<T> order, {Set<T>? seen, Set<T>? saved}) => order
+      .where((id) => seen?.contains(id) != true && !groups[id]!.any((row) => matches(row, watched)))
       .take(count)
-      .where((e) => !existing.contains(e['id']) && !existing.contains(e['itemId']))
+      .where((id) => saved?.contains(id) != true && !groups[id]!.any((row) => matches(row, existing)))
+      .map((id) => groups[id]!.first)
       .toList();
+
+  if (folder.any((row) => row['series'] != null) && folder.first['kind'] != 'stream') {
+    // A new opt-in can start from the beginning only with an unambiguous series.
+    final anchor = index < 0 ? null : folder[index];
+    final start = anchor == null ? null : _episode(anchor['series']);
+    if (anchor != null && start == null) return [];
+    var key = anchor?['series']?['key'] as String?;
+    if (anchor != null && (key == null || key.isEmpty)) return [];
+
+    final episodes = <_Episode, List<Json>>{};
+    for (final row in folder) {
+      final episode = _episode(row['series']);
+      if (episode == null) continue;
+      final candidate = row['series']['key'] as String?;
+      if (anchor == null) {
+        key ??= candidate;
+        if (candidate == null || candidate.isEmpty || candidate != key) return [];
+      }
+      if (candidate != key) continue;
+      if (start != null && _compareEpisodes(episode, start) <= 0) continue;
+      (episodes[episode] ??= []).add(row);
+    }
+    // Replacement files can change both ids. Only compare episode numbers
+    // within the selected series and the folder that supplied the history.
+    Set<_Episode> known(Iterable<SeriesInfo> history) => {
+      for (final series in history)
+        if (series.key == key) ?_episode(series.toJson()),
+    };
+    final order = episodes.keys.toList()..sort(_compareEpisodes);
+    return window(episodes, order, seen: known(watchedSeries), saved: known(existingSeries));
+  }
+
+  // Streams and old listings keep the server's natural order.
+  final items = <String, List<Json>>{};
+  final current = index < 0 ? null : folder[index]['itemId'];
+  for (final row in folder.skip(index + 1)) {
+    if (current != null && row['itemId'] == current) continue;
+    (items[row['itemId'] ?? row['id']] ??= []).add(row);
+  }
+  return window(items, items.keys);
 }
 
 /// The images for the seek bar that were saved with a download.
@@ -126,6 +198,17 @@ class Downloads extends ChangeNotifier {
   /// Null for a download of an older version until [WatchStore.learn] has seen
   /// its folder.
   String? itemIdOf(Json row) => row['itemId'] ?? _store.itemOfFile(row['id'])?.itemId;
+
+  /// A saved copy can predate series metadata or refer to a replaced file.
+  /// Prefer the current listing, then the synced item, then the saved row.
+  FileEntry playbackEntry(Json row, {FileEntry? current}) {
+    final id = itemIdOf(row) ?? current?.itemId;
+    return asFile({
+      ...row,
+      'itemId': id,
+      'size': row['original'] ?? row['size'],
+    }, series: current?.series ?? (id == null ? null : _store.seriesOf(id)));
+  }
 
   MediaPlace? placeOf(Json row) {
     if (row['rootId'] case final String rootId) return MediaPlace(rootId, row['folder'], kind: row['kind']);
@@ -221,7 +304,31 @@ class Downloads extends ChangeNotifier {
     }
     final files = (folders[key] as List?)?.cast<Json>();
     if (files == null) return;
-    await enqueue(nextFiles(files, after, count, index().keys.toSet()));
+    final [String rootId, String folder] = (jsonDecode(key) as List).cast<String>();
+    final items = _store.folder(rootId, folder);
+    final watched = items.values.where((item) => item.watched);
+    Iterable<SeriesInfo> savedSeries() sync* {
+      for (final row in rows) {
+        final id = itemIdOf(row);
+        final item = items[id];
+        final place = placeOf(row) ?? item?.place;
+        if (place?.rootId != rootId || place?.folder != folder) continue;
+        final series = item?.series ?? _savedSeries(row) ?? (id == null ? null : _store.seriesOf(id));
+        if (series != null) yield series;
+      }
+    }
+
+    await enqueue(
+      nextFiles(
+        files,
+        after,
+        count,
+        index().keys.toSet(),
+        watched: {for (final item in watched) ...[item.itemId, ?item.file?.fileId]},
+        watchedSeries: watched.map((item) => item.series).nonNulls,
+        existingSeries: savedSeries(),
+      ),
+    );
   }
 
   @override
@@ -273,14 +380,12 @@ Future<void> playFile(
       if (place != null) {
         unawaited(downloads.prefetch(folderKey(place), after: file.fileId, listing: listing));
       }
-      // The saved file can be another one than the server has now.
-      if (local != null) {
-        file = asFile({...row!, 'itemId': downloads.itemIdOf(row), 'size': row['original'] ?? row['size']});
-      }
+      if (local != null) file = downloads.playbackEntry(row!, current: requireLocal ? null : file);
     }
     final known = store.itemOfFile(file.fileId);
     place ??= known?.place;
     final itemId = file.itemId ?? known?.itemId ?? WatchStore.provisionalId(file.fileId);
+    place ??= store.item(itemId)?.place;
     final settings = await PlayerSettings.load();
     if (!context.mounted) return;
     store.remember(itemId, file, place);
