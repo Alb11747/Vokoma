@@ -40,6 +40,7 @@ export class Items {
   constructor(
     private db: Database,
     private config: Config,
+    { refreshOnStart = true } = {},
   ) {
     this.statements = {
       byId: db.prepare("SELECT * FROM item WHERE id=?"),
@@ -76,6 +77,8 @@ export class Items {
         "UPDATE sync_counter SET value=max(value+1,?) RETURNING value",
       ),
     };
+    // A one-off import publishes only the items it changes in its own transaction.
+    if (!refreshOnStart) return;
     // Settings, roots and this program may have changed since the last start,
     // and with them what counts as watched.
     transaction(db, () => {

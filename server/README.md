@@ -131,6 +131,21 @@ The server decides what is watched: 80% of anime, movies and TV; for streams no 
 
 Watched ranges are stored with the newest time of every moment and joined only for the answer. Joining them earlier would make the result of "mark unwatched" depend on the order in which devices connect.
 
+### Import PotPlayer bookmarks
+
+Use the [extractor](../tools/bookmarks/README.md) with the server's configured root IDs. Save its JSON privately outside the repository. Run the following from the built server directory with the usual configuration and an existing, up-to-date database. The first command is a read-only preview. The optional second preview writes a new owner-only JSON file with one-based input rows, paths, matches and reasons for skipped or unresolved rows. Keep that report private too.
+
+```sh
+node dist/main.js import-bookmarks < bookmarks.json
+node dist/main.js import-bookmarks --report mapping.json < bookmarks.json
+# After checking both the extractor counts and the preview
+node dist/main.js import-bookmarks --apply < bookmarks.json
+```
+
+The importer prints counts only. It looks up the exact configured root ID and case-sensitive relative path in the index, including files marked missing. For a stream recording ending in `.ts` without an exact match, it also accepts a single indexed item with an `.mkv` archive in the same folder with the identical stem. Extension case is ignored for this fallback. It never scans the disk. For an unknown root, check the extractor mapping. For a missing index match, check spelling and case, then open the containing folder in the app to index available files and preview again. Review ambiguous candidates and supply the exact indexed path where known.
+
+Apply resolves the input again and commits only the additions in one transaction. Unmapped and ambiguous rows stay out. Invalid input aborts the entire batch. Existing bookmarks and deletions are preserved. Retries skip matching item, millisecond and name combinations and any previously imported IDs, even after edits or deletion. New bookmarks have no subfolder and sync without recording watch history.
+
 ## Smaller copies
 
 A phone can ask for a smaller HEVC copy of a stream recording to download. `POST /api/files/{id}/copy` asks for one, `GET /api/copies/{id}` tells how far it is, and `/api/copies/{id}/content` serves it. `POST /api/copies/{id}/saved` and `DELETE /api/copies/{id}` tell the server that the device has it or does not want it any more. The app offers a copy only where a file list or a file's metadata has `smallerCopyBytes`.

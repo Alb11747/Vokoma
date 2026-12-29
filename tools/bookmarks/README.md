@@ -10,4 +10,6 @@ Standard output is a sorted JSON array of records like `{"rootId":"anime","path"
 
 The extractor joins numbered `BMList` paths to `BMItem_N` sections within each profile and backup. It reads `milliseconds*name*thumbnail`, discards thumbnails, and combines exact matches across all four output fields. Standard error reports exported, duplicate, malformed and unmapped counts. Unmapped bookmarks include paths outside configured roots and URLs. The separate `urls` count is the URL subset of `unmapped`. Unreadable or invalid export headers stop extraction before any JSON is emitted.
 
+See the [server import instructions](../../server/README.md#import-potplayer-bookmarks) to preview mappings and apply the JSON.
+
 Run the synthetic tests with `python3 -B -m unittest discover -s tools/bookmarks`.
