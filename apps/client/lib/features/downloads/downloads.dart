@@ -282,7 +282,6 @@ Future<void> playFile(
     final settings = await PlayerSettings.load();
     if (!context.mounted) return;
     store.remember(itemId, file, place);
-    final start = store.item(itemId)?.resumeAt ?? Duration.zero;
     final route = Navigator.of(context).push(
       MaterialPageRoute<void>(
         builder: (_) => PlayerScreen(
@@ -293,7 +292,8 @@ Future<void> playFile(
           sync: sync,
           itemId: itemId,
           place: place,
-          start: start,
+          // Sync can finish between pushing this route and building the player.
+          start: store.item(itemId)?.resumeAt ?? Duration.zero,
           play: play,
           localFile: local,
           savedPreviews: saved?['previews'],
