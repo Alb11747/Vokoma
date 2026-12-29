@@ -429,6 +429,33 @@ void main() {
     expect(api.ranges, hasLength(1));
   });
 
+  testWidgets('stalled page and automatic retry abort and ignore late responses', (t) async {
+    final first = api.pending = Completer<List<RowData>>();
+    await show(t);
+    await t.pump(const Duration(seconds: 15));
+    await t.pump();
+    expect(api.aborted, isTrue);
+    expect(find.text('Try again'), findsOneWidget);
+
+    api.aborted = false;
+    final retry = api.pending = Completer<List<RowData>>();
+    await t.pump(const Duration(seconds: 10));
+    expect(api.ranges, hasLength(2));
+    first.complete([message(300000)]);
+    await t.pump();
+    expect(find.text('Try again'), findsOneWidget);
+    await t.pump(const Duration(seconds: 15));
+    expect(api.aborted, isTrue);
+
+    await t.pump(const Duration(seconds: 10));
+    await t.pumpAndSettle();
+    expect(newest(t), 350000);
+    retry.complete([message(310000)]);
+    await t.pump();
+    expect(newest(t), 350000);
+    expect(api.ranges, hasLength(3));
+  });
+
   testWidgets('first page and far seek recover without a tap at the current position', (t) async {
     api.failPage = true;
     await show(t);
