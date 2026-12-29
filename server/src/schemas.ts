@@ -159,11 +159,14 @@ const itemChange = { itemId: z.string().max(64), at: time };
 const bookmarkText = z
   .string()
   .refine((s) => s.isWellFormed() && !s.includes("\0"));
+export const bookmarkInput = {
+  positionMs: offset,
+  name: bookmarkText.max(256),
+};
 const bookmarkFields = {
   ...itemChange,
   bookmarkId: z.uuid().toLowerCase(),
-  positionMs: offset,
-  name: bookmarkText.max(256),
+  ...bookmarkInput,
   subfolder: bookmarkText.min(1).max(128).nullable(),
   deleted: z.boolean(),
 };

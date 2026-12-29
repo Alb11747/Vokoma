@@ -157,9 +157,13 @@ export function openDatabase(path: string, steps = migrations) {
 }
 export type Database = ReturnType<typeof openDatabase>;
 
-/** Runs `work` in one write transaction. Do not nest. */
-export function transaction<T>(db: Database, work: () => T): T {
-  db.exec("BEGIN IMMEDIATE");
+/** Runs `work` in one transaction. Do not nest. */
+export function transaction<T>(
+  db: Database,
+  work: () => T,
+  mode: "read" | "write" = "write",
+): T {
+  db.exec(mode === "read" ? "BEGIN" : "BEGIN IMMEDIATE");
   try {
     const result = work();
     db.exec("COMMIT");
