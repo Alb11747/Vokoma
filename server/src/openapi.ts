@@ -31,8 +31,9 @@ try {
       description: "Chat image",
       content: { "image/*": { schema: { type: "string", format: "binary" } } },
     };
+  const direct = doc.paths?.["/api/files/{fileId}/content"];
   const contents = [
-    doc.paths?.["/api/files/{fileId}/content"],
+    direct,
     doc.paths?.["/api/copies/{copyId}/content"],
     doc.paths?.["/api/previews/{previewId}/content"],
   ];
@@ -49,24 +50,16 @@ try {
             "One byte range. A header that does not parse or asks for several ranges is ignored. HEAD ignores Range.",
         },
       ];
+      const binary = { schema: { type: "string", format: "binary" } } as const;
+      const content: Record<string, typeof binary> = {
+        "application/octet-stream": binary,
+      };
+      if (route === direct?.get || route === direct?.head)
+        content["video/*"] = binary;
       route.responses = {
         ...route.responses,
-        200: {
-          description: "Full file",
-          content: {
-            "application/octet-stream": {
-              schema: { type: "string", format: "binary" },
-            },
-          },
-        },
-        206: {
-          description: "Partial file",
-          content: {
-            "application/octet-stream": {
-              schema: { type: "string", format: "binary" },
-            },
-          },
-        },
+        200: { description: "Full file", content },
+        206: { description: "Partial file", content },
       };
     }
   }

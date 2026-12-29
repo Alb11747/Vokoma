@@ -262,7 +262,13 @@ test("every audio track has its loudness", async () => {
   await record("tracks.mkv");
   await start();
   const phone = await device();
-  const { images, loudness } = await phone.until("tracks.mkv");
+  const ready = await phone.until("tracks.mkv");
+  const { images, loudness } = ready;
+  assert.deepEqual(ready.silenceByTrack, [
+    [],
+    [],
+    [{ startMs: 0, endMs: 8000 }],
+  ]);
   assert.equal(images, null);
   assert.equal(loudness!.length, 3);
   assert.ok(Math.abs(loudness![0]! - loudness![1]! - 9) < 0.3);
@@ -271,7 +277,14 @@ test("every audio track has its loudness", async () => {
   // Known also after a restart.
   await app.close();
   await start();
-  assert.deepEqual((await phone.ask("tracks.mkv")).loudness, loudness);
+  assert.deepEqual(await phone.ask("tracks.mkv"), ready);
+  // A preview saved before silence detection stays ready with the same ID.
+  edit("UPDATE preview SET result=json_remove(result, '$.silenceByTrack')");
+  const legacy = await phone.ask("tracks.mkv");
+  assert.equal(legacy.previewId, ready.previewId);
+  assert.equal(legacy.state, "ready");
+  assert.deepEqual(legacy.loudness, loudness);
+  assert.ok(!("silenceByTrack" in legacy));
 });
 
 test("a changed file and lost images are read again, a failure is not", async () => {

@@ -16,8 +16,7 @@ cp config.example.json config.json
 VOKOMA_CONFIG=config.json pnpm dev
 ```
 
-Do not commit passwords, configuration, key files, or database files. Send passwords
-in the login JSON body over HTTPS; access tokens go in Authorization headers. The
+Do not commit passwords, configuration, key files, or database files. Native apps send passwords in the login JSON body over HTTPS; access tokens go in Authorization headers. The
 API never accepts credentials in query parameters. Put the service behind TLS for
 remote access. Set `trustProxy` (passed to Fastify) to the reverse proxy's address
 so clients are told apart by `X-Forwarded-For`; otherwise every client behind the
@@ -35,6 +34,12 @@ signed in until it logs out or is revoked. They rotate on use and are stored onl
 SHA-256 hashes. Until the new token is used, the previous one still works and returns
 the same new token, so a client that lost the response stays logged in. Logout
 immediately revokes both token types for that device. Already running byte transfers finish normally.
+
+Browser sessions are off unless `browserOrigin` is set to the exact public HTTPS origin (scheme, canonical host and any non-default port, no trailing slash). Serve the UI and API together there. Preserve Origin, Sec-Fetch-Site, Cookie and Set-Cookie through the proxy. Never log those cookies or authentication bodies.
+
+Browsers POST only `username` and `password` to `/api/auth/login` as `application/x-www-form-urlencoded`. This uses the same account and limiter. JSON login is for native clients and rejects Origin or Fetch Metadata headers. Signing in again replaces the browser device only after password verification succeeds. Older JSON-only servers reject that media type. Success sets a Secure, HttpOnly, SameSite=Strict host cookie and redirects with 303 to `/` with no tokens in the body. For forms explicitly accepting `text/html`, invalid credentials redirect with 303 to `/login.html#invalid` and rate limits to `/login.html#limited`. Other errors and API clients retain JSON errors. Send the exact Origin on login and all cookie-authenticated writes. GET and HEAD can omit Origin. Cross-site and sibling-origin requests are refused. Keep Authorization and refresh credentials out of cookie requests.
+
+`GET /api/auth/session` returns only the browser's `deviceId`. Authenticated responses, including byte ranges, renew the same cookie and its server expiry for 365 days. Renewals within one second are combined. A delayed response checks that the device is still active before renewing. `POST /api/auth/logout` revokes the device and expires its cookie. Browser devices use the same CLI as native devices. Disabling browser access suspends acceptance of existing cookies. Revoke devices to invalidate them permanently before re-enabling it.
 
 `pnpm build` produces `dist/`; `node dist/main.js api` runs the server (with `tsx
 src/main.ts` the same commands work from source). `devices` lists registered devices
@@ -106,8 +111,16 @@ writable data directory first. `docker compose -f deploy/compose.example.yaml up
 --build` starts it. Media mounts are read
 only and only the API port is published, on loopback for a reverse proxy.
 
-No scanning jobs, series/broadcast model, recorder behavior, web
+No scanning jobs, persistent series or broadcast model, recorder behavior, web
 player or nginx deployment are included.
+
+## Combined recordings
+
+Authenticated `GET /api/items/{itemId}/broadcast` returns the same read-only view for any member of a verified split recording. A 404 means to play the requested item on its own. The response contains `durationMs`, `watched`, an opaque `revision` and ordered `parts`. Each part has its existing `itemId`, offered `fileId`, positive `durationMs` and cumulative `offsetMs`. Gaps between recordings add no playback time. Rebuild the timeline when the revision changes. It covers ordered membership, offered files and durations, independently of watch state. Sync still uses part IDs and part-relative times.
+
+The index has no broadcast ID yet. A chat clock does not establish identity. The server orders indexed recordings by strict downloader UTC timestamp for each login, compares exact nonblank titles and requires a gap from the previous verified end of at least zero and less than ten minutes. Overlaps and unknown intervening parts prevent grouping. The archive takes precedence over the original as in sync. Only already indexed files can participate. Opening a folder refreshes that index.
+
+The request never probes or reads media bytes. It checks cached probes against the selected local files’ size and nanosecond modification time, or the verified inventory on local absence. The Drive mount can be offline. The modification time and expected recording end must both be at least five minutes old. Missing or stale evidence leaves the recordings separate without retiring files. Manual marks cover their own part. The server clips played and skimmed ranges to each duration, shifts them by the part offset and applies the stream watched rules once to the whole timeline.
 
 ## Sync
 

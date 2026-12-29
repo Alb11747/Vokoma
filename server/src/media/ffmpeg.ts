@@ -304,6 +304,7 @@ export const previewArguments = (
   audioIndexes: number[],
   interval: number,
   target: string,
+  stream = false,
 ) => [
   ...["-hide_banner", "-nostdin", "-y", "-loglevel", "verbose", "-nostats"],
   // The time line of the app and of smaller copies; see `copyArguments`.
@@ -332,7 +333,10 @@ export const previewArguments = (
         ...["-c:v", "mjpeg", "-q:v", "8", "-f", "image2pipe", target],
       ]),
   ...audioIndexes.flatMap((index, n) => [
-    ...["-map", `0:${index}`, "-af", `ebur128@track${n}=framelog=quiet`],
+    ...["-map", `0:${index}`, "-af"],
+    // Require sustained quiet on all channels before suggesting a speedup.
+    (stream ? `silencedetect@track${n}=noise=-45dB:duration=3,` : "") +
+      `ebur128@track${n}=framelog=quiet`,
     ...["-f", "null", "-"],
   ]),
 ];

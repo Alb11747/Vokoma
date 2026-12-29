@@ -33,16 +33,19 @@ if (command === "hash-password") {
     if (command === "devices") {
       const devices = db
         .prepare(
-          "SELECT id, name, platform, revoked FROM device ORDER BY rowid",
+          `SELECT id, name, platform, revoked,
+             refresh_hash GLOB 'web:*' AND refresh_expires<=? AS expired
+             FROM device ORDER BY rowid`,
         )
-        .all() as {
+        .all(Date.now()) as {
         id: string;
         name: string;
         platform: string;
         revoked: number;
+        expired: number;
       }[];
       for (const d of devices) {
-        const state = d.revoked ? "revoked" : "active";
+        const state = d.revoked ? "revoked" : d.expired ? "expired" : "active";
         console.log(`${d.id}\t${d.platform}\t${d.name}\t${state}`);
       }
     } else {

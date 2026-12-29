@@ -17,8 +17,21 @@ import { Chat } from "./chat/chat.js";
 import { imageId, service } from "./chat/assets.js";
 import { statusSchema, messageSchema } from "./chat/messages.js";
 import { Auth } from "./auth.js";
+import {
+  acceptsHtml,
+  browserToken,
+  checkOrigin,
+  cookieName,
+  parseLoginForm,
+  sessionCookie,
+} from "./browser.js";
+import { broadcast, broadcastSchema } from "./library/broadcast.js";
+import {
+  downloadCandidates,
+  downloadCandidatesSchema,
+} from "./library/download-candidates.js";
 import { Files } from "./library/files.js";
-import { Items } from "./library/items.js";
+import { Items, mediaType } from "./library/items.js";
 import { Sync } from "./sync/sync.js";
 import { probe } from "./media/probe.js";
 import { Copies, smallerCopyBytes } from "./media/copies.js";
@@ -45,6 +58,7 @@ const { version } = JSON.parse(
 ) as { version: string };
 declare module "fastify" {
   interface FastifyRequest {
+    browserLogin: boolean;
     deviceId: string;
     receivedAt: number;
   }
@@ -85,7 +99,10 @@ export async function buildApp(
       ? {
           redact: [
             "req.headers.authorization",
+            "req.headers.cookie",
             "req.body",
+            "res.body",
+            'res.headers["set-cookie"]',
             "res.headers.authorization",
           ],
         }
@@ -100,9 +117,12 @@ export async function buildApp(
     openapi: {
       info: { title: "Vokoma M0 API", version },
       components: {
-        securitySchemes: { bearerAuth: { type: "http", scheme: "bearer" } },
+        securitySchemes: {
+          bearerAuth: { type: "http", scheme: "bearer" },
+          browserSession: { type: "apiKey", in: "cookie", name: cookieName },
+        },
       },
-      security: [{ bearerAuth: [] }],
+      security: [{ bearerAuth: [] }, { browserSession: [] }],
     },
     transform: jsonSchemaTransform,
   });
@@ -172,13 +192,23 @@ export async function buildApp(
     app.log,
     options.chatFetch ?? fetch,
   );
-  const previews = new Previews(config, db, files, readLocal, app.log);
+  const previews = new Previews(config, db, files, readLocal, app.log, chat);
   app.addHook("onClose", async () => {
     await Promise.all([copies.close(), previews.close(), chat.close()]);
     db.close();
   });
   app.setErrorHandler((error, request, reply) => {
     const err = error as Error & { statusCode?: number; validation?: unknown };
+    if (
+      request.browserLogin &&
+      err instanceof HttpError &&
+      acceptsHtml(request.headers.accept)
+    ) {
+      if (err.code === "invalid_credentials")
+        return reply.redirect("/login.html#invalid", 303);
+      if (err.code === "rate_limited")
+        return reply.redirect("/login.html#limited", 303);
+    }
     // Only HttpError and Fastify's own 4xx errors reach the client as such; any
     // other failure is a server fault, logged in full.
     const status = err.validation
@@ -201,7 +231,11 @@ export async function buildApp(
               ? { code: "internal_error", message: "Request failed" }
               : {
                   code: statusCodes[status] ?? "invalid_request",
-                  message: err.validation ? "Invalid request" : err.message,
+                  message:
+                    err.validation ||
+                    request.routeOptions.url === "/api/auth/login"
+                      ? "Invalid request"
+                      : err.message,
                 },
       });
   });
@@ -219,11 +253,34 @@ export async function buildApp(
     429: errorSchema,
     500: errorSchema,
   };
+  app.addHook("onRequest", async (_request, reply) => {
+    reply.header("Cache-Control", "private, no-store");
+  });
+  app.decorateRequest("browserLogin", false);
+  app.addContentTypeParser(
+    "application/x-www-form-urlencoded",
+    { parseAs: "string" },
+    async (request, body) => parseLoginForm(request, body.toString()),
+  );
   app.decorateRequest("deviceId", "");
   app.decorateRequest("receivedAt", 0);
   const secured = async (request: import("fastify").FastifyRequest) => {
-    request.deviceId = await auth.authorize(request.headers.authorization);
+    const token = browserToken(request);
+    if (token === undefined) {
+      request.deviceId = await auth.authorize(request.headers.authorization);
+      return;
+    }
+    checkOrigin(request, config.browserOrigin);
+    request.deviceId = auth.authorizeBrowser(token);
   };
+  app.addHook("onSend", async (request, reply, payload) => {
+    if (request.deviceId && !reply.hasHeader("Set-Cookie")) {
+      const token = browserToken(request);
+      if (token && auth.renewBrowser(request.deviceId))
+        reply.header("Set-Cookie", sessionCookie(token));
+    }
+    return payload;
+  });
   app.get(
     "/api/server",
     {
@@ -249,7 +306,42 @@ export async function buildApp(
         response: { 200: tokenSchema, ...errors },
       },
     },
-    async (req) => auth.login(req.body, req.ip),
+    async (req, reply) => {
+      const token = browserToken(req);
+      if (req.browserLogin) checkOrigin(req, config.browserOrigin);
+      else if (token !== undefined)
+        throw new HttpError(401, "unauthorized", "Multiple credentials");
+      else if (
+        req.headers.origin !== undefined ||
+        Object.keys(req.headers).some((name) => name.startsWith("sec-fetch-"))
+      )
+        throw new HttpError(403, "forbidden", "Browser login requires a form");
+      const result = await auth.login(req.body, req.ip, req.browserLogin, token);
+      if (!("cookie" in result)) return result;
+      // Replacement has committed. A cleanup error must not strand the
+      // browser without its new credential. The worker also sweeps on wake.
+      if (result.replaced)
+        await copies.sweep().catch((err) => {
+          req.log.error({ err }, "Copy cleanup after browser login failed");
+        });
+      reply.header("Set-Cookie", sessionCookie(result.cookie));
+      return reply.redirect("/", 303);
+    },
+  );
+  app.get(
+    "/api/auth/session",
+    {
+      preHandler: secured,
+      schema: {
+        security: [{ browserSession: [] }],
+        response: { 200: z.object({ deviceId: z.string() }), ...errors },
+      },
+    },
+    async (req) => {
+      if (req.headers.authorization !== undefined)
+        throw new HttpError(401, "unauthorized", "Browser session required");
+      return { deviceId: req.deviceId };
+    },
   );
   app.post(
     "/api/auth/refresh",
@@ -260,15 +352,34 @@ export async function buildApp(
         response: { 200: tokenSchema, ...errors },
       },
     },
-    async (req) => auth.refresh(req.body.refreshToken),
+    async (req) => {
+      if (browserToken(req) !== undefined)
+        throw new HttpError(401, "unauthorized", "Multiple credentials");
+      return auth.refresh(req.body.refreshToken);
+    },
   );
   app.post(
     "/api/auth/logout",
-    { preHandler: secured, schema: { response: { 204: z.null(), ...errors } } },
+    {
+      preHandler: secured,
+      schema: { response: { 204: z.null(), ...errors } },
+      // Send cookie clearance before slow file cleanup can delay it past
+      // a later sign-in. Once sent, report cleanup failures in the log.
+      onResponse: async (req, reply) => {
+        if (reply.statusCode !== 204 || req.headers.authorization !== undefined)
+          return;
+        try {
+          await copies.sweep();
+        } catch (err) {
+          req.log.error({ err }, "Copy cleanup after browser logout failed");
+        }
+      },
+    },
     async (req, reply) => {
       auth.revoke(req.deviceId);
-      // Stops a copy that only this device wanted.
-      await copies.sweep();
+      if (req.headers.authorization === undefined)
+        reply.header("Set-Cookie", sessionCookie(""));
+      else await copies.sweep();
       reply.code(204).send(null);
     },
   );
@@ -298,6 +409,57 @@ export async function buildApp(
       },
     },
     async (req) => files.list(req.params.rootId, req.query.path),
+  );
+  app.get(
+    "/api/items/:itemId/download-candidates",
+    {
+      preHandler: secured,
+      schema: {
+        description:
+          "Indexed episodes or recordings in this item's scope, including watched items for pending offline resets. Refresh file details before downloading.",
+        params: z.object({ itemId: z.string() }),
+        querystring: z.object({
+          limit: z.coerce.number().int().min(1).max(100).default(50),
+          cursor: z.string().min(1).max(256).optional(),
+        }),
+        response: { 200: downloadCandidatesSchema, ...errors },
+      },
+    },
+    async (req) => {
+      const result = downloadCandidates(
+        db,
+        config,
+        items,
+        files.offersCopies,
+        req.params.itemId,
+        req.query,
+      );
+      if (!result)
+        throw new HttpError(404, "not_found", "No eligible download scope");
+      return result;
+    },
+  );
+  app.get(
+    "/api/items/:itemId/broadcast",
+    {
+      preHandler: secured,
+      schema: {
+        params: z.object({ itemId: z.string() }),
+        response: { 200: broadcastSchema, ...errors },
+      },
+    },
+    async (req) => {
+      const result = await broadcast(
+        db,
+        config,
+        items,
+        files,
+        req.params.itemId,
+      );
+      if (!result)
+        throw new HttpError(404, "not_found", "No verified broadcast");
+      return result;
+    },
   );
   app.get(
     "/api/files/:fileId",
@@ -336,8 +498,8 @@ export async function buildApp(
       response: { ...errors, 416: errorSchema },
     },
     handler: async (req, reply) => {
-      const { handle, remote } = await files.get(req.params.fileId);
-      await sendContent(req, reply, handle, remote);
+      const { handle, remote, row } = await files.get(req.params.fileId);
+      await sendContent(req, reply, handle, remote, mediaType(row.path));
       return reply;
     },
   });

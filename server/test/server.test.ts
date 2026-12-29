@@ -22,6 +22,7 @@ import argon2 from "argon2";
 import { SignJWT } from "jose";
 import { openDatabase } from "../src/db.js";
 import { buildApp } from "../src/app.js";
+import { mediaType } from "../src/library/items.js";
 import { configSchema, loadConfig, type Config } from "../src/config.js";
 let scratch: string,
   root: string,
@@ -638,12 +639,24 @@ test("traversal, absolute paths and symlink escapes refused", async () => {
     403,
   );
 });
+test("direct media types follow the indexed extension", () => {
+  assert.equal(mediaType("folder/file.MKV"), "video/x-matroska");
+  assert.equal(mediaType("file.mp4"), "video/mp4");
+  assert.equal(mediaType("file.TS"), "video/mp2t");
+  assert.equal(mediaType("file.webm"), "video/webm");
+  assert.equal(mediaType("file.mov"), "video/quicktime");
+  assert.equal(mediaType("file.avi"), "video/x-msvideo");
+  assert.equal(mediaType("file.m4v"), "video/mp4");
+  assert.equal(mediaType("file.mp4.other"), "application/octet-stream");
+  assert.equal(mediaType("file"), "application/octet-stream");
+});
 test("single, open-ended, suffix and invalid ranges, HEAD, and offsets beyond 4 GB", async () => {
   const entries = (await list()).json().entries;
   const file = entries.find((e: { name: string }) => e.name.includes("😀"));
   const url = `/api/files/${file.fileId}/content`;
   const full = await app.inject({ url, headers });
   assert.equal(full.statusCode, 200);
+  assert.equal(full.headers["content-type"], "video/x-matroska");
   assert.equal(full.rawPayload.length, file.sizeBytes);
   const tag = full.headers.etag;
   assert.ok(typeof tag === "string" && tag.startsWith('"'));

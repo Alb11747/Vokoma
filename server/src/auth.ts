@@ -2,14 +2,18 @@ import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto";
 import argon2 from "argon2";
 import { SignJWT, jwtVerify } from "jose";
 import type { Config } from "./config.js";
-import type { Database } from "./db.js";
+import { transaction, type Database } from "./db.js";
 import { HttpError } from "./errors.js";
 import { concurrencyLimit } from "./concurrency.js";
 const hash = (token: string) =>
   createHash("sha256").update(token).digest("hex");
-// A device stays signed in until it signs out or is revoked: this is one
-// person's player, and a phone left in a drawer must still work. Nothing reads
-// `refresh_expires` any more; it is written so that going back to an older server,
+// Older servers only look up bare hex digests, even when they ignore expiry.
+// Keep browser credentials outside that namespace across upgrades and rollback.
+const browserHash = (token: string) => "web:" + hash(token);
+export const browserSeconds = 365 * 24 * 60 * 60;
+// A native device stays signed in until it signs out or is revoked: this is one
+// person's player, and a phone left in a drawer must still work. Native refresh ignores
+// `refresh_expires`. It is written so that going back to an older server,
 // which does check it, keeps devices signed in.
 const never = Date.UTC(9999, 0);
 export class Auth {
@@ -22,13 +26,8 @@ export class Auth {
   ) {
     this.key = new TextEncoder().encode(config.tokenSecret);
   }
-  async login(
-    input: {
-      username: string;
-      password: string;
-      deviceName: string;
-      platform: string;
-    },
+  private async checkPassword(
+    input: { username: string; password: string },
     ip: string,
   ) {
     const now = Date.now();
@@ -49,14 +48,72 @@ export class Auth {
     if (input.username !== this.config.account.username || !valid)
       throw new HttpError(401, "invalid_credentials", "Invalid credentials");
     this.db.prepare("DELETE FROM login_limit WHERE ip=?").run(ip);
+  }
+  async login(
+    input: {
+      username: string;
+      password: string;
+      deviceName: string;
+      platform: string;
+    },
+    ip: string,
+    browser: boolean,
+    previous?: string,
+  ) {
+    await this.checkPassword(input, ip);
     const id = randomUUID();
-    const refresh = randomBytes(32).toString("base64url");
-    this.db
+    const token = randomBytes(32).toString("base64url");
+    const insert = this.db.prepare(
+      "INSERT INTO device(id,name,platform,refresh_hash,refresh_expires) VALUES (?,?,?,?,?)",
+    );
+    if (!browser) {
+      insert.run(id, input.deviceName, input.platform, hash(token), never);
+      return this.tokens(id, token);
+    }
+    // Only retire the presented device, after verifying the password. If
+    // insertion fails, rollback leaves all tabs signed into the old device.
+    const replaced = transaction(this.db, () => {
+      const retired = previous
+        ? this.db
+            .prepare(
+              "UPDATE device SET revoked=1 WHERE refresh_hash=? AND revoked=0",
+            )
+            .run(browserHash(previous)).changes
+        : 0;
+      insert.run(
+        id,
+        input.deviceName,
+        input.platform,
+        browserHash(token),
+        Date.now() + browserSeconds * 1000,
+      );
+      return Boolean(retired);
+    });
+    return { cookie: token, replaced };
+  }
+  authorizeBrowser(token: string) {
+    const row = this.db
       .prepare(
-        "INSERT INTO device(id,name,platform,refresh_hash,refresh_expires) VALUES (?,?,?,?,?)",
+        `SELECT id FROM device
+         WHERE refresh_hash=? AND revoked=0 AND refresh_expires>?`,
       )
-      .run(id, input.deviceName, input.platform, hash(refresh), never);
-    return this.tokens(id, refresh);
+      .get(browserHash(token), Date.now()) as { id: string } | undefined;
+    if (!row)
+      throw new HttpError(401, "invalid_token", "Invalid browser session");
+    return row.id;
+  }
+  renewBrowser(id: string) {
+    // Recheck at response time: another tab may have signed out or replaced
+    // this device. Coalesce bursts of ranges at Max-Age's one-second precision.
+    const now = Date.now();
+    const expires = now + browserSeconds * 1000;
+    return this.db
+      .prepare(
+        `UPDATE device SET refresh_expires=?
+         WHERE id=? AND revoked=0 AND refresh_hash GLOB 'web:*'
+           AND refresh_expires>? AND refresh_expires<=?`,
+      )
+      .run(expires, id, now, expires - 1000).changes;
   }
   async tokens(id: string, refreshToken: string) {
     const accessToken = await new SignJWT({})
