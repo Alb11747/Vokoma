@@ -30,6 +30,8 @@ class DownloadQueue(
     private val persist: (String) -> Unit,
 ) {
     val wifi get() = data.optBoolean("wifi", true)
+    // Rows from older clients, including folder opt-ins, retain the global policy.
+    fun wifiOnly(automatic: Boolean) = automatic || wifi
     private val budget get() = data.optLong("budget", 20) * GB
     private val items = data.optJSONArray("items") ?: JSONArray().also { data.put("items", it) }
     // What the server has yet to hear about copies: saved here, or not wanted
@@ -41,28 +43,41 @@ class DownloadQueue(
     var active: JSONObject? = null
         private set
 
-    fun next(deferred: Set<JSONObject> = emptySet()) = rows.firstOrNull {
-        it !in deferred && it.getString("status") == "queued" && !unprepared(it)
+    fun next(deferred: Set<JSONObject> = emptySet(), automatic: Boolean = false) = rows.firstOrNull {
+        it.optBoolean("automatic") == automatic && it !in deferred && it.getString("status") == "queued" && !unprepared(it)
     }
     private fun unprepared(row: JSONObject) = row.optBoolean("copy") && !row.optBoolean("ready")
-    fun toPrepare() = rows.filter { it.getString("status") == "queued" && unprepared(it) }
-    fun report(): JSONObject? = reports.optJSONObject(0)
+    fun toPrepare(automatic: Boolean = false) = rows.filter {
+        it.optBoolean("automatic") == automatic && it.getString("status") == "queued" && unprepared(it)
+    }
+
+    private val pendingReports get() = (0 until reports.length()).map { reports.getJSONObject(it) }
+    fun report(automatic: Boolean = false) = pendingReports.firstOrNull { it.optBoolean("automatic") == automatic }
+    // Don't let a late cancellation delete a fresh request for the same file
+    // from the other job. Older reports have no file id, so drain them first.
+    fun awaitingReport(row: JSONObject) = pendingReports.any {
+        !it.has("fileId") || it.getString("fileId") == row.getString("id")
+    }
     fun reported(report: JSONObject) {
-        if (reports.optJSONObject(0) !== report) return
-        reports.remove(0)
+        val index = pendingReports.indexOfFirst { it === report }
+        if (index < 0) return
+        reports.remove(index)
         persist(data.toString())
     }
-    private fun tell(row: JSONObject, saved: Boolean) {
-        if (row.has("copyId")) reports.put(JSONObject().put("copyId", row.getString("copyId")).put("saved", saved))
+    private fun tell(row: JSONObject, saved: Boolean, copyId: String? = null) {
+        if (copyId == null && !row.has("copyId")) return
+        reports.put(JSONObject().put("copyId", copyId ?: row.getString("copyId")).put("saved", saved)
+            .put("fileId", row.getString("id")).put("automatic", row.optBoolean("automatic")))
     }
     /** Something the server must be asked or told, now or later. */
-    val waitsForServer get() = reports.length() > 0 || toPrepare().isNotEmpty() ||
-        rows.any { lacksPreviews(it) && it.optBoolean("previewsWait") }
+    fun waitsForServer(automatic: Boolean) = report(automatic) != null || toPrepare(automatic).isNotEmpty() ||
+        rows.any { it.optBoolean("automatic") == automatic && lacksPreviews(it) && it.optBoolean("previewsWait") }
 
     private fun lacksPreviews(row: JSONObject) = !row.optBoolean("previewsDone") &&
         row.getString("status") !in listOf("paused", "failed") && availableFile(row) != null
-    fun withoutPreviews(now: Long) = rows.filter {
-        lacksPreviews(it) && (it.optBoolean("previewsWait") || now - it.optLong("previewsAskedAt") !in 0 until DAY)
+    fun withoutPreviews(now: Long, automatic: Boolean = false) = rows.filter {
+        it.optBoolean("automatic") == automatic && lacksPreviews(it) &&
+            (it.optBoolean("previewsWait") || now - it.optLong("previewsAskedAt") !in 0 until DAY)
     }
 
     /**
@@ -90,15 +105,15 @@ class DownloadQueue(
         return destination
     }
 
-    fun previewsSaved(row: JSONObject) {
-        // Deleted or exchanged for the original in the meantime.
-        if (rows.none { it === row } || !row.has("images")) return
+    fun previewsSaved(row: JSONObject, destination: File) {
+        if (!isCurrent(this) || !wants(row, destination) || !row.has("images")) return
         row.getJSONObject("previews").put("images", row.remove("images"))
         row.put("previewsDone", true)
         persist(data.toString())
     }
 
     fun previewsInterrupted(row: JSONObject) {
+        if (!isCurrent(this)) return
         row.put("previewsWait", true)
         persist(data.toString())
     }
@@ -107,7 +122,8 @@ class DownloadQueue(
     fun wants(row: JSONObject, destination: File) =
         rows.any { it === row } && availableFile(row)?.let(::imagesOf) == destination
 
-    fun claim(deferred: Set<JSONObject> = emptySet()) = next(deferred)?.also { active = it }
+    fun claim(deferred: Set<JSONObject> = emptySet(), automatic: Boolean = false) =
+        next(deferred, automatic)?.also { active = it }
     fun release(row: JSONObject) { if (active === row) active = null }
     fun finish(row: JSONObject, error: String? = null) {
         if (active !== row || !isCurrent(this)) return
@@ -123,7 +139,7 @@ class DownloadQueue(
         // Cancelled, paused or exchanged for the original in the meantime.
         if (rows.none { it === row } || row.getString("status") != "queued" || !unprepared(row)) {
             if (answer != null && row.optString("copyId") != answer.getString("copyId")) {
-                tell(JSONObject().put("copyId", answer.getString("copyId")), saved = false)
+                tell(row, saved = false, copyId = answer.getString("copyId"))
                 persist(data.toString())
             }
             return
@@ -214,7 +230,7 @@ class DownloadQueue(
             "start", "ask", "snapshot" -> return snapshot()
             "wifi" -> {
                 data.put("wifi", args.getBoolean("value"))
-                active = null
+                if (active?.optBoolean("automatic") != true) active = null
             }
             "sd" -> {
                 if (args.getBoolean("value") && card() == null) throw DownloadError("No SD card available")
@@ -247,6 +263,7 @@ class DownloadQueue(
                         continue
                     }
                     remaining -= size
+                    row.put("automatic", args.opt("automatic") == true)
                     items.put(row.put("filename", "${UUID.randomUUID()}.${extension(row)}")
                         .put("directory", dir.path).put("sd", data.optBoolean("sd")).put("status", "queued"))
                 }
