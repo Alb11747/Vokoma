@@ -27,9 +27,16 @@ Json describeFile(FileEntry file, MediaPlace place) => {
   'folder': place.folder,
   'kind': ?place.kind,
   'copySize': ?file.smallerCopyBytes,
+  'series': ?file.series?.toJson(),
 };
 
-FileEntry asFile(Json row) => FileEntry(row['name'], fileId: row['id'], sizeBytes: row['size'], itemId: row['itemId']);
+FileEntry asFile(Json row, {SeriesInfo? series}) => FileEntry(
+  row['name'],
+  fileId: row['id'],
+  sizeBytes: row['size'],
+  itemId: row['itemId'],
+  series: series ?? (row['series'] == null ? null : SeriesInfo.fromJson(row['series'] as Json)),
+);
 
 /// The key of a folder's auto-download setting.
 String folderKey(MediaPlace place) => jsonEncode([place.rootId, place.folder]);
@@ -126,6 +133,17 @@ class Downloads extends ChangeNotifier {
   /// Null for a download of an older version until [WatchStore.learn] has seen
   /// its folder.
   String? itemIdOf(Json row) => row['itemId'] ?? _store.itemOfFile(row['id'])?.itemId;
+
+  /// A saved copy can predate series metadata or refer to a replaced file.
+  /// Prefer the current listing, then the synced item, then the saved row.
+  FileEntry playbackEntry(Json row, {FileEntry? current}) {
+    final id = itemIdOf(row) ?? current?.itemId;
+    return asFile({
+      ...row,
+      'itemId': id,
+      'size': row['original'] ?? row['size'],
+    }, series: current?.series ?? (id == null ? null : _store.seriesOf(id)));
+  }
 
   MediaPlace? placeOf(Json row) {
     if (row['rootId'] case final String rootId) return MediaPlace(rootId, row['folder'], kind: row['kind']);
@@ -232,7 +250,8 @@ class Downloads extends ChangeNotifier {
   }
 }
 
-/// Opens [file] where the user left it, on whatever device that was.
+/// Opens [file] at [start], or without one where the user left it, on whatever
+/// device that was.
 Future<void> playFile(
   BuildContext context,
   Api api,
@@ -243,6 +262,7 @@ Future<void> playFile(
   List<Json>? listing,
   bool requireLocal = false,
   bool play = true,
+  Duration? start,
   VoidCallback? onDownloads,
 }) async {
   final updates = UpdateService.instance;
@@ -271,14 +291,12 @@ Future<void> playFile(
       if (place != null) {
         unawaited(downloads.prefetch(folderKey(place), after: file.fileId, listing: listing));
       }
-      // The saved file can be another one than the server has now.
-      if (local != null) {
-        file = asFile({...row!, 'itemId': downloads.itemIdOf(row), 'size': row['original'] ?? row['size']});
-      }
+      if (local != null) file = downloads.playbackEntry(row!, current: requireLocal ? null : file);
     }
     final known = store.itemOfFile(file.fileId);
     place ??= known?.place;
     final itemId = file.itemId ?? known?.itemId ?? WatchStore.provisionalId(file.fileId);
+    place ??= store.item(itemId)?.place;
     final settings = await PlayerSettings.load();
     if (!context.mounted) return;
     store.remember(itemId, file, place);
@@ -293,7 +311,7 @@ Future<void> playFile(
           itemId: itemId,
           place: place,
           // Sync can finish between pushing this route and building the player.
-          start: store.item(itemId)?.resumeAt ?? Duration.zero,
+          start: start ?? store.item(itemId)?.resumeAt ?? Duration.zero,
           play: play,
           localFile: local,
           savedPreviews: saved?['previews'],

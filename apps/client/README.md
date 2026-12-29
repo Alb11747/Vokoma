@@ -35,7 +35,7 @@ debug key; do not distribute it. Release builds use the existing CI keystore sec
 lib/api/          Server API client, token storage, and the loopback media proxy
 lib/engine/       PlayerEngine and MpvEngine — the only code that touches mpv/media_kit
 lib/sync/         Watch state: the local database, merging, and the exchange with the server
-lib/features/     login, browser (with the start screen), downloads, benchmark, player (touch interface in player/touch)
+lib/features/     login, browser (with the start screen), bookmarks (of all videos), downloads, benchmark, player (touch interface in player/touch)
 lib/platform/     Calls into the native runners (window modes on Windows, PlayerHost.kt on Android)
 windows/          Runner; libmpv.cmake pins the bundled libmpv
 test/             Unit tests, with a fake server in test/fake_server.dart
@@ -84,9 +84,13 @@ seeks and back steps land on the right frame; see `hrSeekDemuxerOffsetFor` in
 
 **Bookmarks.** `PlayerBookmarks` holds the bookmarks of the open video and follows `WatchStore`. `B` or Add takes the place at that moment and asks for a name and a subfolder; nothing is stored before Save. When the player has to close the editor because the network was lost or became metered, it opens it again with the same text once the video goes on. The panel lists only the open video. The small triangles below the seek bar are the same bookmarks.
 
+`BookmarksScreen` lists the bookmarks of all videos, opened from the start screen: the folders Anime and Streams, then the user's subfolders. A bookmark whose video this device does not know yet is under "Unknown videos" until a sync brings it. Opening one goes through `playFile` like everything else, with the bookmark as the start instead of the place the user left. Bookmarks are changed only in the player.
+
 **Preview images.** `Previews` asks the server for the images and the loudness when a file is opened, and every 20 s while the server is still making them. While the finger moves, it loads the sheet under it, one at a time, and keeps the last six. Until it is there, the last picture of this drag stays, dimmed, or an empty box is shown. Each drag also asks again if the server had no images yet. Whatever goes wrong, the seek bar shows only the time, as with an older server. A download brings the images along as `<video>.jpgs`, and the server's answer in its queue entry.
 
 **Loudness.** `gainFor` turns the loudness of an audio track into a fixed gain. `PlayerController.selectAudio` sets it with the track; around the change the lower gain of both applies. The player waits up to half a second for the loudness before the first sound. What arrives later counts from the next opening, unless nothing was played yet. In `MpvEngine`, Windows uses mpv's `af` filters. The libmpv for Android has no limiter, so there `SoundEffect.kt` attaches Android's `DynamicsProcessing` to an audio session of its own, and mpv plays through `audiotrack` instead of `opensles` to join it. If the phone cannot do that (before Android 9), if the effect fails, or if mpv falls back to `opensles` by itself, playback goes on and the app only turns loud videos down with mpv's volume.
+
+**Series.** A file with `series` in the folder listing shows the title, season and episode or kind of special above its file name. The list keeps the server's order, and the player and downloads still use the file name. Files without it, as from an older server, show the file name as before.
 
 **Watch state.** `WatchStore` keeps two things in SQLite: the items as the server last sent them, and the changes the server does not have yet. Reading an item puts those changes on top (`applyChanges`), so the app shows the same with and without a connection. Every user of every server has a database file of their own. Signing in as somebody else shows and sends nothing of the last user, and unsent changes wait until their owner signs in again. In sessions from before this version the user name is unknown, so signing in again starts a new file; signing out sends everything first if it can.
 

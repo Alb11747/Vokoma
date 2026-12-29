@@ -5,6 +5,7 @@ import { transaction, type Database } from "../db.js";
 import type { Metadata, SyncItem } from "../schemas.js";
 import { joinRanges, type WatchRange, type WatchState } from "../sync/merge.js";
 import { isWatched, type LibraryKind } from "../sync/watched.js";
+import { seriesForItem } from "./series.js";
 const extensions = ["mkv", "mp4", "ts", "webm", "mov", "avi", "m4v"] as const;
 const media = new RegExp(`\\.(${extensions.join("|")})$`, "i");
 export const isMedia = (name: string) => media.test(name);
@@ -188,7 +189,9 @@ export class Items {
       : null;
     const durationMs = probed ?? position?.durationMs ?? null;
     const ranges = joinRanges(stored);
+    const series = seriesForItem(item);
     const answer: SyncItem = {
+      ...(series && { series }),
       itemId: item.id,
       name: item.name,
       rootId: item.root_id,

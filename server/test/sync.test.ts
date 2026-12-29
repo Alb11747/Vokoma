@@ -25,6 +25,7 @@ import { configSchema, type Config } from "../src/config.js";
 import { migrations, openDatabase } from "../src/db.js";
 import { inventory } from "../src/library/overflow.js";
 import { Files } from "../src/library/files.js";
+import { parseSeries } from "../src/library/series.js";
 import { Items } from "../src/library/items.js";
 import { Sync } from "../src/sync/sync.js";
 import type { syncItemSchema, syncResponseSchema } from "../src/schemas.js";
@@ -32,7 +33,12 @@ import type { z } from "zod";
 type App = Awaited<ReturnType<typeof buildApp>>;
 type Answer = z.infer<typeof syncResponseSchema>;
 type Item = z.infer<typeof syncItemSchema>;
-type Entry = { name: string; fileId: string; itemId: string };
+type Entry = {
+  series?: Item["series"];
+  name: string;
+  fileId: string;
+  itemId: string;
+};
 const minute = 60_000;
 
 let passwordHash: string;
@@ -149,6 +155,50 @@ const only = (answer: Pick<Answer, "items">): Item => {
   return answer.items[0]!;
 };
 
+test("series hints leave folder and stream entries, file IDs and order intact", async () => {
+  const device = await login();
+  const names = ["Show - 2.mkv", "Show - 10.mkv"];
+  for (const name of names) {
+    await writeFile(path.join(anime, "Show", name), "x");
+    await writeFile(stream(name), "x");
+  }
+  assert.deepEqual(await device.list("anime", ""), [
+    { type: "folder", name: "Show" },
+  ]);
+  const files = await device.list("anime", "Show");
+  assert.deepEqual(
+    files.map((file) => file.name),
+    names,
+  );
+  const key = parseSeries("anime", "anime", "Show/Show - 2.mkv")!.key;
+  for (const [i, file] of files.entries()) {
+    assert.ok(file.fileId && file.itemId);
+    assert.deepEqual(file, {
+      type: "file",
+      name: names[i],
+      fileId: file.fileId,
+      itemId: file.itemId,
+      sizeBytes: 1,
+      series: { key, title: "Show", episode: i === 0 ? 2 : 10 },
+    });
+  }
+  assert.deepEqual(await device.list("anime", "Show"), files);
+  const recordings = await device.list("streams", "channel");
+  assert.deepEqual(
+    recordings.map((file) => file.name),
+    names,
+  );
+  for (const file of recordings) {
+    assert.deepEqual(file, {
+      type: "file",
+      name: file.name,
+      fileId: file.fileId,
+      itemId: file.itemId,
+      sizeBytes: 1,
+    });
+  }
+});
+
 test("a paused video is found by another device with all it needs to open it", async () => {
   const pc = await login();
   const phone = await login();
@@ -158,6 +208,7 @@ test("a paused video is found by another device with all it needs to open it", a
     serverTime: empty.serverTime,
     items: [],
     trackPrefs: [],
+    seriesTrackPrefs: [],
     bookmarks: [],
     ignored: [],
     cursor: 0,
@@ -1211,7 +1262,8 @@ test("one-row pages share a cursor across bookmarks, items and preferences", asy
   const items = new Items(db, config);
   const files = new Files(config, db, items, { warn: assert.fail } as never);
   await writeFile(path.join(anime, "Show", "01.mkv"), "fixture");
-  const { itemId } = (await files.list("anime", "Show")).entries[0] as Entry;
+  const { itemId, series } = (await files.list("anime", "Show"))
+    .entries[0] as Entry;
   const sync = new Sync(db, items, files, 1);
   const page = (since: number, changes: object[] = []) =>
     sync.run("a", 200, { since, deviceTime: 200, changes });
@@ -1222,18 +1274,40 @@ test("one-row pages share a cursor across bookmarks, items and preferences", asy
     at: 1,
     choice: { audioLanguage: null, subtitles: {} },
   };
-  const first = await page(0, [pref, bookmark(itemId)]);
+  const first = await page(0, [
+    pref,
+    {
+      type: "seriesTrackPref",
+      itemId,
+      seriesKey: series!.key,
+      at: 2,
+      choice: pref.choice,
+    },
+    bookmark(itemId),
+  ]);
   const second = await page(first.cursor);
   const third = await page(second.cursor);
+  const fourth = await page(third.cursor);
+  assert.ok(third.cursor < fourth.cursor);
   assert.ok(first.cursor < second.cursor && second.cursor < third.cursor);
-  assert.deepEqual([first.more, second.more, third.more], [true, true, false]);
-  const pages = [first, second, third];
+  assert.deepEqual(
+    [first.more, second.more, third.more, fourth.more],
+    [true, true, true, false],
+  );
+  const pages = [first, second, third, fourth];
   for (const p of pages)
-    assert.equal(p.items.length + p.trackPrefs.length + p.bookmarks.length, 1);
+    assert.equal(
+      p.seriesTrackPrefs.length +
+        p.items.length +
+        p.trackPrefs.length +
+        p.bookmarks.length,
+      1,
+    );
   assert.equal(pages.flatMap((p) => p.items)[0]!.kind, "anime");
   assert.equal(pages.flatMap((p) => p.bookmarks)[0]!.itemId, itemId);
   assert.equal(pages.flatMap((p) => p.trackPrefs)[0]!.folder, "Show");
-  assert.equal((await page(third.cursor)).cursor, third.cursor);
+  assert.equal(second.seriesTrackPrefs[0]!.seriesKey, series!.key);
+  assert.equal((await page(fourth.cursor)).cursor, fourth.cursor);
 });
 
 test("last bookmark deletion leaves only tombstones in either write order", async (t) => {
@@ -1315,6 +1389,131 @@ test("bookmark file checks rotate past the first ten items", async () => {
   const changed = only(await device.sync([], first.cursor));
   assert.equal(changed.itemId, last.itemId);
   assert.equal(changed.file, null);
+});
+
+test("series choices validate indexed evidence independently and coexist with legacy folder writes", async () => {
+  const device = await login();
+  const stream = await addStream(device);
+  for (const name of ["Sky [One] - 01.ts", "Sky [Two] - 02.mkv"])
+    await writeFile(path.join(anime, "Show", name), "fixture");
+  const files = await device.list("anime", "Show");
+  const one = files.find((entry) => entry.name.endsWith(".ts"))!;
+  const two = files.find((entry) => entry.name.endsWith(".mkv"))!;
+  const series = one.series!;
+  const choice = { audioLanguage: "ja", subtitles: {} };
+  const pref = {
+    type: "seriesTrackPref",
+    itemId: one.itemId,
+    seriesKey: series.key,
+    at: device.now(),
+    choice,
+  };
+  const answer = await device.sync([
+    { ...pref, itemId: stream.itemId },
+    { ...pref, itemId: two.itemId },
+    { ...pref, itemId: "unknown" },
+    { ...pref, seriesKey: "fake" },
+    { ...pref, choice: { audioLanguage: 2 } },
+    pref,
+    device.position(one.itemId, 20),
+  ]);
+  assert.deepEqual(
+    answer.ignored,
+    ["invalid", "invalid", "unknown_item", "invalid", "invalid"].map(
+      (reason, index) => ({ index, reason }),
+    ),
+  );
+  assert.deepEqual(only(answer).series, series);
+  assert.equal(answer.seriesTrackPrefs.length, 1);
+  assert.equal(answer.seriesTrackPrefs[0]!.seriesKey, series.key);
+  assert.deepEqual(answer.trackPrefs, []);
+  const legacy = await device.sync([
+    {
+      type: "trackPref",
+      rootId: "anime",
+      folder: "Show",
+      at: device.now(),
+      choice: { audioLanguage: "en", subtitles: {} },
+    },
+  ]);
+  assert.deepEqual(legacy.seriesTrackPrefs, answer.seriesTrackPrefs);
+  assert.equal(legacy.trackPrefs[0]!.choice.audioLanguage, "en");
+
+  await unlink(path.join(anime, "Show", one.name));
+  const absent = only(await device.sync());
+  assert.equal(absent.file, null);
+  assert.deepEqual(absent.series, series);
+  const update = await device.sync([
+    { ...pref, at: device.now(), choice: { ...choice, audioLanguage: "ko" } },
+  ]);
+  assert.deepEqual(update.ignored, []);
+  assert.equal(update.seriesTrackPrefs[0]!.choice.audioLanguage, "ko");
+  await writeFile(
+    path.join(anime, "Show", one.name.replace(/\.ts$/, ".mkv")),
+    "archive",
+  );
+  await restart();
+  const replaced = await device.sync();
+  assert.equal(only(replaced).itemId, one.itemId);
+  assert.match(only(replaced).file!.name, /\.mkv$/);
+  assert.deepEqual(only(replaced).series, series);
+  assert.deepEqual(replaced.seriesTrackPrefs, update.seriesTrackPrefs);
+});
+
+test("startup republishes historical series descriptors once from indexed stems", async () => {
+  const device = await login();
+  await writeFile(path.join(anime, "Show", "Sky - 01.5.mkv"), "fixture");
+  const entry = (await device.list("anime", "Show"))[0]!;
+  const initial = await device.sync([bookmark(entry.itemId)]);
+  await app.close();
+  const db = openDatabase(path.join(config.dataDirectory, "vokoma.sqlite"));
+  db.exec("UPDATE item SET published=json_remove(published,'$.series')");
+  db.close();
+  app = await buildApp(config);
+  const refreshed = await device.sync([], initial.cursor);
+  assert.deepEqual(only(refreshed).series, entry.series);
+  assert.equal(entry.series!.episode, 1.5);
+  await restart();
+  assert.deepEqual((await device.sync([], refreshed.cursor)).items, []);
+});
+
+test("series retries use canonical subtitles, adjusted time, device and value order", async (t) => {
+  const device = await login();
+  await writeFile(path.join(anime, "Show", "01.mkv"), "fixture");
+  const entry = (await device.list("anime", "Show"))[0]!;
+  const sync = direct(t);
+  const ja = { kind: "full", language: "en" };
+  const en = { kind: "off", language: null };
+  const send = (
+    id: string,
+    audioLanguage: string,
+    at = 30,
+    subtitles = { ja, en },
+  ) =>
+    sync.run(id, 100, {
+      since: 0,
+      deviceTime: 50,
+      changes: [
+        {
+          type: "seriesTrackPref",
+          itemId: entry.itemId,
+          seriesKey: entry.series!.key,
+          at,
+          choice: { audioLanguage, subtitles },
+        },
+      ],
+    });
+  const first = await send("a", "ja");
+  assert.equal(first.seriesTrackPrefs[0]!.at, 80);
+  assert.equal((await send("a", "ja", 30, { en, ja })).cursor, first.cursor);
+  assert.equal((await send("z", "ko", 29)).cursor, first.cursor);
+  const next = await send("b", "en");
+  assert.equal(next.seriesTrackPrefs[0]!.choice.audioLanguage, "en");
+  assert.equal((await send("a", "ja")).cursor, next.cursor);
+  assert.equal(
+    (await send("b", "ja")).seriesTrackPrefs[0]!.choice.audioLanguage,
+    "ja",
+  );
 });
 
 // Plain text fixtures with synthetic cached probes. A request that tried to
