@@ -476,6 +476,24 @@ void main() {
         expect((engine.playing, (await engine.currentPosition()).inMilliseconds), (false, 0));
         await engine.play();
         await engine.positionStream.firstWhere((p) => p > Duration.zero).timeout(const Duration(seconds: 5));
+
+        // Files that replace each other at any moment of the steps.
+        for (var i = 0; i < 12; i++) {
+          await engine.open(
+            Uri.http('127.0.0.1:${server.port}', '/$i'),
+            fileName: 'a.ts',
+            play: false,
+            start: Duration(seconds: 200 + 10 * i),
+          );
+          await engine.play();
+          await Future<void>.delayed(Duration(milliseconds: 25 * i));
+        }
+        // The last one can have arrived already.
+        if (engine.position == Duration.zero) await engine.positionStream.first.timeout(const Duration(seconds: 10));
+        expect(engine.position.inMilliseconds, inInclusiveRange(309900, 312000));
+        expect(engine.playing, isTrue);
+        expect(await engine.getProperty('hr-seek-demuxer-offset'), startsWith('3'));
+        expect(double.parse(await engine.getProperty('demuxer-readahead-secs')), greaterThan(0));
         await engine.dispose();
         await server.close(force: true);
       });

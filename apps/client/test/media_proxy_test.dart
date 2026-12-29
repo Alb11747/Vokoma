@@ -113,7 +113,7 @@ void main() {
       server
         ..content = Uint8List.fromList(List.generate(size, (i) => i * 7 % 251))
         ..etag = '"one"';
-      keeping = await MediaProxy.start(api, keepEndsOf: size, startsLater: true);
+      keeping = await MediaProxy.start(api, keepEndsOf: (fileId: 'f1', size: size), startsLater: true);
     });
     tearDown(() => keeping.close());
 
@@ -160,6 +160,20 @@ void main() {
       expect(keeping.broken, isFalse);
     });
 
+    test('another file with the same size and ETag never gets the bytes of this one', () async {
+      final other = server.otherContent = Uint8List.fromList(List.generate(size, (i) => i * 5 % 251));
+      Future<List<int>> readOther(int start, int end) async =>
+          bytesOf(await get(keeping.uriFor('f2'), headers: {...keeping.playerHeaders, 'range': 'bytes=$start-$end'}));
+      // Both orders: the other file must not fill what is kept either.
+      expect(await readOther(0, 999), other.sublist(0, 1000));
+      await peek(100000);
+      await bytesOf(await read(size - 940));
+      expect(await readOther(0, 999), other.sublist(0, 1000));
+      expect(await readOther(size - 940, size - 1), other.sublist(size - 940));
+      expect(await bytesOf(await read(0, 999)), server.content.sublist(0, 1000));
+      expect(await bytesOf(await read(size - 940)), server.content.sublist(size - 940));
+    });
+
     test('nothing is asked for before the player asks', () async {
       await Future<void>.delayed(const Duration(milliseconds: 100));
       expect(asked(), isEmpty);
@@ -188,7 +202,7 @@ void main() {
       ]) {
         change();
         server.requests.clear();
-        final proxy = await MediaProxy.start(api, keepEndsOf: size);
+        final proxy = await MediaProxy.start(api, keepEndsOf: (fileId: 'f1', size: size));
         Future<List<int>> read(int start) async =>
             bytesOf(await get(proxy.uriFor('f1'), headers: {...proxy.playerHeaders, 'range': 'bytes=$start-'}));
         await read(0);

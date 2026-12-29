@@ -46,22 +46,19 @@ class MediaProxy {
   bool get broken => _broken;
   bool _broken = false;
 
-  /// [keepEndsOf] is the size of the file if its beginning and its end should be
+  /// [keepEndsOf] is the file, with its size, if its beginning and its end should be
   /// kept in memory: the player reads both, and the beginning twice, before it
   /// can show a `.ts` file. The end is then loaded along with the beginning.
   /// [startsLater] is whether the player goes to another place right away.
-  static Future<MediaProxy> start(Api api, {int? keepEndsOf, bool startsLater = false}) async {
+  static Future<MediaProxy> start(Api api, {({String fileId, int size})? keepEndsOf, bool startsLater = false}) async {
     final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
     final random = Random.secure();
     final secret = base64Url.encode(List.generate(32, (_) => random.nextInt(256)));
     final client = HttpClient()..autoUncompress = false;
-    final proxy = MediaProxy._(
-      api,
-      server,
-      secret,
-      client,
-      keepEndsOf == null || keepEndsOf <= _FileEnds.tailBytes ? null : _FileEnds(keepEndsOf, startsLater: startsLater),
-    );
+    final proxy = MediaProxy._(api, server, secret, client, switch (keepEndsOf) {
+      (:final fileId, :final size) when size > _FileEnds.tailBytes => _FileEnds(fileId, size, startsLater: startsLater),
+      _ => null,
+    });
     server.listen(proxy._handle);
     return proxy;
   }
@@ -106,7 +103,9 @@ class MediaProxy {
   Future<void> _forward(HttpRequest request, String fileId) async {
     final target = _api.contentUri(fileId);
     final number = ++_requests;
-    final ends = request.method == 'GET' && request.headers.value('if-range') == null ? _ends : null;
+    final ends = request.method == 'GET' && request.headers.value('if-range') == null && fileId == _ends?.fileId
+        ? _ends
+        : null;
     final range = ends?.range(request.headers.value('range'));
     if (ends != null && range != null) {
       ends.tail ??= _loadTail(ends, target);
@@ -273,7 +272,7 @@ class MediaProxy {
 /// The beginning and the end of one version of a file. Everything here comes
 /// from answers with the same strong ETag and the size that was announced.
 class _FileEnds {
-  _FileEnds(this.size, {required this.startsLater});
+  _FileEnds(this.fileId, this.size, {required this.startsLater});
 
   /// FFmpeg reads the last 250000 bytes for the duration.
   static const tailBytes = 256 * 1024;
@@ -281,6 +280,8 @@ class _FileEnds {
   /// It needed a third of this to find the tracks.
   static const headBytes = 1024 * 1024;
 
+  /// Nothing is kept of any other file, whatever its ETag says.
+  final String fileId;
   final int size;
   final bool startsLater;
   int get tailStart => size - tailBytes;

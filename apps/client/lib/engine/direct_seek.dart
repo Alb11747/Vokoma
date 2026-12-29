@@ -64,6 +64,52 @@ class DirectSeek {
   }
 }
 
+/// Whether an exact seek to [target] ended there: on the first picture that is
+/// not before it. While mpv is [playing], it has gone on by the time it is asked.
+bool isExact(Duration at, Duration target, {bool playing = false}) {
+  final off = at - target;
+  return off >= const Duration(milliseconds: -150) && off <= Duration(milliseconds: playing ? 1000 : 150);
+}
+
+/// Seeks to [target] in a file of [length] with [jump], and for an [exact] seek
+/// on to the picture with [seekInCache] once [untilCached] says that it is
+/// there. If anything does not work out, [ordinary] follows. Once [replaced]
+/// says that another file was opened, nothing more is sent to mpv.
+Future<bool> runDirectSeek({
+  required Duration target,
+  required Duration? length,
+  required bool exact,
+  required Future<bool> Function(double percent) jump,
+  required Future<Duration> Function() position,
+  required Future<bool> Function() untilCached,
+  required Future<bool> Function() seekInCache,
+  required Future<bool> Function() ordinary,
+  required bool Function() replaced,
+}) async {
+  if (replaced()) return false;
+  if (length == null || target >= length) return ordinary();
+  final plan = DirectSeek(target, length, exact: exact);
+  var near = false;
+  for (var i = 0; i < DirectSeek.maxJumps && !near; i++) {
+    final shown = await jump(plan.percent);
+    if (replaced()) return false;
+    if (!shown) break;
+    near = plan.landed(await position());
+    if (replaced()) return false;
+  }
+  if (near && !exact) return true;
+  if (near) {
+    final cached = await untilCached();
+    if (replaced()) return false;
+    if (cached) {
+      final done = await seekInCache();
+      if (replaced()) return false;
+      if (done) return true;
+    }
+  }
+  return ordinary();
+}
+
 /// Whether mpv can seek to [target] without reading from the file, by its
 /// `demuxer-cache-state` property.
 bool isCached(String cacheState, Duration target) {

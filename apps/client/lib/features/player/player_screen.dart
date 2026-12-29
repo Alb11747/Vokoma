@@ -380,7 +380,9 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
       if (uri == null) {
         final proxy = await MediaProxy.start(
           widget.api,
-          keepEndsOf: MpvEngine.seeksDirectly(widget.file.name) ? widget.file.sizeBytes : null,
+          keepEndsOf: MpvEngine.seeksDirectly(widget.file.name)
+              ? (fileId: widget.file.fileId, size: widget.file.sizeBytes)
+              : null,
           startsLater: position > Duration.zero,
         );
         if (outdated()) return unawaited(proxy.close());
