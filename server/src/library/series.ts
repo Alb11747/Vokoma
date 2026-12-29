@@ -102,6 +102,17 @@ export function parseSeries(
   const explicit = numbered.exec(file);
   const bonus = specialPattern.exec(file);
   const separated = kind === "movie" ? null : delimited.exec(file);
+  const first = !separated && kind !== "movie" ? leading.exec(file) : null;
+  // In a season folder, "03 - The Ending" has a series title already.
+  // Preserve numeric titles before explicit episode or special numbers.
+  const episodeTitle =
+    first &&
+    season !== undefined &&
+    fallback &&
+    fallback !== first[1] &&
+    !explicit &&
+    !bonus?.[2] &&
+    isEpisode(first[1]!);
   const marker = Math.min(
     explicit?.index ?? Infinity,
     bonus?.index ?? Infinity,
@@ -109,7 +120,7 @@ export function parseSeries(
   if (separated && separated.index < marker && isEpisode(separated[1]!)) {
     episode = Number(separated[1]);
     title = titleBefore(file, separated.index);
-  } else if (bonus && bonus.index === marker) {
+  } else if (bonus && bonus.index === marker && !episodeTitle) {
     special = specialNames[bonus[1]!.toLowerCase()];
     title = titleBefore(file, bonus.index);
     if (bonus[2]) episode = Number(bonus[2]);
@@ -117,12 +128,9 @@ export function parseSeries(
     if (explicit[1] || explicit[2]) season = Number(explicit[1] ?? explicit[2]);
     episode = Number(explicit[3]);
     title = titleBefore(file, explicit.index);
-  } else if (!separated && kind !== "movie") {
-    const match = leading.exec(file);
-    if (match && isEpisode(match[1]!)) {
-      episode = Number(match[1]);
-      title = titleBefore(file, match.index);
-    }
+  } else if (first && isEpisode(first[1]!)) {
+    episode = Number(first[1]);
+    title = "";
   }
   const titleSeason = seasonEnd.exec(title);
   if (titleSeason) {

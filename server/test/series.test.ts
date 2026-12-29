@@ -85,12 +85,18 @@ test("series keeps numeric titles, years and technical tags out of episode numbe
 });
 
 test("series ignores special markers in an episode title", () => {
-  assert.deepEqual(anime("Sky/S01/Sky - 03 - The Ending.mkv"), {
-    key: anime("Sky/S01/01.mkv")!.key,
-    title: "Sky",
-    season: 1,
-    episode: 3,
-  });
+  for (const name of ["Sky - 03 - The Ending", "03 - The Ending"]) {
+    assert.deepEqual(anime(`Sky/S01/${name}.mkv`), {
+      key: anime("Sky/S01/01.mkv")!.key,
+      title: "Sky",
+      season: 1,
+      episode: 3,
+    });
+  }
+  const numeric = anime("86/S01/86 - 03.mkv")!;
+  assert.equal(numeric.title, "86");
+  assert.deepEqual(anime("86/S01/86 - S01E03.mkv"), numeric);
+  assert.equal(anime("86/S01/86 - OVA 1.mkv")?.special, "ova");
 });
 
 test("series identifies extras and specials without inventing season or episode numbers", () => {
