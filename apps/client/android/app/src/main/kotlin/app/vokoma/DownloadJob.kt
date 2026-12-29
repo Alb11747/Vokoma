@@ -5,6 +5,7 @@ import android.app.NotificationManager
 import android.app.job.JobParameters
 import android.app.job.JobService
 import android.net.ConnectivityManager
+import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.Build
@@ -14,6 +15,7 @@ import org.json.JSONObject
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
+import java.util.concurrent.ConcurrentHashMap
 
 // The one test for both downloads and streaming (PlayerHost.kt).
 fun allowed(wifiOnly: Boolean, caps: NetworkCapabilities) =
@@ -35,12 +37,16 @@ class CopyCheck : JobService() {
 // JobScheduler owns the wake lock, network constraint and rescheduling on
 // preemption. No Activity, Flutter engine or foreground-service launch needed.
 class DownloadJob : JobService() {
-    @Volatile private var running: JobParameters? = null
+    // JobScheduler may start both policies together. The shared worker still
+    // serializes transfers, but stopping one job must not revoke the other.
+    private val running = ConcurrentHashMap<Int, JobParameters>()
+    private fun automatic(params: JobParameters) = params.jobId == Downloads.AUTOMATIC_JOB
     private val notifications by lazy { getSystemService(NotificationManager::class.java) }
     private val connectivity by lazy { getSystemService(ConnectivityManager::class.java) }
 
     override fun onStartJob(params: JobParameters): Boolean {
-        running = params
+        val automatic = automatic(params)
+        running[params.jobId] = params
         Downloads.worker.execute {
             var retry = false
             var signedOut = false
@@ -59,13 +65,16 @@ class DownloadJob : JobService() {
                 val asked = mutableSetOf<JSONObject>()
                 val deferred = mutableSetOf<JSONObject>()
                 val askedForPreviews = mutableSetOf<JSONObject>()
-                while (running === params) {
+                while (running[params.jobId] === params) {
+                    // Yield between files if a manual job is waiting on our
+                    // single worker. JobScheduler will resume the remaining work.
+                    if (automatic && running.containsKey(Downloads.JOB)) throw Stopped()
                     // Ask once in each run; CopyCheck starts the next one.
-                    copies.talk(queue, asked, Downloads) { guard(params, queue, it) }
+                    copies.talk(queue, asked, Downloads, automatic) { guard(params, queue, it) }
                     // First, so the server can make them during a long transfer.
-                    previews.talk(queue, askedForPreviews, Downloads) { guard(params, queue, it) }
+                    previews.talk(queue, askedForPreviews, Downloads, automatic) { guard(params, queue, it) }
                     val row = synchronized(Downloads) {
-                        if (!Downloads.isCurrent(queue)) null else queue.claim(deferred)
+                        if (!Downloads.isCurrent(queue)) null else queue.claim(deferred, automatic)
                     } ?: break
                     try {
                         download(params, queue, row, server, device)
@@ -120,10 +129,9 @@ class DownloadJob : JobService() {
                 retry = true
             } finally {
                 synchronized(Downloads) {
-                    if (running === params) {
-                        running = null
-                        notifications.cancel(42)
-                        jobFinished(params, !signedOut && (retry || Downloads.pending()))
+                    if (running.remove(params.jobId, params)) {
+                        notifications.cancel(params.jobId)
+                        jobFinished(params, !signedOut && (retry || Downloads.pending(automatic)))
                         Downloads.planCheck(this, signedOut)
                     }
                 }
@@ -133,30 +141,32 @@ class DownloadJob : JobService() {
     }
 
     override fun onStopJob(params: JobParameters): Boolean {
-        running = null
-        notifications.cancel(42)
+        // Android can deliver a fresh JobParameters instance for this stop.
+        running.remove(params.jobId)
+        notifications.cancel(params.jobId)
         return true
     }
 
     private fun network(params: JobParameters) =
         if (Build.VERSION.SDK_INT >= 28) params.network else connectivity.activeNetwork
 
-    private fun eligible(params: JobParameters, queue: DownloadQueue): Boolean {
-        val caps = connectivity.getNetworkCapabilities(network(params)) ?: return false
+    private fun eligible(params: JobParameters, queue: DownloadQueue, net: Network): Boolean {
+        val caps = connectivity.getNetworkCapabilities(net) ?: return false
         // Older schedulers only express ANY/UNMETERED. Check the
         // selected network again, including VPN transport changes.
         if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) return false
-        return allowed(queue.wifi, caps)
+        return allowed(queue.wifiOnly(automatic(params)), caps)
     }
 
     private fun guard(params: JobParameters, queue: DownloadQueue, action: () -> Unit) = synchronized(Downloads) {
-        if (running !== params || !Downloads.isCurrent(queue)) throw Stopped()
+        if (running[params.jobId] !== params || !Downloads.isCurrent(queue)) throw Stopped()
         action()
     }
 
     private fun connect(params: JobParameters, queue: DownloadQueue, url: URL): HttpURLConnection {
-        guard(params, queue) { if (!eligible(params, queue)) throw Stopped() }
-        return (network(params) ?: throw Stopped()).openConnection(url) as HttpURLConnection
+        val net = network(params) ?: throw Stopped()
+        guard(params, queue) { if (!eligible(params, queue, net)) throw Stopped() }
+        return net.openConnection(url) as HttpURLConnection
     }
 
     private fun download(params: JobParameters, queue: DownloadQueue, row: JSONObject, server: String, device: String) {
@@ -167,7 +177,7 @@ class DownloadJob : JobService() {
             else "files/" + Uri.encode(row.getString("id"))
         val url = URL(server.trimEnd('/') + "/api/$source/content")
         transfer(params, queue, url, size, dest, device, { queue.active === row }) { bytes ->
-            notifyProgress((bytes * 100 / size).toInt())
+            notifyProgress(params.jobId, (bytes * 100 / size).toInt())
         }
     }
 
@@ -178,36 +188,46 @@ class DownloadJob : JobService() {
     ) {
         val net = network(params) ?: throw Stopped()
         fun guard(action: () -> Unit) = synchronized(Downloads) {
-            if (running !== params || !Downloads.isCurrent(queue) || !wanted()) throw Stopped()
+            if (running[params.jobId] !== params || !Downloads.isCurrent(queue) || !wanted()) throw Stopped()
             action()
         }
         // Bind even DNS and refresh to this network. A default-network
         // handover must never reopen a Wi-Fi transfer on mobile data.
         fun checkNetwork() = guard {
-            if (net != network(params) || !eligible(params, queue)) throw Stopped()
+            if (net != network(params) || !eligible(params, queue, net)) throw Stopped()
         }
         val connect: Connect = {
             checkNetwork()
             net.openConnection(it) as HttpURLConnection
         }
+        // Recheck automatic transfers before each read and checkpoint, including
+        // preview images. A VPN can become metered without changing network id.
+        fun checkpoint(action: () -> Unit) = guard {
+            if (automatic(params) && (net != network(params) || !eligible(params, queue, net))) throw Stopped()
+            action()
+        }
         var last = 0L
-        Transfer(url, size, dest, connect, { Session.token(this, device, it, connect) }, ::guard) { bytes ->
+        Transfer(url, size, dest, connect, { Session.token(this, device, it, connect) }, ::checkpoint) { bytes ->
             val now = SystemClock.elapsedRealtime()
             if (now - last >= 1000) {
                 checkNetwork()
+                // A long automatic transfer may outlive the manual job's
+                // scheduler slot. Yield with its resumable partial intact.
+                if (automatic(params) && running.containsKey(Downloads.JOB) &&
+                    synchronized(Downloads) { queue.next() != null }) throw Stopped()
                 last = now
                 progress(bytes)
             }
         }.run()
     }
 
-    private fun notifyProgress(percent: Int) {
+    private fun notifyProgress(id: Int, percent: Int) {
         if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) !=
             android.content.pm.PackageManager.PERMISSION_GRANTED) return
         if (Build.VERSION.SDK_INT >= 26) {
             notifications.createNotificationChannel(NotificationChannel("offline", "Downloads", NotificationManager.IMPORTANCE_LOW))
         }
-        notifications.notify(42, NotificationCompat.Builder(this, "offline")
+        notifications.notify(id, NotificationCompat.Builder(this, "offline")
             .setSmallIcon(android.R.drawable.stat_sys_download).setContentTitle("Downloading for offline playback")
             .setProgress(100, percent, false).setOnlyAlertOnce(true).setOngoing(true).build())
     }
