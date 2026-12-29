@@ -244,17 +244,29 @@ class DownloadQueue(
             "count" -> data.put("count", args.getInt("value").coerceIn(1, 100))
             "folders" -> data.put("folders", args.getJSONObject("value"))
             "enqueue" -> {
-                // Also the choice for automatic downloads from now on.
-                if (args.has("smaller")) data.put("smaller", args.getBoolean("smaller"))
+                val automatic = args.opt("automatic") == true
+                if (!automatic && args.has("smaller")) data.put("smaller", args.getBoolean("smaller"))
+                // A manual choice can race a scoped batch. Only use originals
+                // when both selection and the current preference allow them.
+                val smaller = data.optBoolean("smaller", true) || (automatic && args.opt("smaller") != false)
                 val dir = location ?: throw DownloadError("Insert SD card or select internal storage")
                 val files = args.getJSONArray("files")
                 val ids = rows.map { it.getString("id") }.toMutableSet()
+                // Check the whole batch before changing the in-memory queue.
+                if (automatic && smaller) {
+                    for (i in 0 until files.length()) {
+                        val row = files.getJSONObject(i)
+                        if (row.getString("id") !in ids && row.optString("kind") == "stream" && row.optLong("copySize") <= 0) {
+                            throw DownloadError("Cannot queue automatic streams without a smaller copy estimate.")
+                        }
+                    }
+                }
                 var remaining = budget - reserved
                 for (i in 0 until files.length()) {
                     val row = files.getJSONObject(i)
                     if (!ids.add(row.getString("id"))) continue
                     // Only what the server says it can make has an estimated size.
-                    if (data.optBoolean("smaller", true) && !row.isNull("copySize")) {
+                    if (smaller && !row.isNull("copySize")) {
                         row.put("copy", true).put("original", row.getLong("size")).put("size", row.getLong("copySize"))
                     }
                     val size = row.getLong("size")
@@ -263,7 +275,7 @@ class DownloadQueue(
                         continue
                     }
                     remaining -= size
-                    row.put("automatic", args.opt("automatic") == true)
+                    row.put("automatic", automatic)
                     items.put(row.put("filename", "${UUID.randomUUID()}.${extension(row)}")
                         .put("directory", dir.path).put("sd", data.optBoolean("sd")).put("status", "queued"))
                 }
