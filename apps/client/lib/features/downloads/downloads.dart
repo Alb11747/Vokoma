@@ -232,7 +232,8 @@ class Downloads extends ChangeNotifier {
   }
 }
 
-/// Opens [file] where the user left it, on whatever device that was.
+/// Opens [file] at [start], or without one where the user left it, on whatever
+/// device that was.
 Future<void> playFile(
   BuildContext context,
   Api api,
@@ -243,6 +244,7 @@ Future<void> playFile(
   List<Json>? listing,
   bool requireLocal = false,
   bool play = true,
+  Duration? start,
   VoidCallback? onDownloads,
 }) async {
   final updates = UpdateService.instance;
@@ -293,7 +295,7 @@ Future<void> playFile(
           itemId: itemId,
           place: place,
           // Sync can finish between pushing this route and building the player.
-          start: store.item(itemId)?.resumeAt ?? Duration.zero,
+          start: start ?? store.item(itemId)?.resumeAt ?? Duration.zero,
           play: play,
           localFile: local,
           savedPreviews: saved?['previews'],

@@ -437,6 +437,65 @@ void main() {
     await leave(tester);
   });
 
+  Future<void> openBookmark(WidgetTester tester, String folder, String name) async {
+    for (final text in ['Bookmarks', folder, name]) {
+      await tester.tap(find.text(text));
+      await tester.pumpAndSettle();
+    }
+  }
+
+  testWidgets('a bookmark opens its saved copy there, and Continue still goes on where the user left', (tester) async {
+    // The server has no file any more; the item leads to the copy.
+    answers['/api/sync'] = () => answer([fromServer('i1', gone: true), fromServer('i2')]);
+    downloads = [download('i1')];
+    store.addBookmark('i1', positionMs: 754000, name: 'the fight');
+    await start(tester, open: false);
+    await openBookmark(tester, 'Anime', 'the fight');
+    expect(engines.single.uri, Uri.file('/videos/Episode i1.mkv'));
+    expect(engines.single.calls.first, 'open Episode i1.mkv 754');
+    expect(engines.single.playing, isTrue);
+
+    final navigator = tester.state<NavigatorState>(find.byType(Navigator))..pop();
+    await tester.pumpAndSettle();
+    expect(find.text('the fight'), findsOneWidget, reason: 'Back leads to the bookmarks');
+    navigator.popUntil((route) => route.isFirst);
+    await tester.pumpAndSettle();
+    final left = store.item('i1')!.resumeAt.inSeconds;
+    await tester.tap(find.text('Episode i1'));
+    await tester.pumpAndSettle();
+    expect(engines.last.calls.first, 'open Episode i1.mkv $left');
+    await leave(tester);
+  });
+
+  testWidgets('a bookmark at the start of a video does not resume it', (tester) async {
+    watched('i1');
+    downloads = [download('i1')];
+    store.addBookmark('i1', positionMs: 0, name: 'the start');
+    await start(tester, open: false);
+    await openBookmark(tester, 'Anime', 'the start');
+    expect(engines.single.calls.first, 'open Episode i1.mkv 0');
+    await leave(tester);
+  });
+
+  testWidgets('a bookmark whose video is gone or unknown says so and opens nothing', (tester) async {
+    answers['/api/sync'] = () => answer([fromServer('i1', gone: true)]);
+    // Another video, which must not be opened in its place.
+    downloads = [download('i2')];
+    store
+      ..addBookmark('i1', positionMs: 1000, name: 'gone')
+      ..addBookmark('i3', positionMs: 1000, name: 'unknown');
+    await start(tester, open: false);
+    await openBookmark(tester, 'Anime', 'gone');
+    expect(find.textContaining('This video is no longer on the server'), findsOneWidget);
+    tester.state<NavigatorState>(find.byType(Navigator)).popUntil((route) => route.isFirst);
+    await tester.pumpAndSettle(const Duration(seconds: 5));
+    await openBookmark(tester, 'Unknown videos', 'unknown');
+    expect(find.textContaining('This video is not known on this device yet'), findsOneWidget);
+    expect(player, findsNothing);
+    expect(engines, isEmpty);
+    await leave(tester);
+  });
+
   testWidgets('a download of an older version plays, keeps its place and gets its item later', (tester) async {
     downloads = [download('i1', old: true)];
     folders = {
@@ -559,6 +618,28 @@ void main() {
       await io(tester);
       expect(engine.calls.where((c) => c.startsWith('open')), hasLength(2));
       expect(engine.calls.lastWhere((c) => c.startsWith('open')), 'open Episode i1.mkv 300');
+      await leave(tester);
+      await io(tester);
+    });
+
+    testWidgets('a bookmark starts at its time, also after the question about mobile data', (tester) async {
+      watched('i1');
+      store.addBookmark('i1', positionMs: 754000, name: 'the fight');
+      await start(tester, open: false);
+      await tester.tap(find.text('Bookmarks'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Anime'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('the fight'));
+      await io(tester);
+      final engine = engines.single;
+      expect(engine.calls.firstWhere((c) => c.startsWith('open')), 'open Episode i1.mkv 754');
+      (tester.state(player) as PlayerHostEvents).onNetwork(false);
+      await tester.pump();
+      expect(find.text('Stream on mobile data?'), findsOneWidget);
+      await tester.tap(find.text('Stream this time'));
+      await io(tester);
+      expect(engine.calls.lastWhere((c) => c.startsWith('open')), 'open Episode i1.mkv 754');
       await leave(tester);
       await io(tester);
     });

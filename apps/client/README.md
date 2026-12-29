@@ -35,7 +35,7 @@ debug key; do not distribute it. Release builds use the existing CI keystore sec
 lib/api/          Server API client, token storage, and the loopback media proxy
 lib/engine/       PlayerEngine and MpvEngine — the only code that touches mpv/media_kit
 lib/sync/         Watch state: the local database, merging, and the exchange with the server
-lib/features/     login, browser (with the start screen), downloads, benchmark, player (touch interface in player/touch)
+lib/features/     login, browser (with the start screen), bookmarks (of all videos), downloads, benchmark, player (touch interface in player/touch)
 lib/platform/     Calls into the native runners (Windows fullscreen, PlayerHost.kt on Android)
 windows/          Runner; libmpv.cmake pins the bundled libmpv
 test/             Unit tests, with a fake server in test/fake_server.dart
@@ -83,6 +83,8 @@ seeks and back steps land on the right frame; see `hrSeekDemuxerOffsetFor` in
 **Recorded chat.** On Android, stream recordings use the same network permission as previews. Chat appears below the video in portrait and starts hidden in landscape. The button remembers each choice separately. The heatmap uses five-second counts even with the panel closed. While the panel follows playback it requests one minute at a time, keeps two minutes and updates at most four times per second during playback. Scrolling up freezes the list and stops prefetch until “Back to now” or a seek. Images use the authenticated server route. There is no offline chat.
 
 **Bookmarks.** `PlayerBookmarks` holds the bookmarks of the open video and follows `WatchStore`. `B` or Add takes the place at that moment and asks for a name and a subfolder; nothing is stored before Save. When the player has to close the editor because the network was lost or became metered, it opens it again with the same text once the video goes on. The panel lists only the open video. The small triangles below the seek bar are the same bookmarks.
+
+`BookmarksScreen` lists the bookmarks of all videos, opened from the start screen: the folders Anime and Streams, then the user's subfolders. A bookmark whose video this device does not know yet is under "Unknown videos" until a sync brings it. Opening one goes through `playFile` like everything else, with the bookmark as the start instead of the place the user left. Bookmarks are changed only in the player.
 
 **Preview images.** `Previews` asks the server for the images and the loudness when a file is opened, and every 20 s while the server is still making them. While the finger moves, it loads the sheet under it, one at a time, and keeps the last six. Until it is there, the last picture of this drag stays, dimmed, or an empty box is shown. Each drag also asks again if the server had no images yet. Whatever goes wrong, the seek bar shows only the time, as with an older server. A download brings the images along as `<video>.jpgs`, and the server's answer in its queue entry.
 
