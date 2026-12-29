@@ -201,11 +201,23 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
 
   int _latestPositionAt = -1;
   Duration? _continueAt;
+  SyncedPosition? _deferredPosition;
 
   void _onPosition(SyncedPosition position) {
     final store = widget.sync.store;
     if (position.itemId != store.resolve(widget.itemId) || position.at <= _latestPositionAt) return;
     _latestPositionAt = position.at;
+    // Wait for the actual resume position before comparing distances. A
+    // subsequent sync replaces this candidate, even if it is our own write.
+    if (!_opened || _pending != null) {
+      _deferredPosition = position;
+      return;
+    }
+    _considerPosition(position);
+  }
+
+  void _considerPosition(SyncedPosition position) {
+    final store = widget.sync.store;
     final target = Duration(milliseconds: position.ms);
     // A newer unsent seek on this device still wins over the sync page.
     final offer =
@@ -213,7 +225,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
         position.deviceId != widget.api.deviceId &&
         !_engine.playing &&
         _blocked == null &&
-        _pending == null &&
+        position.itemId == store.resolve(widget.itemId) &&
         _controller.seekTarget.value == null &&
         (target - _controller.position).abs() >= const Duration(seconds: 10) &&
         store.item(position.itemId)?.position?.at == position.at;
@@ -221,6 +233,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
   }
 
   void _dismissContinue() {
+    _deferredPosition = null;
     if (_continueAt != null) setState(() => _continueAt = null);
   }
 
@@ -374,7 +387,13 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
       final resume = _pending!.play && _visible;
       _pending = null;
       _recorder.start();
-      if (resume) await _engine.play();
+      final positionFromSync = _deferredPosition;
+      _deferredPosition = null;
+      if (resume) {
+        await _engine.play();
+      } else if (positionFromSync != null) {
+        _considerPosition(positionFromSync);
+      }
     } catch (error) {
       debugPrint('Could not open the file: $error');
       if (!outdated()) _showError('Could not open this video.');
