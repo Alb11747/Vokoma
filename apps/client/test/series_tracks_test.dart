@@ -368,4 +368,34 @@ void main() {
     expect(read(), 'en');
     expect(store.unsent().changes.single['itemId'], 'second');
   });
+
+  test('a rejected split stays item-local while the unaffected edition edits one field', () {
+    receive(page(1, items: [evidence('other', key)]));
+    save('ja');
+    receive(
+      page(2, items: [evidence('i', key)])
+        ..['ignored'] = [
+          {'index': 0, 'reason': 'invalid'},
+        ],
+      store.unsent().ids,
+    );
+    WatchStore.closeAll();
+    open();
+    expect(read(), 'ja');
+    expect(store.hasUnsent, isFalse);
+    expect(store.tracks('r', 'one', itemId: 'other').audioLanguage, isNull);
+    store.editTracks(place, 'other', (tracks) => tracks.subtitles['en'] = SubtitleChoice.off);
+    store.editTracks(place, 'i', (tracks) => tracks.subtitles['ja'] = SubtitleChoice.off);
+    final unaffected = store.unsent();
+    expect(unaffected.changes.single['seriesKey'], key);
+    expect(unaffected.changes.single['choice'], (TrackPreference()..subtitles['en'] = SubtitleChoice.off).toJson());
+    expect(read(), 'ja');
+    expect(receive(page(3, items: [evidence('i', newKey)])), isTrue);
+    final split = store.unsent().changes;
+    expect(split, hasLength(2));
+    expect(split.first, unaffected.changes.single);
+    expect(split.last['itemId'], 'i');
+    expect(split.last['seriesKey'], newKey);
+    expect(split.last['choice'], (choice('ja')..subtitles['ja'] = SubtitleChoice.off).toJson());
+  });
 }

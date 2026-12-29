@@ -132,6 +132,8 @@ CREATE TABLE IF NOT EXISTS series_change(
   at INTEGER NOT NULL, choice TEXT NOT NULL, acknowledged INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS series_change_item ON series_change(item_id);
+UPDATE series_change SET series_key='item:'||item_id||':'||series_key
+  WHERE acknowledged=2 AND series_key NOT LIKE 'item:%';
 ''';
 
   // Never overwrite a confirmed value with a local edit. A losing write
@@ -422,7 +424,8 @@ SELECT * FROM described_item WHERE id IN (
       id,
       key,
     ]).firstOrNull;
-    if (old == null) return false;
+    // Replaying the rejected descriptor is not new evidence.
+    if (old == null || old['series_key'] == 'item:$id:$key') return false;
     _db.execute('DELETE FROM series_change WHERE id=?', [old['id']]);
     // Two old keys may converge. Keep the most recent user choice.
     final existing = _db.select('SELECT id,at FROM series_change WHERE series_key=?', [key]).firstOrNull;
@@ -443,7 +446,13 @@ SELECT * FROM described_item WHERE id IN (
   static final _validKey = RegExp(r'^[A-Za-z0-9_-]{43}$');
 
   String? _seriesKey(String? itemId) {
-    final key = itemId == null ? null : seriesOf(itemId)?.key;
+    if (itemId == null) return null;
+    final id = resolve(itemId);
+    // A rejected membership belongs only to this item. Its local key is
+    // outside the server alphabet and cannot mask another edition's choice.
+    final deferred = _db.select('SELECT series_key FROM series_change WHERE item_id=? AND acknowledged=2', [id]);
+    if (deferred.isNotEmpty) return deferred.first['series_key'] as String;
+    final key = seriesOf(id)?.key;
     return key != null && _validKey.hasMatch(key) ? key : null;
   }
 
@@ -584,11 +593,12 @@ UNION ALL SELECT choice FROM series_pref WHERE series_key=? LIMIT 1
 
   void saveTracks(String rootId, String folder, TrackPreference choice, {String? itemId}) => _transaction(() {
     if (_seriesKey(itemId) case final key?) {
-      _db.execute('INSERT OR REPLACE INTO series_change(series_key,item_id,at,choice) VALUES(?,?,?,?)', [
+      _db.execute('INSERT OR REPLACE INTO series_change(series_key,item_id,at,choice,acknowledged) VALUES(?,?,?,?,?)', [
         key,
         resolve(itemId!),
         now(),
         jsonEncode(choice),
+        key.startsWith('item:') ? 2 : 0,
       ]);
       return;
     }
@@ -732,7 +742,7 @@ SELECT v.*,i.* FROM visible v LEFT JOIN described_item i ON i.id=v.item_id
       yield* _db.select(
         '''SELECT -id AS id,'seriesTrackPref' AS type,item_id,at,
         json_object('seriesKey',series_key,'choice',json(choice)) AS body
-        FROM series_change WHERE acknowledged=0 ORDER BY id LIMIT ?''',
+        FROM series_change WHERE acknowledged=0 ORDER BY series_change.id LIMIT ?''',
         [limit],
       );
     }
@@ -790,10 +800,16 @@ SELECT v.*,i.* FROM visible v LEFT JOIN described_item i ON i.id=v.item_id
         final ignored = {for (final entry in answer['ignored'] as List? ?? const []) entry['index'] as int};
         for (final (index, id) in sent.indexed) {
           if (id < 0) {
-            // 0 queued, 1 accepted pending final page, 2 rejected. Keep a
-            // rejected overlay until fresh evidence changes its key or the user edits it.
+            // 0 queued, 1 accepted pending final page, 2 deferred by item.
             if (seriesPrefs != null) {
-              _db.execute('UPDATE series_change SET acknowledged=? WHERE id=?', [ignored.contains(index) ? 2 : 1, -id]);
+              if (ignored.contains(index)) {
+                _db.execute(
+                  "UPDATE series_change SET acknowledged=2,series_key='item:'||item_id||':'||series_key WHERE id=? AND acknowledged=0",
+                  [-id],
+                );
+              } else {
+                _db.execute('UPDATE series_change SET acknowledged=1 WHERE id=?', [-id]);
+              }
             }
             continue;
           }
