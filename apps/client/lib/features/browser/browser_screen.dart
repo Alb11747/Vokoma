@@ -524,12 +524,19 @@ class _BrowserScreenState extends State<BrowserScreen> {
 
   Widget _fileTile(FileEntry file, MediaPlace place, {WatchItem? watch, Json? copy, required List<Json> files}) {
     final downloads = _downloads;
+    final series = file.series;
     return ListTile(
       leading: WatchedIcon(watch, otherwise: Icons.movie_outlined),
-      title: Text(file.name),
+      title: Text(series?.title ?? file.name),
       subtitle: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
+          if (series != null) ...[
+            if (series.details case final details?)
+              Text(details, style: TextStyle(color: Theme.of(context).colorScheme.onSurface)),
+            // Versions of one episode differ only here.
+            Text(file.name),
+          ],
           Text([formatSize(file.sizeBytes), if (file.duration != null) formatDuration(file.duration!)].join(' · ')),
           if (watch != null) WatchProgress(watch),
         ],

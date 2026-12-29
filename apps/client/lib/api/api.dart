@@ -502,6 +502,7 @@ sealed class Entry {
       itemId: json['itemId'] as String?,
       duration: json['durationMs'] == null ? null : Duration(milliseconds: (json['durationMs'] as num).round()),
       smallerCopyBytes: (json['smallerCopyBytes'] as num?)?.toInt(),
+      series: json['series'] == null ? null : SeriesInfo.fromJson(json['series'] as Map<String, dynamic>),
     ),
     final type => throw FormatException('Unknown entry type: $type'),
   };
@@ -521,6 +522,7 @@ class FileEntry extends Entry {
     this.duration,
     this.itemId,
     this.smallerCopyBytes,
+    this.series,
   });
 
   final String fileId;
@@ -535,4 +537,58 @@ class FileEntry extends Entry {
   /// download. Null if it cannot, or if it is an older server. Until the server
   /// has read the file, this is only likely; [Api.smallerCopyBytes] is certain.
   final int? smallerCopyBytes;
+
+  /// What the server read from the file and folder names. Null if it found no
+  /// series, or if it is an older server.
+  final SeriesInfo? series;
+}
+
+/// The place of a file in a series, for showing it. The server also sends a
+/// `key` that identifies the series; nothing here needs it yet.
+class SeriesInfo {
+  const SeriesInfo({required this.title, this.season, this.episode, this.special});
+
+  factory SeriesInfo.fromJson(Map<String, dynamic> json) => SeriesInfo(
+    title: json['title'] as String,
+    season: (json['season'] as num?)?.toInt(),
+    episode: json['episode'] as num?,
+    special: json['special'] as String?,
+  );
+
+  final String title;
+
+  /// 0 holds the specials.
+  final int? season;
+
+  /// Can be a fraction, such as 12.5 for a recap between two episodes.
+  final num? episode;
+
+  /// `ova`, `ona`, `special`, `extra`, `opening` or `ending`; null for a
+  /// regular episode or a movie.
+  final String? special;
+
+  /// `Season 2 · Episode 3` or `Season 2 · OVA 1`. Null if only the title is
+  /// known, as for a movie.
+  String? get details {
+    final kind = switch (special) {
+      'ova' => 'OVA',
+      'ona' => 'ONA',
+      'extra' => 'Extra',
+      'opening' => 'Opening',
+      'ending' => 'Ending',
+      null when season != 0 => null,
+      // Also a kind that only a newer server knows: it is no regular episode.
+      _ => 'Special',
+    };
+    final number = switch (episode) {
+      null => null,
+      final n when n == n.truncate() => '${n.toInt()}',
+      final n => '$n',
+    };
+    final parts = [
+      if (season != null && season != 0) 'Season $season',
+      if (kind != null || number != null) [kind ?? 'Episode', ?number].join(' '),
+    ];
+    return parts.isEmpty ? null : parts.join(' · ');
+  }
 }
