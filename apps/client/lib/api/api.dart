@@ -135,6 +135,16 @@ class Api {
     return Listing.fromJson(json);
   }
 
+  Future<Map<String, dynamic>> downloadCandidates(String itemId, {int limit = 50, String? cursor}) async {
+    if (_signedOut) throw const SessionExpiredException();
+    final page = await _getJson(
+      ['items', itemId, 'download-candidates'],
+      query: {'limit': '$limit', 'cursor': ?cursor},
+    );
+    if (_signedOut) throw const SessionExpiredException();
+    return page;
+  }
+
   /// `GET /api/files/{fileId}`. The server reads the file for it and from then
   /// on uses the duration it found itself, not the one a player reports.
   Future<Map<String, dynamic>> readMetadata(String fileId) => _getJson(['files', fileId]);
