@@ -65,7 +65,9 @@ extension ScopedDownloads on Downloads {
 
   /// Reports missing estimates separately from this enqueue's native error.
   /// [eligible] lets the player withdraw a request while a page is in flight.
-  Future<({int deferred, String? error})> prefetchScope(
+  /// Null means that it was withdrawn before anything was sent to Android, so
+  /// it may be repeated. Once sent, its result is always returned.
+  Future<({int deferred, String? error})?> prefetchScope(
     Api api,
     String itemId,
     DownloadScope scope, {
@@ -79,7 +81,7 @@ extension ScopedDownloads on Downloads {
         api.server == server &&
         _store.belongsTo(api) &&
         consent(scope) == true;
-    if (!allowed()) return empty;
+    if (!allowed()) return null;
     final anchor = _store.resolve(itemId);
     if (anchor.startsWith('file:')) return empty;
     var revision = _store.watchRevision;
@@ -96,7 +98,8 @@ extension ScopedDownloads on Downloads {
         if (e.statusCode == 404) return empty;
         rethrow;
       }
-      if (!allowed() || DownloadScope._read(page['scope'] as Json)._key != scope._key) return empty;
+      if (!allowed()) return null;
+      if (DownloadScope._read(page['scope'] as Json)._key != scope._key) return empty;
       // Sync can acknowledge an edit before returning the confirmed item.
       // Re-read earlier pages whose flags predate that acknowledgment. If
       // sync is still changing the window, defer until the next playback.
@@ -150,9 +153,8 @@ extension ScopedDownloads on Downloads {
       }
       String? failure;
       if (selected.isNotEmpty) {
-        if (!allowed()) return empty;
+        if (!allowed()) return null;
         failure = await _command('enqueue', {'automatic': true, 'smaller': ?preferSmaller, 'files': selected});
-        if (!allowed()) return empty;
       }
       return (deferred: total - selected.length, error: failure);
     }

@@ -299,8 +299,23 @@ void main() {
     };
     final result = await downloads.prefetchScope(api, 'a', show, eligible: () => eligible);
     expect(eligible, isFalse);
-    expect(result, (deferred: 0, error: null));
+    expect(result, isNull);
     expect(calls, isEmpty);
+  });
+
+  test('losing playback eligibility during the native command keeps its result', () async {
+    final show = await resolve();
+    downloads.setConsent(show, true);
+    var eligible = true;
+    messenger.setMockMethodCallHandler(SecureTokenStore.channel, (call) async {
+      calls.add(jsonDecode(call.arguments as String) as Json);
+      eligible = false;
+      return jsonEncode({'skipped': 1});
+    });
+    final result = await downloads.prefetchScope(api, 'a', show, eligible: () => eligible);
+    expect(eligible, isFalse);
+    expect(result!.error, contains('budget'));
+    expect(calls, hasLength(1));
   });
 
   test('native rejection belongs to the scoped request even if a listener replaces the error', () async {
@@ -324,7 +339,7 @@ void main() {
     final channel = await resolve();
     downloads.setConsent(channel, true);
     downloads.state['skipped'] = 1;
-    final result = await downloads.prefetchScope(api, 'a', channel);
+    final result = (await downloads.prefetchScope(api, 'a', channel))!;
     expect(result.deferred, 1);
     expect(result.error, contains('budget'));
     downloads.state['skipped'] = 0;

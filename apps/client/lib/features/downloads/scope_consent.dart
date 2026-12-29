@@ -33,7 +33,8 @@ class ScopeOffer extends StatefulWidget {
   /// then. Asked again after every wait, because a rebuild can come later.
   final bool Function() eligible;
 
-  /// Shows the downloads, to fix what kept them from being queued.
+  /// Shows the downloads, to fix what kept them from being queued. A message
+  /// can call it after the player and this widget are gone.
   final VoidCallback? onDownloads;
 
   /// The folder listing that the video was opened from. It can tell the sizes
@@ -144,19 +145,18 @@ class _ScopeOfferState extends State<ScopeOffer> {
   }
 
   Future<void> _prefetch(DownloadScope scope) async {
-    // Once lost, the rest of the lookup stays cancelled, also if a dialog or
-    // picture-in-picture has ended by its next page.
-    var lost = false;
-    bool eligible() => !(lost |= !_eligible);
-    final (:deferred, :error) = await widget.downloads.prefetchScope(
+    final result = await widget.downloads.prefetchScope(
       widget.api,
       widget.itemId,
       scope,
       listing: widget.listing,
-      eligible: eligible,
+      eligible: () => _eligible,
     );
     if (!mounted) return;
-    if (lost) return _retryLater();
+    if (result == null) return _retryLater();
+    // The queue has answered, so this is not repeated. [_show] waits until the
+    // answer may be seen.
+    final (:deferred, :error) = result;
     final failed = _confirmed && error != null;
     _confirmed = false;
     final text = [

@@ -38,6 +38,9 @@ void main() {
   /// Why Android refuses to queue anything.
   String? refusal;
 
+  /// Holds back Android's answer to a request to queue something.
+  Completer<void>? answering;
+
   /// How often the player led to the downloads.
   var shown = 0;
 
@@ -74,6 +77,7 @@ void main() {
     commands.clear();
     lookups.clear();
     refusal = null;
+    answering = null;
     shown = 0;
     serve(page('anime'));
     final earlier = PlayerScreen.createEngine;
@@ -102,6 +106,7 @@ void main() {
     messenger.setMockMethodCallHandler(SecureTokenStore.channel, (call) async {
       final command = jsonDecode(call.arguments as String) as Json;
       if (command['action'] != 'snapshot') commands.add(command);
+      if (command['action'] == 'enqueue') await answering?.future;
       if (refusal case final message? when command['action'] == 'enqueue') {
         throw PlatformException(code: 'downloads', message: message);
       }
@@ -434,6 +439,68 @@ void main() {
       await close(tester);
     });
   }
+
+  for (final MapEntry(key: name, value: (begin, end)) in interruptions.entries) {
+    for (final native in [true, false]) {
+      testWidgets('$name while Android queues holds back ${native ? 'its error' : 'a full budget'}, without a retry', (
+        tester,
+      ) async {
+        await open(tester);
+        await watch(tester);
+        final held = answering = Completer<void>();
+        await tester.tap(yes);
+        await settle(tester);
+        expect(queued(), ['f2']);
+        final before = lookups.length;
+        begin(tester);
+        if (native) {
+          refusal = 'Storage is unavailable';
+        } else {
+          queue['skipped'] = 1;
+        }
+        held.complete();
+        await settle(tester);
+        expect(find.byType(SnackBar), findsNothing);
+        await end(tester);
+        await settle(tester);
+        expect(find.textContaining(native ? 'Storage is unavailable' : 'exceed your budget'), findsOneWidget);
+        await watch(tester);
+        expect(queued(), ['f2']);
+        expect(lookups, hasLength(before));
+        await close(tester);
+      });
+    }
+  }
+
+  testWidgets('the message still leads to Downloads after Back, and closes no other page', (tester) async {
+    await open(tester);
+    await watch(tester);
+    refusal = 'Storage is unavailable';
+    await tester.tap(yes);
+    await settle(tester);
+    leavePlayer(tester);
+    await settle(tester);
+    expect(find.byType(PlayerScreen, skipOffstage: false), findsNothing);
+    unawaited(
+      tester
+          .state<NavigatorState>(find.byType(Navigator))
+          .push(
+            PageRouteBuilder<void>(
+              transitionDuration: Duration.zero,
+              pageBuilder: (_, _, _) => const Scaffold(body: Text('Another page')),
+            ),
+          ),
+    );
+    await tester.pump();
+    await tester.pump();
+    await tester.tap(find.widgetWithText(SnackBarAction, 'Downloads'));
+    await tester.pump();
+    await tester.pump();
+    expect(tester.takeException(), isNull);
+    expect(shown, 1);
+    expect(find.text('Another page'), findsOneWidget);
+    await close(tester);
+  });
 
   for (final native in [true, false]) {
     testWidgets('after Download, ${native ? 'an error of Android' : 'a full budget'} is shown and leads to Downloads', (

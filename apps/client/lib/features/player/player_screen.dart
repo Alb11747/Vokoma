@@ -589,8 +589,9 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
       _continueAt == null &&
       _gate.mayLoadExtras;
 
-  /// From a message, which can still be there when the player has closed.
-  void _openDownloads() {
+  /// From a message, which can still be there when the player has closed. Then
+  /// there is no [widget] any more, and the routes on screen are not ours.
+  void _openDownloads(VoidCallback show) {
     if (mounted) {
       final route = ModalRoute.of(context);
       if (route != null && route.isActive) {
@@ -599,7 +600,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
           ..pop();
       }
     }
-    widget.onDownloads?.call();
+    show();
   }
 
   Future<void> _enterPip() async {
@@ -811,7 +812,10 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
                     controller: _controller,
                     listing: widget.listing,
                     eligible: _mayOffer,
-                    onDownloads: widget.onDownloads == null ? null : _openDownloads,
+                    onDownloads: switch (widget.onDownloads) {
+                      final show? => () => _openDownloads(show),
+                      null => null,
+                    },
                   ),
                   null => null,
                 },
