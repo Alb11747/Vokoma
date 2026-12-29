@@ -14,6 +14,8 @@ import '../../updates/update_service.dart';
 import '../player/player_screen.dart';
 import '../player/player_settings.dart';
 
+part 'scoped_downloads.dart';
+
 typedef Json = Map<String, dynamic>;
 
 /// What a download keeps about its file. The item and the folder are stored
@@ -65,26 +67,48 @@ List<Json> nextFiles(
   Iterable<SeriesInfo> watchedSeries = const [],
   Iterable<SeriesInfo> existingSeries = const [],
 }) {
+  return _nextWindow(folder, after, count, existing, watched, watchedSeries, existingSeries).files;
+}
+
+typedef _Window = ({List<Json> files, bool complete});
+
+_Window _nextWindow(
+  List<Json> folder,
+  String? after,
+  int count,
+  Set<String> existing,
+  Set<String> watched,
+  Iterable<SeriesInfo> watchedSeries,
+  Iterable<SeriesInfo> existingSeries,
+) {
+  const empty = (files: <Json>[], complete: false);
   final index = after == null ? -1 : folder.indexWhere((e) => e['id'] == after);
-  if (after != null && (index < 0 || folder.lastIndexWhere((e) => e['id'] == after) != index)) return [];
+  if (after != null && (index < 0 || folder.lastIndexWhere((e) => e['id'] == after) != index)) return empty;
   bool matches(Json row, Set<String> ids) => ids.contains(row['id']) || ids.contains(row['itemId']);
 
-  // A watched episode frees a slot. A queued or saved episode occupies one,
-  // so replaying the same file cannot keep extending the window.
-  List<Json> window<T>(Map<T, List<Json>> groups, Iterable<T> order, {Set<T>? seen, Set<T>? saved}) => order
-      .where((id) => seen?.contains(id) != true && !groups[id]!.any((row) => matches(row, watched)))
-      .take(count)
-      .where((id) => saved?.contains(id) != true && !groups[id]!.any((row) => matches(row, existing)))
-      .map((id) => groups[id]!.first)
-      .toList();
+  // Count saved groups too. On paged results the last group can still
+  // acquire a watched or saved variant until a different group follows it.
+  _Window window<T>(Map<T, List<Json>> groups, Iterable<T> order, {Set<T>? seen, Set<T>? saved}) {
+    final files = <Json>[];
+    var slots = 0;
+    for (final id in order) {
+      if (slots >= count) return (files: files, complete: true);
+      final variants = groups[id]!;
+      if (seen?.contains(id) == true || variants.any((row) => matches(row, watched))) continue;
+      slots++;
+      if (saved?.contains(id) != true && !variants.any((row) => matches(row, existing))) files.add(variants.first);
+    }
+    // Each stream candidate already carries every same-start variant.
+    return (files: files, complete: slots >= count && folder.firstOrNull?['kind'] == 'stream');
+  }
 
   if (folder.any((row) => row['series'] != null) && folder.first['kind'] != 'stream') {
     // A new opt-in can start from the beginning only with an unambiguous series.
     final anchor = index < 0 ? null : folder[index];
     final start = anchor == null ? null : _episode(anchor['series']);
-    if (anchor != null && start == null) return [];
+    if (anchor != null && start == null) return empty;
     var key = anchor?['series']?['key'] as String?;
-    if (anchor != null && (key == null || key.isEmpty)) return [];
+    if (anchor != null && (key == null || key.isEmpty)) return empty;
 
     final episodes = <_Episode, List<Json>>{};
     for (final row in folder) {
@@ -93,14 +117,14 @@ List<Json> nextFiles(
       final candidate = row['series']['key'] as String?;
       if (anchor == null) {
         key ??= candidate;
-        if (candidate == null || candidate.isEmpty || candidate != key) return [];
+        if (candidate == null || candidate.isEmpty || candidate != key) return empty;
       }
       if (candidate != key) continue;
       if (start != null && _compareEpisodes(episode, start) <= 0) continue;
       (episodes[episode] ??= []).add(row);
     }
     // Replacement files can change both ids. Only compare episode numbers
-    // within the selected series and the folder that supplied the history.
+    // within the selected series and the scope that supplied the history.
     Set<_Episode> known(Iterable<SeriesInfo> history) => {
       for (final series in history)
         if (series.key == key) ?_episode(series.toJson()),
@@ -284,6 +308,16 @@ class Downloads extends ChangeNotifier {
     if (files.isNotEmpty) await command('enqueue', {'files': files.toList(), 'smaller': ?smaller});
   }
 
+  List<DownloadScope> get rememberedScopes => _store.downloadDecisions.map(DownloadScope._read).toList();
+
+  bool? consent(DownloadScope scope) => _store.downloadDecision(scope._key)?['answer'] as bool?;
+
+  void setConsent(DownloadScope scope, bool? answer) {
+    if (_disposed) return;
+    _store.saveDownloadDecision(scope._key, answer == null ? null : {...scope._json, 'answer': answer});
+    notifyListeners();
+  }
+
   Future<void> toggle(String key, List<Json> files) async {
     final updated = {...folders};
     if (updated.containsKey(key)) {
@@ -324,7 +358,9 @@ class Downloads extends ChangeNotifier {
         after,
         count,
         index().keys.toSet(),
-        watched: {for (final item in watched) ...[item.itemId, ?item.file?.fileId]},
+        watched: {
+          for (final item in watched) ...[item.itemId, ?item.file?.fileId],
+        },
         watchedSeries: watched.map((item) => item.series).nonNulls,
         existingSeries: savedSeries(),
       ),

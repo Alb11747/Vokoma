@@ -61,7 +61,7 @@ typedef ChangeBatch = ({List<int> ids, List<Map<String, Object?>> changes, bool 
 /// Calls are synchronous. They touch a few small rows, and a change is safe
 /// from the app being killed as soon as the call returns.
 class WatchStore extends ChangeNotifier {
-  WatchStore._(this._db) {
+  WatchStore._(this._db, [this._owner]) {
     // In WAL mode NORMAL still keeps every change when the app is killed; only
     // a power cut can lose the last ones.
     _db.execute('PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=2000;');
@@ -94,7 +94,7 @@ class WatchStore extends ChangeNotifier {
       folder.createSync(recursive: true);
       final db = sqlite3.open(path);
       try {
-        return WatchStore._(db);
+        return WatchStore._(db, (server, username));
       } catch (_) {
         db.close();
         rethrow;
@@ -183,6 +183,9 @@ CREATE TABLE known_file(
   static const _maxRangeMs = 5 * 60 * 1000;
 
   final Database _db;
+  final (Uri, String?)? _owner;
+
+  bool belongsTo(Api api) => _owner == null || _owner == (api.server, api.username);
 
   @visibleForTesting
   Database get database => _db;
@@ -219,6 +222,25 @@ CREATE TABLE known_file(
   Object? _meta(String key) => _db.select('SELECT value FROM meta WHERE key=?', [key]).firstOrNull?['value'];
   void _setMeta(String key, Object? value) =>
       _db.execute('INSERT OR REPLACE INTO meta(key,value) VALUES(?,?)', [key, value]);
+
+  // Local to this server and account. Keep the display metadata with the
+  // decision so settings can list and revoke it without contacting the server.
+  Map<String, dynamic>? downloadDecision(String key) {
+    final raw = _meta('download:$key') as String?;
+    return raw == null ? null : jsonDecode(raw) as Map<String, dynamic>;
+  }
+
+  Iterable<Map<String, dynamic>> get downloadDecisions => _db
+      .select("SELECT value FROM meta WHERE key GLOB 'download:*'")
+      .map((row) => jsonDecode(row['value'] as String) as Map<String, dynamic>);
+
+  void saveDownloadDecision(String key, Map<String, dynamic>? decision) {
+    if (decision == null) {
+      _db.execute('DELETE FROM meta WHERE key=?', ['download:$key']);
+    } else {
+      _setMeta('download:$key', jsonEncode(decision));
+    }
+  }
 
   /// The last change number seen from the server.
   int get cursor => _meta('cursor') as int? ?? 0;
@@ -322,6 +344,21 @@ CREATE TABLE known_file(
     ]);
     return applyChanges(_item(row, ranges: true), changes.map(_change), clockOffset: clockOffset);
   }
+
+  /// Candidate pages have fresher watched flags than our last sync. Only
+  /// locally pending edits should override those flags. A reset wins a tie.
+  Map<String, bool> pendingMarks() => {
+    for (final row in _db.select("""
+SELECT item_id,type FROM change WHERE type IN ('markWatched','markUnwatched')
+ORDER BY at, type='markUnwatched'
+"""))
+      row['item_id'] as String: row['type'] == 'markWatched',
+  };
+
+  /// Watched editions that may no longer appear in the candidate listing.
+  List<WatchItem> seriesHistory(String rootId, String key) => _withoutRanges(
+    _db.select("SELECT * FROM described_item WHERE root_id=? AND json_extract(series,'\$.key')=?", [rootId, key]),
+  );
 
   /// The items of a folder that have any state, without their ranges.
   Map<String, WatchItem> folder(String rootId, String folder) => {
