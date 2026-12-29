@@ -442,6 +442,9 @@ Future<void> playFile(
           savedPreviews: saved?['previews'],
           previewFile: previewFile(saved),
           onDownloads: onDownloads,
+          // Opening a saved copy from Downloads asks and looks up nothing.
+          downloads: requireLocal ? null : downloads,
+          listing: listing,
         ),
       ),
     );
