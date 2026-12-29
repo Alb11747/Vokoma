@@ -232,7 +232,11 @@ the launcher restarts the player on failure instead of closing it on every launc
 
 ## Android offline downloads
 
-The browser's download icon opens Downloads even while the library is loading or unavailable. Use the arrow beside a file or **All** for the files directly in the current folder. Enabling auto-download remembers that folder's server-sorted listing and queues the first eligible files. Playing from the browser refreshes the saved order. Playing a saved file uses the cached order without fetching metadata. The default window covers the next three files. Files already queued or on disk count toward the window, so replaying the same file cannot keep extending it.
+The browser's download icon opens Downloads even while the library is loading or unavailable. Use the arrow beside a file or **All** for the files directly in the current folder. Auto-download uses only the folder you enable. Playing from the browser refreshes its listing. Playing a saved file uses the cached listing without fetching metadata.
+
+For a regular episode, the next files are later episodes with the same series key, ordered by season and episode number. An omitted season counts as season 1. Specials and season 0 are excluded. Enabling the folder starts at the beginning when the regular episodes identify a single series. Otherwise it waits for playback of an identified episode. Streams and listings without series metadata keep the server's natural order.
+
+The default window covers the next three unwatched items, including local marks and resets awaiting sync. Variants of one episode share a slot. Files already queued or on disk count toward the window, so replaying the same file cannot keep extending it. Series and channel consent still need dedicated controls and a way to discover membership across folders before downloads can extend beyond this folder.
 
 Downloads default to unmetered Wi-Fi and a 20 GB decimal budget. The queue reserves each file's full size, including paused and failed items. Cancel or delete to free a reservation. Changing storage affects new downloads only. Forgetting an unavailable copy releases its reservation and leaves any bytes on the missing card untouched. The queue is per server and survives signing out, which stops work until another login to that server. Windows keeps its streaming workflow.
 
