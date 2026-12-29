@@ -15,7 +15,7 @@ import 'package:vokoma/features/downloads/downloads.dart';
 import 'package:vokoma/features/downloads/downloads_screen.dart';
 import 'package:vokoma/features/player/player_screen.dart';
 import 'package:vokoma/features/player/player_settings.dart';
-import 'package:vokoma/main.dart';
+import 'package:vokoma/main_native.dart';
 import 'package:vokoma/platform/player_host.dart';
 import 'package:vokoma/sync/sync_client.dart';
 import 'package:vokoma/sync/watch_state.dart';

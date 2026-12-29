@@ -48,6 +48,25 @@ jobs:
       - run: flutter analyze
       - run: flutter test
 
+  web:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2
+        with:
+          channel: stable
+          flutter-version-file: apps/client/pubspec.yaml
+          cache: true
+      - run: flutter pub get --enforce-lockfile
+      # Exercise platform selection through the default entry point.
+      - run: flutter build web --release
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
+      - run: |
+          ffmpeg -nostdin -f lavfi -i testsrc2=size=160x90:rate=30 -t 2 -c:v libvpx -g 10 test/engine_fixture.webm
+          printf 'invalid video' > test/engine_invalid.webm
+      - run: flutter test --platform chrome test/web_engine_chrome.dart
+      - run: flutter test --platform chrome test/player_controller_test.dart test/watch_state_test.dart test/watch_tracker_test.dart test/web_app_test.dart
+
   android:
     needs: check
     runs-on: ubuntu-latest

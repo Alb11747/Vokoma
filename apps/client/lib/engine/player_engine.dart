@@ -54,14 +54,15 @@ class Chapter {
 }
 
 /// The only way player code talks to a playback engine (docs/ARCHITECTURE.md,
-/// section 4). Implementations: `MpvEngine` (Windows, Android). A
-/// `<video>`-based engine for web comes later.
+/// section 4). Implementations: `MpvEngine` (Windows, Android) and `WebEngine`
+/// (same-origin browser video, approximate frame steps).
 ///
 /// Futures complete when the engine has accepted the command, except
 /// [stepForward], [stepBackward] and [seekAndWait], which complete once the
 /// new frame is shown, so callers can pace repeated steps.
 abstract interface class PlayerEngine {
-  /// Opens [uri], sending [httpHeaders] with every request. [fileName] lets
+  /// Opens [uri], sending [httpHeaders] with every request. Browser playback
+  /// requires empty headers and uses the same-origin cookie. [fileName] lets
   /// the engine apply container-specific settings (for example for `.ts`).
   /// With [play] false the file opens paused on its first frame. [start] is
   /// where playback begins.
@@ -87,7 +88,7 @@ abstract interface class PlayerEngine {
   /// example on the last frame).
   Future<bool> stepForward();
 
-  /// One frame back, exactly; pauses playback. Completes like [stepForward].
+  /// One frame back (approximate on web). Pauses and completes like [stepForward].
   Future<bool> stepBackward();
 
   Future<void> setSpeed(double speed);
