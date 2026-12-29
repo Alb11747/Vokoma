@@ -807,6 +807,11 @@ SELECT v.*,i.* FROM visible v LEFT JOIN described_item i ON i.id=v.item_id
     return (ids: ids, changes: changes, more: false);
   }
 
+  // Unlike the server cursor this also advances for acknowledgments whose
+  // confirmed items may still be on a later sync page.
+  int _watchRevision = 0;
+  int get watchRevision => _watchRevision;
+
   /// Acknowledge supported changes by outbox number so edits made during
   /// the request stay queued. True means sync needs another request for a
   /// backfill or for changes that are now ready to send.
@@ -918,6 +923,7 @@ SELECT v.*,i.* FROM visible v LEFT JOIN described_item i ON i.id=v.item_id
       _setMeta('seriesCursor', cursor);
       _setMeta('clockOffset', clockOffset);
     });
+    if (sent.isNotEmpty || (answer['items'] as List).isNotEmpty) _watchRevision++;
     notifyListeners();
     return moved;
   }

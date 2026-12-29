@@ -1,5 +1,6 @@
 import 'dart:convert';
 
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
@@ -158,6 +159,53 @@ void main() {
     expect(ids(), ['b', 'c']);
   });
 
+  for (final watched in [true, false]) {
+    test('acknowledging watched=$watched between pages invalidates the earlier flag', () async {
+      final show = await resolve();
+      downloads.setConsent(show, true);
+      downloads.state['count'] = 1;
+      store.mark('b', watched: watched);
+      final sent = store.unsent().ids;
+      expect(sent, hasLength(1));
+      var acknowledged = false;
+      var starts = 0;
+      respond = (uri) {
+        if (uri.queryParameters['cursor'] == null) {
+          starts++;
+          return page([
+            file('a', 1),
+            {...file('b', 2), 'watched': acknowledged ? watched : !watched},
+          ], 'next');
+        }
+        if (!acknowledged) {
+          store.apply({'cursor': 1, 'items': [], 'more': true, 'trackPrefs': []}, sent: sent, clockOffset: 0);
+          acknowledged = true;
+          expect(store.pendingMarks(), isEmpty);
+        }
+        return page([file('c', 3)]);
+      };
+      await downloads.prefetchScope(api, 'a', show);
+      expect(starts, 2);
+      expect(calls, hasLength(1));
+      expect(ids(), [watched ? 'c' : 'b']);
+    });
+  }
+
+  test('continuing sync cannot cause an unbounded restart or a stale enqueue', () async {
+    final show = await resolve();
+    downloads.setConsent(show, true);
+    var requests = 0;
+    respond = (_) {
+      requests++;
+      if (requests > 2) fail('Unbounded candidate requests');
+      store.mark('b', watched: true);
+      store.apply({'cursor': requests, 'items': [], 'trackPrefs': []}, sent: store.unsent().ids, clockOffset: 0);
+      return page(candidates);
+    };
+    await expectLater(downloads.prefetchScope(api, 'a', show), throwsStateError);
+    expect(calls, isEmpty);
+  });
+
   test('manual and folder commands omit automatic', () async {
     const place = MediaPlace('r', 'folder');
     final key = folderKey(place);
@@ -191,6 +239,7 @@ void main() {
           ]);
     await downloads.prefetchScope(api, 'a', channel);
     expect(ids(), ['b', 'c']);
+    expect(calls.single['smaller'], isFalse);
     store.mark('alt', watched: false);
     await downloads.prefetchScope(api, 'a', channel);
     expect(ids(), ['a', 'b']);
@@ -223,19 +272,63 @@ void main() {
             {...listing, field: 'wrong'},
           ],
         ),
-        1,
+        (deferred: 1, error: null),
       );
       expect(ids(), ['a']);
       expect(queued().single['copySize'], 25);
+      expect(calls.last['smaller'], isTrue);
     }
-    expect(await downloads.prefetchScope(api, 'a', channel, listing: [listing]), 0);
+    expect(await downloads.prefetchScope(api, 'a', channel, listing: [listing]), (deferred: 0, error: null));
     expect(ids(), ['a', 'b']);
     expect(queued().last['copySize'], 30);
     downloads.state['items'] = [
       {'id': 'file-b', 'status': 'queued'},
     ];
-    expect(await downloads.prefetchScope(api, 'a', channel), 0);
+    expect(await downloads.prefetchScope(api, 'a', channel), (deferred: 0, error: null));
     expect(ids(), ['a']);
+  });
+
+  test('losing playback eligibility while paging cancels the whole selection', () async {
+    final show = await resolve();
+    downloads.setConsent(show, true);
+    var eligible = true;
+    respond = (uri) {
+      if (uri.queryParameters['cursor'] == null) return page(candidates, 'next');
+      eligible = false;
+      return page([file('c', 3)]);
+    };
+    final result = await downloads.prefetchScope(api, 'a', show, eligible: () => eligible);
+    expect(eligible, isFalse);
+    expect(result, (deferred: 0, error: null));
+    expect(calls, isEmpty);
+  });
+
+  test('native rejection belongs to the scoped request even if a listener replaces the error', () async {
+    final show = await resolve();
+    downloads.setConsent(show, true);
+    downloads.addListener(() => downloads.error = 'unrelated');
+    messenger.setMockMethodCallHandler(SecureTokenStore.channel, (call) async {
+      throw PlatformException(code: 'unavailable', message: 'Insert storage');
+    });
+    final result = await downloads.prefetchScope(api, 'a', show);
+    expect(downloads.error, 'unrelated');
+    expect(result, (deferred: 0, error: 'Insert storage'));
+  });
+
+  test('budget skips and missing estimates are both returned, without stale errors', () async {
+    scope = {'rootId': 'r', 'kind': 'stream', 'channel': 'example'};
+    candidates = [
+      {...file('a'), 'copySize': 25},
+      file('b'),
+    ];
+    final channel = await resolve();
+    downloads.setConsent(channel, true);
+    downloads.state['skipped'] = 1;
+    final result = await downloads.prefetchScope(api, 'a', channel);
+    expect(result.deferred, 1);
+    expect(result.error, contains('budget'));
+    downloads.state['skipped'] = 0;
+    expect(await downloads.prefetchScope(api, 'a', channel), (deferred: 1, error: null));
   });
 
   test('old servers, changed scopes and revoked consent cannot enqueue', () async {

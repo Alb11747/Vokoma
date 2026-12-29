@@ -6,15 +6,15 @@ import java.io.IOException
 // Asks the server for smaller copies and tells it which ones it can forget.
 class Copies(private val api: ServerApi) {
     /** Reports what is waiting, then asks about every copy that is not in [asked]. [lock] guards [queue]. */
-    fun talk(queue: DownloadQueue, asked: MutableSet<JSONObject>, lock: Any, locked: (() -> Unit) -> Unit) {
+    fun talk(queue: DownloadQueue, asked: MutableSet<JSONObject>, lock: Any, automatic: Boolean = false, locked: (() -> Unit) -> Unit) {
         while (true) {
-            val report = synchronized(lock) { queue.report() } ?: break
+            val report = synchronized(lock) { queue.report(automatic) } ?: break
             // Ask for nothing before the server knows this. A cancellation that
             // arrives late would delete a new request for the same copy.
             if (!tell(report)) return
             locked { queue.reported(report) }
         }
-        for (row in synchronized(lock) { queue.toPrepare() }) {
+        for (row in synchronized(lock) { queue.toPrepare(automatic).filterNot(queue::awaitingReport) }) {
             if (asked.none { it === row }) {
                 asked.add(row)
                 ask(row, queue, locked)

@@ -63,13 +63,27 @@ extension ScopedDownloads on Downloads {
     }
   }
 
-  /// Returns the number of selected streams deferred for lack of a safe
-  /// smaller-copy estimate. Explicit original downloads use the normal budget.
-  Future<int> prefetchScope(Api api, String itemId, DownloadScope scope, {List<Json>? listing}) async {
-    bool allowed() => !_disposed && api.server == server && _store.belongsTo(api) && consent(scope) == true;
-    if (!allowed()) return 0;
+  /// Reports missing estimates separately from this enqueue's native error.
+  /// [eligible] lets the player withdraw a request while a page is in flight.
+  Future<({int deferred, String? error})> prefetchScope(
+    Api api,
+    String itemId,
+    DownloadScope scope, {
+    List<Json>? listing,
+    bool Function()? eligible,
+  }) async {
+    const empty = (deferred: 0, error: null);
+    bool allowed() =>
+        !_disposed &&
+        (eligible?.call() ?? true) &&
+        api.server == server &&
+        _store.belongsTo(api) &&
+        consent(scope) == true;
+    if (!allowed()) return empty;
     final anchor = _store.resolve(itemId);
-    if (anchor.startsWith('file:')) return 0;
+    if (anchor.startsWith('file:')) return empty;
+    var revision = _store.watchRevision;
+    var restarted = false;
     final files = <Json>[];
     final variants = <String, Map<String, bool>>{};
     final cursors = <String>{};
@@ -79,10 +93,23 @@ extension ScopedDownloads on Downloads {
       try {
         page = await api.downloadCandidates(anchor, cursor: cursor);
       } on ApiException catch (e) {
-        if (e.statusCode == 404) return 0;
+        if (e.statusCode == 404) return empty;
         rethrow;
       }
-      if (!allowed() || DownloadScope._read(page['scope'] as Json)._key != scope._key) return 0;
+      if (!allowed() || DownloadScope._read(page['scope'] as Json)._key != scope._key) return empty;
+      // Sync can acknowledge an edit before returning the confirmed item.
+      // Re-read earlier pages whose flags predate that acknowledgment. If
+      // sync is still changing the window, defer until the next playback.
+      if (revision != _store.watchRevision) {
+        if (restarted) throw StateError('Watch state changed during download selection');
+        restarted = true;
+        revision = _store.watchRevision;
+        files.clear();
+        variants.clear();
+        cursors.clear();
+        cursor = null;
+        continue;
+      }
       for (final row in (page['candidates'] as List).cast<Json>()) {
         files.add(scope._file(row));
         final id = row['itemId'] as String;
@@ -100,11 +127,14 @@ extension ScopedDownloads on Downloads {
 
       final selected = window.files;
       final total = selected.length;
-      if (total == 0) return 0;
-      if (scope.kind == 'stream' && smaller) {
+      if (total == 0) return empty;
+      final preferSmaller = scope.kind == 'stream' ? smaller : null;
+      if (preferSmaller == true) {
         // A probe can open remote media before Android checks the network.
         // Use only a cached estimate for this exact file, never silently
         // substitute a full-size recording when the estimate is missing.
+        // Listing estimates are provisional. Android refuses automatic
+        // fallback to the original if the server cannot make the copy.
         for (final file in selected) {
           file['copySize'] ??= listing
               ?.where(
@@ -118,8 +148,13 @@ extension ScopedDownloads on Downloads {
         }
         selected.removeWhere((file) => (file['copySize'] as int? ?? 0) <= 0);
       }
-      if (selected.isNotEmpty && allowed()) await command('enqueue', {'automatic': true, 'files': selected});
-      return total - selected.length;
+      String? failure;
+      if (selected.isNotEmpty) {
+        if (!allowed()) return empty;
+        failure = await _command('enqueue', {'automatic': true, 'smaller': ?preferSmaller, 'files': selected});
+        if (!allowed()) return empty;
+      }
+      return (deferred: total - selected.length, error: failure);
     }
   }
 

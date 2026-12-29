@@ -16,8 +16,10 @@ import java.security.MessageDigest
 import java.util.concurrent.Executors
 
 object Downloads {
-    private const val JOB = 42
+    const val JOB = 42
     private const val CHECK = 43
+    const val AUTOMATIC_JOB = 44
+    private const val AUTOMATIC_CHECK = 45
     private val commands = Executors.newSingleThreadExecutor()
     private val auth = Executors.newSingleThreadExecutor()
     val worker = Executors.newSingleThreadExecutor()
@@ -39,7 +41,10 @@ object Downloads {
                             Session.save(context, call.arguments as String?)
                             synchronized(this) {
                                 current = null
-                                context.getSystemService(JobScheduler::class.java).run { cancel(JOB); cancel(CHECK) }
+                                context.getSystemService(JobScheduler::class.java).run {
+                                    cancel(JOB); cancel(CHECK)
+                                    cancel(AUTOMATIC_JOB); cancel(AUTOMATIC_CHECK)
+                                }
                             }
                             null
                         }
@@ -84,7 +89,7 @@ object Downloads {
         return queue
     }
 
-    fun pending() = current?.next() != null
+    fun pending(automatic: Boolean) = current?.next(automatic = automatic) != null
     fun isCurrent(queue: DownloadQueue) = queue === current
 
     private fun schedule(context: Context, queue: DownloadQueue, replace: Boolean) {
@@ -93,20 +98,31 @@ object Downloads {
         if (replace) scheduler.cancel(JOB)
         if (replace) scheduler.cancel(CHECK)
         planCheck(context)
-        if (queue.next() == null && !queue.waitsForServer &&
-            queue.withoutPreviews(System.currentTimeMillis()).isEmpty()) return
-        if (!replace && scheduler.getPendingJob(JOB) != null) return
-        submit(context, queue, JobInfo.Builder(JOB, ComponentName(context, DownloadJob::class.java)))
+        // Independent constraints let manual requests wake up on mobile even
+        // when automatic work is already waiting for Wi-Fi.
+        for (automatic in listOf(false, true)) {
+            val id = if (automatic) AUTOMATIC_JOB else JOB
+            if (queue.next(automatic = automatic) == null && !queue.waitsForServer(automatic) &&
+                queue.withoutPreviews(System.currentTimeMillis(), automatic).isEmpty()) continue
+            if (scheduler.getPendingJob(id) != null) continue
+            submit(context, queue.wifiOnly(automatic), JobInfo.Builder(id, ComponentName(context, DownloadJob::class.java)))
+        }
     }
 
     /** Keeps [CopyCheck] running for as long as the server has something to say. */
     fun planCheck(context: Context, signedOut: Boolean = false) {
         val scheduler = context.getSystemService(JobScheduler::class.java)
         val queue = current
-        if (signedOut || queue == null || !queue.waitsForServer) return scheduler.cancel(CHECK)
-        if (scheduler.getPendingJob(CHECK) != null) return
-        submit(context, queue, JobInfo.Builder(CHECK, ComponentName(context, CopyCheck::class.java))
-            .setPeriodic(JobInfo.getMinPeriodMillis()))
+        for (automatic in listOf(false, true)) {
+            val id = if (automatic) AUTOMATIC_CHECK else CHECK
+            if (signedOut || queue == null || !queue.waitsForServer(automatic)) {
+                scheduler.cancel(id)
+                continue
+            }
+            if (scheduler.getPendingJob(id) != null) continue
+            submit(context, queue.wifiOnly(automatic), JobInfo.Builder(id, ComponentName(context, CopyCheck::class.java))
+                .setPeriodic(JobInfo.getMinPeriodMillis()))
+        }
     }
 
     fun wake(context: Context, done: () -> Unit) = commands.execute {
@@ -121,20 +137,20 @@ object Downloads {
         }
     }
 
-    private fun submit(context: Context, queue: DownloadQueue, job: JobInfo.Builder) {
+    private fun submit(context: Context, wifiOnly: Boolean, job: JobInfo.Builder) {
         job.setPersisted(true)
         if (Build.VERSION.SDK_INT >= 28) {
             val network = NetworkRequest.Builder()
                 .removeCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
                 .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
                 .addCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
-            if (queue.wifi) {
+            if (wifiOnly) {
                 network.addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
                     .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
             }
             job.setRequiredNetwork(network.build())
         } else {
-            job.setRequiredNetworkType(if (queue.wifi) JobInfo.NETWORK_TYPE_UNMETERED else JobInfo.NETWORK_TYPE_ANY)
+            job.setRequiredNetworkType(if (wifiOnly) JobInfo.NETWORK_TYPE_UNMETERED else JobInfo.NETWORK_TYPE_ANY)
         }
         if (context.getSystemService(JobScheduler::class.java).schedule(job.build()) != JobScheduler.RESULT_SUCCESS) throw DownloadError("Could not schedule downloads")
     }
