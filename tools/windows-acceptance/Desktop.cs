@@ -195,11 +195,39 @@ static class Ui {
 
 /// <summary>Reads pixels from the screen. They are never stored.</summary>
 static class Pixels {
+    [DllImport("user32.dll")]
+    static extern IntPtr GetDC(IntPtr window);
+    [DllImport("user32.dll")]
+    static extern int ReleaseDC(IntPtr window, IntPtr dc);
+    [DllImport("gdi32.dll", SetLastError = true)]
+    static extern bool BitBlt(IntPtr destination, int x, int y, int width, int height,
+        IntPtr source, int sourceX, int sourceY, uint operation);
+
     static Bitmap Grab(Rectangle area) {
+        // CopyFromScreen rejects combined flags. Native BitBlt needs both
+        // SRCCOPY and CAPTUREBLT to include the layered PiP window.
+        const uint copyLayered = 0x00CC0020 | 0x40000000;
         var bitmap = new Bitmap(area.Width, area.Height, PixelFormat.Format32bppRgb);
-        using var graphics = Graphics.FromImage(bitmap);
-        graphics.CopyFromScreen(area.Location, Point.Empty, area.Size, CopyPixelOperation.SourceCopy | CopyPixelOperation.CaptureBlt);
-        return bitmap;
+        try {
+            using var graphics = Graphics.FromImage(bitmap);
+            var screen = GetDC(IntPtr.Zero);
+            if (screen == IntPtr.Zero) throw new InvalidOperationException("No screen device context");
+            try {
+                var destination = graphics.GetHdc();
+                try {
+                    if (!BitBlt(destination, 0, 0, area.Width, area.Height, screen, area.X, area.Y, copyLayered))
+                        throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+                } finally {
+                    graphics.ReleaseHdc(destination);
+                }
+            } finally {
+                ReleaseDC(IntPtr.Zero, screen);
+            }
+            return bitmap;
+        } catch {
+            bitmap.Dispose();
+            throw;
+        }
     }
 
     static double Light(Color c) => 0.299 * c.R + 0.587 * c.G + 0.114 * c.B;

@@ -71,6 +71,22 @@ jobs:
         run: |
           "$RUNNER_TEMP/driver/Acceptance.exe" extract "$RUNNER_TEMP/release/Vokoma-win-Portable.zip" \
             "$RUNNER_TEMP/release/Vokoma-$VERSION-full.nupkg" "$RUNNER_TEMP/app"
+      - name: Restrict the released app to the IPv4 loopback fixture
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exe = (Resolve-Path "$env:RUNNER_TEMP/app/vokoma.exe").Path
+          if (Get-NetFirewallProfile -PolicyStore ActiveStore | Where-Object Enabled -ne 'True') {
+            throw 'Windows Firewall must be active before launching the app'
+          }
+          $name = "VokomaAcceptance-$env:GITHUB_RUN_ID"
+          New-NetFirewallRule -Name $name -DisplayName $name -Program $exe -Profile Any `
+            -Direction Outbound -Action Block -Enabled True `
+            -RemoteAddress '0.0.0.0-127.0.0.0','127.0.0.2-255.255.255.255','::/1','8000::/1' | Out-Null
+          $rule = Get-NetFirewallRule -PolicyStore ActiveStore -Name $name
+          if ($rule.Enabled -ne 'True' -or $rule.Action -ne 'Block' -or $rule.Direction -ne 'Outbound') {
+            throw 'App isolation rule is inactive'
+          }
       - name: Play, seek, chat, progress and picture-in-picture
         shell: bash
         timeout-minutes: 12

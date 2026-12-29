@@ -87,8 +87,8 @@ sealed class Test {
         var start = new ProcessStartInfo(Path.Combine(_folder, "vokoma.exe")) {
             UseShellExecute = false, WorkingDirectory = _folder, RedirectStandardOutput = true, RedirectStandardError = true,
         };
-        // The updater must not load another version during the test. Dart sends
-        // https through this, and the stand-in refuses it. Its own address is http.
+        // The runner firewall enforces isolation. The proxy also lets us
+        // report updater requests that use it without contacting GitHub.
         start.Environment["https_proxy"] = _server.Address;
         var app = _app = Process.Start(start)!;
         // Dropped: the public log needs nothing from it.
@@ -480,7 +480,7 @@ sealed class Test {
         if (delays.Length > 0) {
             text.AppendLine($"{delays.Length} range requests, each held back {delays.Min()} to {delays.Max()} ms (average {delays.Average():0} ms).");
         }
-        text.AppendLine($"Requests with a wrong token: {_server.RejectedTokens}. Refused connections to other hosts: " +
+        text.AppendLine($"Requests with a wrong token: {_server.RejectedTokens}. HTTPS proxy requests refused: " +
                         (_server.Outside.Length == 0 ? "none seen." : string.Join(", ", _server.Outside) + "."));
         text.AppendLine("Not covered: sound, hardware decoding, and how smooth the picture looks on a real screen.");
         Console.WriteLine(text);
