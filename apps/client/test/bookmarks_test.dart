@@ -86,6 +86,38 @@ void main() {
   final name = find.widgetWithText(TextFormField, 'Name (optional)');
   final subfolder = find.widgetWithText(TextFormField, 'Subfolder (optional)');
 
+  testWidgets('section keys read current item bookmarks and ignore the editor', (tester) async {
+    await open(tester);
+    store
+      ..addBookmark('i2', positionMs: 301000)
+      ..addBookmark('i1', positionMs: 320000);
+    engine.chapters = const [Chapter(start: Duration(seconds: 340))];
+    engine.tracks = const [
+      MediaTrack(id: '1', kind: TrackKind.audio, language: 'eng', isSelected: true),
+      MediaTrack(id: '2', kind: TrackKind.audio, language: 'jpn'),
+    ];
+    Future<void> next() async {
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.shiftLeft);
+      await tester.sendKeyEvent(LogicalKeyboardKey.pageDown);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.shiftLeft);
+    }
+
+    engine.calls.clear();
+    await tester.sendKeyEvent(LogicalKeyboardKey.keyB);
+    await next();
+    await tester.pumpAndSettle();
+    await tester.sendKeyEvent(LogicalKeyboardKey.keyA);
+    await next();
+    expect(engine.calls, isEmpty);
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await tester.pumpAndSettle();
+    await tester.sendKeyEvent(LogicalKeyboardKey.keyA);
+    await tester.pump();
+    await next();
+    expect(engine.calls, ['audio 2', 'settle 320 exact']);
+    engine.finishSeek();
+  });
+
   testWidgets('B stores the place of the key press only after Save', (tester) async {
     await open(tester);
     await tester.sendKeyEvent(LogicalKeyboardKey.keyB);
