@@ -23,7 +23,7 @@ class SubtitleChoice {
   String toString() => 'SubtitleChoice(${kind.name}, $language)';
 }
 
-/// The user's own choices for one folder. Empty until a track is changed.
+/// The user's own choices for one series or folder. Empty until a track is changed.
 class TrackPreference {
   TrackPreference();
 
