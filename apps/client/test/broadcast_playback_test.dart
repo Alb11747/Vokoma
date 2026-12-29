@@ -236,6 +236,76 @@ void main() {
     await tester.pump();
   });
 
+  testWidgets('a stalled local seek cannot block replacement or settle against the next owner', (tester) async {
+    await open(tester, play: true);
+    final played = recordPlayback();
+    var misses = 0;
+    controller.onSeekMissed = () => misses++;
+    controller.touchSeek(const Duration(seconds: 5));
+    expect(engine.pendingSeeks, hasLength(1));
+    controller.touchSeek(const Duration(seconds: 66));
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 1));
+    expect(engine.pendingSeeks, hasLength(1));
+    expect(played, ['f2.ts']);
+    expect(controller.activePart!.itemId, 'i2');
+    expect(controller.position, const Duration(seconds: 66));
+    expect(store.item('i2')!.position!.ms, 6000);
+
+    // The old completion arrives while the new owner has its own seek.
+    controller.touchSeek(const Duration(seconds: 62));
+    expect(engine.pendingSeeks, hasLength(2));
+    final saved = store.item('i2')!.position;
+    engine.finishSeek();
+    await tester.pump();
+    expect(misses, 0);
+    expect(controller.seekTarget.value, const Duration(seconds: 62));
+    expect(store.item('i2')!.position, saved);
+    expect(store.item('i1')!.position, isNull);
+    engine.position = const Duration(seconds: 2);
+    engine.finishSeek();
+    await tester.pump();
+    expect(controller.seekTarget.value, isNull);
+    expect(played, ['f2.ts']);
+    for (final part in timeline.parts) {
+      expect(store.item(part.itemId)!.ranges, isEmpty);
+    }
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('failed cross-part scrub saves played time at the pre-gesture position before close', (tester) async {
+    await open(tester, play: true, resolve: (_) async => null);
+    void sample(int ms) {
+      engine.position = Duration(milliseconds: ms);
+      engine.positions.add(engine.position);
+    }
+
+    // Smaller than the tracker slack, independent of the wall clock.
+    sample(20000);
+    sample(20400);
+    sample(20800);
+    expect(store.item('i0')!.position, isNull);
+    controller.scrubStart();
+    controller.scrubTo(const Duration(seconds: 27));
+    sample(27000);
+    sample(27200);
+    engine.finishSeek();
+    await tester.pump();
+    controller.scrubEnd(const Duration(seconds: 31));
+    await tester.pump();
+    await tester.pump();
+    expect(find.byType(CannotPlayPanel), findsOneWidget);
+    expect(controller.actualPosition, const Duration(milliseconds: 20800));
+    await tester.pumpWidget(const SizedBox());
+    await tester.pump();
+    final original = store.item('i0')!;
+    expect(original.position!.ms, 20800);
+    final played = original.ranges.single;
+    expect((played.startMs, played.endMs, played.kind), (20000, 20800, RangeKind.played));
+    expect(store.item('i1')!.position, isNull);
+    expect(store.item('i1')!.ranges, isEmpty);
+  });
+
   testWidgets('a delayed switch superseded by a seek back earns no credit', (tester) async {
     final pending = Completer<PartSource?>();
     await open(tester, resolve: (part) async => part.itemId == 'i1' ? await pending.future : source(part));

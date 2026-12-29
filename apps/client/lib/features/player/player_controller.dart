@@ -105,6 +105,7 @@ class PlayerController {
 
   ({Duration position, SeekMode mode, PartSwitch? request, bool scrub})? _nextSeek;
   Future<void>? _seeking;
+  Completer<void>? _replaceSeek;
   bool _disposed = false;
   late final StreamSubscription<Duration> _positions;
 
@@ -220,6 +221,8 @@ class PlayerController {
     _steps.clear();
     _nextSeek = null;
     _switch = null;
+    _replaceSeek?.complete();
+    _replaceSeek = null;
     unawaited(_positions.cancel());
     seekTarget.dispose();
   }
@@ -236,6 +239,11 @@ class PlayerController {
   }
 
   bool get scrubbing => _scrubResumes != null;
+
+  // The engine may already show a tentative local frame when the gesture
+  // crosses a boundary. Only the pre-gesture owner can save this origin.
+  Duration? _scrubOrigin;
+  Duration? get scrubOrigin => scrubbing ? _scrubOrigin : null;
 
   Duration _inside(Duration position) {
     final end = duration;
@@ -272,12 +280,14 @@ class PlayerController {
           (!_pausing && !pauseRequested &&
               (advance || (_held?.playing ?? _scrubResumes ?? _wantedPlaying ?? engine.playing)));
       final kind = advance ? SwitchKind.advance : scrubbing ? SwitchKind.scrub : SwitchKind.jump;
-      final request = PartSwitch(actualPosition, local, kind, play);
+      final request = PartSwitch(scrubOrigin ?? actualPosition, local, kind, play);
       if (previous == null) {
         if (beginSwitch?.call() == false) return;
         _toggle++;
         _wantedPlaying = null;
         _steps.clear();
+        _replaceSeek?.complete();
+        _replaceSeek = null;
       }
       _switch = request;
       cancelReadiness?.call();
@@ -307,6 +317,7 @@ class PlayerController {
   /// Publish the owner before the recorder observes the winning seek.
   bool commitSwitch(PartSwitch request, VoidCallback startRecording) {
     assert(request == _switch);
+    _scrubOrigin = null;
     activePart = request.target.part;
     opened(request.position);
     _switch = null;
@@ -332,7 +343,23 @@ class PlayerController {
           onSeek?.call(actualPosition, next.position, scrubbing: next.scrub);
           if (_openedAt != null) _openedAt = next.position;
         }
-        await engine.seekAndSettle(next.position - offset, mode: next.mode);
+        // A seek without data can only settle when another file opens.
+        // Release this same drain for replacement, never for another local
+        // seek. Late results cannot report a miss against the new owner.
+        final replace = _replaceSeek = timeline == null ? null : Completer<void>();
+        final settled = engine.seekAndSettle(next.position - offset, mode: next.mode);
+        if (replace == null) {
+          await settled;
+        } else {
+          try {
+            await Future.any<void>([replace.future, settled]);
+          } catch (_) {
+            // Closing the abandoned stream can also fail its seek.
+            if (!replace.isCompleted) rethrow;
+          } finally {
+            _replaceSeek = null;
+          }
+        }
         if (_disposed || _nextSeek != null) continue;
         if ((globalSample(engine.position) - next.position).abs() > _missedBy) onSeekMissed?.call();
       }
@@ -362,6 +389,7 @@ class PlayerController {
   /// the picture.
   void scrubStart() {
     if (_scrubResumes != null) return;
+    _scrubOrigin = timeline == null ? null : actualPosition;
     _scrubResumes = _switch?.play ?? _wantedPlaying ?? engine.playing;
     if (engine.playing) unawaited(engine.pause());
   }

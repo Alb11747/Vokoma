@@ -17,7 +17,7 @@ class WatchRecorder {
     _controller.onSeek = _onSeek;
     _subscriptions = [
       engine.positionStream.listen((position) {
-        if (!_recording) return;
+        if (!_recording || _controller.timeline != null && _controller.scrubbing) return;
         _tracker.position(_controller.globalSample(position), playing: engine.playing, speed: engine.speed);
         // The position still moves a little after a pause, and with frame
         // steps. Saved only when the app is left, maybe hours later, it would
@@ -78,7 +78,13 @@ class WatchRecorder {
 
   /// Call before the file is closed or opened again. Saves first.
   void stop() {
-    save();
+    // A switch can close the old owner before the finger lifts. Flush
+    // what actually played there, without saving a tentative scrub frame.
+    if (_controller.scrubOrigin case final origin?) {
+      _save(at: origin);
+    } else {
+      save();
+    }
     _settle?.cancel();
     _recording = false;
     _stopTimers();
@@ -126,7 +132,11 @@ class WatchRecorder {
   }
 
   void save({Duration? at}) {
-    if (!_recording || !_touched || _controller.scrubbing) return;
+    if (!_controller.scrubbing) _save(at: at);
+  }
+
+  void _save({Duration? at}) {
+    if (!_recording || !_touched) return;
     final timeline = _controller.timeline;
     final position = at ?? (timeline == null ? _controller.position : _controller.actualPosition);
     final seen = [..._unsaved, ..._tracker.take()];
