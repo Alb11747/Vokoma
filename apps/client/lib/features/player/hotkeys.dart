@@ -58,6 +58,10 @@ class ToggleMute extends PlayerAction {
   const ToggleMute();
 }
 
+class AddBookmark extends PlayerAction {
+  const AddBookmark();
+}
+
 /// Leaves fullscreen, or the player when not fullscreen.
 class Back extends PlayerAction {
   const Back();
@@ -108,6 +112,7 @@ PlayerAction? actionFor(
     LogicalKeyboardKey.bracketRight => const ChangeSpeed(speedStep),
     LogicalKeyboardKey.slash => const ToggleNormalSpeed(),
     LogicalKeyboardKey.keyF => const ToggleFullscreen(),
+    LogicalKeyboardKey.keyB => const AddBookmark(),
     LogicalKeyboardKey.escape => const Back(),
     _ => null,
   };

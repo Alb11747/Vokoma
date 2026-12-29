@@ -24,6 +24,7 @@ void main() {
     expect(actionFor(K.bracketRight), const ChangeSpeed(0.1));
     expect(actionFor(K.slash), isA<ToggleNormalSpeed>());
     expect(actionFor(K.keyF), isA<ToggleFullscreen>());
+    expect(actionFor(K.keyB), isA<AddBookmark>());
     expect(actionFor(K.escape), isA<Back>());
   });
 
@@ -50,6 +51,7 @@ void main() {
   test('modified plain keys do nothing', () {
     expect(actionFor(K.space, ctrl: true), isNull);
     expect(actionFor(K.keyF, ctrl: true), isNull);
+    expect(actionFor(K.keyB, shift: true), isNull);
     expect(actionFor(K.comma, alt: true), isNull);
     expect(actionFor(K.escape, ctrl: true), isNull);
     expect(actionFor(K.escape, alt: true), isNull);
@@ -73,7 +75,7 @@ void main() {
     expect(actionFor(right)!.repeats, isTrue);
     expect(actionFor(K.comma)!.repeats, isTrue);
     expect(actionFor(K.bracketRight)!.repeats, isTrue);
-    for (final key in [K.space, K.slash, K.keyF, K.escape]) {
+    for (final key in [K.space, K.slash, K.keyF, K.keyB, K.escape]) {
       expect(actionFor(key)!.repeats, isFalse, reason: key.debugName);
     }
     expect(actionFor(K.keyM, shift: true)!.repeats, isFalse);

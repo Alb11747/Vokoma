@@ -6,10 +6,47 @@ import 'dart:math';
 import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart';
 import 'package:sqlite3/sqlite3.dart';
+import 'package:uuid/uuid.dart';
 
 import '../api/api.dart';
 import '../features/player/tracks.dart';
 import 'watch_state.dart';
+
+/// A visible bookmark. Its item can arrive on a later page, and the item
+/// can outlive the file that was playing when the bookmark was made.
+class Bookmark {
+  const Bookmark._(this.bookmarkId, this.itemId, this.positionMs, this.name, this.subfolder, this.item);
+
+  factory Bookmark._read(String itemId, Map<String, dynamic> body, WatchItem? item) => Bookmark._(
+    body['bookmarkId'] as String,
+    itemId,
+    body['positionMs'] as int,
+    body['name'] as String,
+    body['subfolder'] as String?,
+    item,
+  );
+
+  final String bookmarkId;
+  final String itemId;
+  final int positionMs;
+  final String name;
+  final String? subfolder;
+  final WatchItem? item;
+
+  String get category => item?.isStream == true ? 'Streams' : 'Anime';
+
+  /// Both fields must round-trip through server storage for conflict ties.
+  /// Runes combine valid pairs, leaving only unpaired surrogates in this range.
+  static bool isValidText(String value) => value.runes.every((rune) => rune != 0 && (rune < 0xd800 || rune > 0xdfff));
+
+  Map<String, Object?> _body(bool deleted) => {
+    'bookmarkId': bookmarkId,
+    'positionMs': positionMs,
+    'name': name,
+    'subfolder': subfolder,
+    'deleted': deleted,
+  };
+}
 
 /// Changes to send, with their numbers in the database.
 typedef ChangeBatch = ({List<int> ids, List<Map<String, Object?>> changes, bool more});
@@ -35,6 +72,13 @@ class WatchStore extends ChangeNotifier {
         _db
           ..execute(_schema)
           ..userVersion = 1;
+      });
+    }
+    if (version < 2) {
+      _transaction(() {
+        _db
+          ..execute(_bookmarkSchema)
+          ..userVersion = 2;
       });
     }
   }
@@ -71,7 +115,19 @@ class WatchStore extends ChangeNotifier {
     _open.clear();
   }
 
-  static const _version = 1;
+  static const _version = 2;
+
+  // Never overwrite a confirmed value with a local edit. A losing write
+  // can be acknowledged without the winner appearing after our cursor.
+  static const _bookmarkSchema = '''
+CREATE TABLE bookmark(
+  bookmark_id TEXT PRIMARY KEY, item_id TEXT NOT NULL,
+  at INTEGER NOT NULL, device_id TEXT NOT NULL, body TEXT NOT NULL
+) WITHOUT ROWID;
+CREATE INDEX bookmark_item ON bookmark(item_id);
+ALTER TABLE change ADD COLUMN bookmark_id TEXT;
+CREATE UNIQUE INDEX change_bookmark ON change(bookmark_id) WHERE bookmark_id IS NOT NULL;
+''';
 
   /// `item`: as the server sent it, or a stand-in for one it has not sent yet.
   /// `change`: not sent yet. AUTOINCREMENT, so the number of a sent change is
@@ -238,7 +294,9 @@ CREATE TABLE known_file(
   WatchItem? item(String itemId) {
     final row = _db.select('SELECT * FROM item WHERE id=?', [resolve(itemId)]).firstOrNull;
     if (row == null) return null;
-    final changes = _db.select('SELECT type,at,body FROM change WHERE item_id=? ORDER BY id', [row['id']]);
+    final changes = _db.select('SELECT type,at,body FROM change WHERE item_id=? AND bookmark_id IS NULL ORDER BY id', [
+      row['id'],
+    ]);
     return applyChanges(_item(row, ranges: true), changes.map(_change), clockOffset: clockOffset);
   }
 
@@ -253,7 +311,7 @@ CREATE TABLE known_file(
   List<WatchItem> _withoutRanges(Iterable<Row> rows) {
     final changes = <String, List<Change>>{};
     for (final row in _db.select(
-      "SELECT item_id,type,at,body FROM change WHERE type NOT IN('range','trackPref') ORDER BY id",
+      "SELECT item_id,type,at,body FROM change WHERE bookmark_id IS NULL AND type NOT IN('range','trackPref') ORDER BY id",
     )) {
       (changes[row['item_id'] as String] ??= []).add(_change(row));
     }
@@ -434,12 +492,130 @@ SELECT * FROM item WHERE id IN (
     _add('trackPref', null, {'rootId': rootId, 'folder': folder, 'choice': choice.toJson()});
   });
 
+  // Bookmarks
+
+  List<Bookmark> bookmarks({String? itemId}) => _bookmarks(itemId: itemId == null ? null : resolve(itemId));
+
+  List<Bookmark> _bookmarks({String? itemId, String? bookmarkId}) {
+    final filter = itemId != null
+        ? 'item_id=?'
+        : bookmarkId != null
+        ? 'bookmark_id=?'
+        : '1';
+    final args = [?itemId, ?bookmarkId];
+    final visible = <Bookmark>[];
+    // Read the item at display time. A later page or a newly adopted
+    // provisional file can change the category without a bookmark write.
+    final rows = _db.select(
+      '''
+WITH visible AS (
+  SELECT bookmark_id,item_id,body FROM bookmark b WHERE $filter
+    AND NOT EXISTS(SELECT 1 FROM change c WHERE c.bookmark_id=b.bookmark_id)
+  UNION ALL
+  SELECT bookmark_id,item_id,body FROM change c WHERE bookmark_id IS NOT NULL AND $filter
+    -- An edit queued before we learned of a deletion cannot undo it locally.
+    -- Only show it again if the server confirms a newer live version.
+    AND NOT EXISTS(SELECT 1 FROM bookmark b WHERE b.bookmark_id=c.bookmark_id AND json_extract(b.body,'\$.deleted'))
+)
+SELECT v.*,i.* FROM visible v LEFT JOIN item i ON i.id=v.item_id
+''',
+      [...args, ...args],
+    );
+    // Apply pending watch changes once per item, even with many markers.
+    final itemRows = {
+      for (final row in rows)
+        if (row['id'] != null) row['id']: row,
+    };
+    final items = {for (final item in _withoutRanges(itemRows.values)) item.itemId: item};
+    for (final row in rows) {
+      final body = jsonDecode(row['body'] as String) as Map<String, dynamic>;
+      if (body['deleted'] as bool) continue;
+      visible.add(Bookmark._read(row['item_id'] as String, body, items[row['item_id']]));
+    }
+    return visible..sort((a, b) {
+      final byTime = a.positionMs.compareTo(b.positionMs);
+      return byTime != 0 ? byTime : a.bookmarkId.compareTo(b.bookmarkId);
+    });
+  }
+
+  Bookmark addBookmark(String itemId, {required int positionMs, String name = '', String? subfolder}) {
+    final id = resolve(itemId);
+    final bookmark = Bookmark._(const Uuid().v4(), id, positionMs, name, subfolder, item(id));
+    _queueBookmark(bookmark);
+    return bookmark;
+  }
+
+  void editBookmark(String bookmarkId, {required int positionMs, required String name, required String? subfolder}) {
+    final old = _bookmarks(bookmarkId: bookmarkId).firstOrNull;
+    if (old == null) return;
+    _queueBookmark(Bookmark._(bookmarkId, old.itemId, positionMs, name, subfolder, old.item));
+  }
+
+  void deleteBookmark(String bookmarkId) {
+    final old = _bookmarks(bookmarkId: bookmarkId).firstOrNull;
+    if (old != null) _queueBookmark(old, deleted: true);
+  }
+
+  void _queueBookmark(Bookmark bookmark, {bool deleted = false}) {
+    RangeError.checkValueInInterval(bookmark.positionMs, 0, 9007199254740991, 'positionMs');
+    RangeError.checkValueInInterval(bookmark.name.length, 0, 256, 'name.length');
+    if (!Bookmark.isValidText(bookmark.name)) throw ArgumentError('Invalid bookmark name');
+    if (bookmark.subfolder case final folder?) {
+      if (!Bookmark.isValidText(folder)) throw ArgumentError('Invalid bookmark subfolder');
+      RangeError.checkValueInInterval(folder.length, 1, 128, 'subfolder.length');
+    }
+    // REPLACE allocates a fresh outbox number even during an in-flight sync.
+    _db.execute("INSERT OR REPLACE INTO change(type,item_id,at,body,bookmark_id) VALUES('bookmark',?,?,?,?)", [
+      bookmark.itemId,
+      now(),
+      jsonEncode(bookmark._body(deleted)),
+      bookmark.bookmarkId,
+    ]);
+    notifyListeners();
+  }
+
+  // The server compares JavaScript strings (UTF-16), not SQLite's UTF-8
+  // byte order. Keep tombstones to reject older pages during a backfill.
+  void _confirmBookmark(Map<String, dynamic> json) {
+    // Decode before committing the cursor so a malformed page can be retried.
+    final bookmark = Bookmark._read(json['itemId'] as String, json, null);
+    final id = bookmark.bookmarkId;
+    final body = bookmark._body(json['deleted'] as bool);
+    final at = json['at'] as int;
+    final device = json['deviceId'] as String;
+    final old = _db.select('SELECT * FROM bookmark WHERE bookmark_id=?', [id]).firstOrNull;
+    if (old != null) {
+      var order = at.compareTo(old['at'] as int);
+      if (order == 0) order = device.compareTo(old['device_id'] as String);
+      if (order == 0) {
+        String rank(Map<String, dynamic> b) => jsonEncode([b['deleted'], b['positionMs'], b['name'], b['subfolder']]);
+        order = rank(json).compareTo(rank(jsonDecode(old['body'] as String) as Map<String, dynamic>));
+      }
+      if (order <= 0) return;
+    }
+    _db.execute('INSERT OR REPLACE INTO bookmark VALUES(?,?,?,?,?)', [
+      id,
+      bookmark.itemId,
+      at,
+      device,
+      jsonEncode(body),
+    ]);
+  }
+
   // Exchange with the server
 
   // Provisional ids mean nothing to the server.
-  static const _sendable = "(item_id IS NULL OR item_id NOT LIKE 'file:%')";
+  bool get _bookmarkSupport => _meta('bookmarkSupport') == 1;
+  static const _knownItem = "(item_id IS NULL OR item_id NOT LIKE 'file:%')";
+  String get _sendable =>
+      _bookmarkSupport ? "$_knownItem AND type <> 'bookmarkAck'" : '$_knownItem AND bookmark_id IS NULL';
 
-  bool get hasUnsent => _db.select('SELECT 1 FROM change WHERE $_sendable LIMIT 1').isNotEmpty;
+  // Retry a failed first capability probe, and finish fetching a paged
+  // acknowledgement even if there is nothing left to upload.
+  bool get hasUnsent {
+    final filter = _meta('bookmarkSupport') == 0 ? 'AND bookmark_id IS NULL' : '';
+    return _db.select('SELECT 1 FROM change WHERE $_knownItem $filter LIMIT 1').isNotEmpty;
+  }
 
   /// The oldest unsent changes, within the limits of one request.
   ChangeBatch unsent({int maxCount = 10000, int maxBytes = 900 * 1024}) {
@@ -463,21 +639,48 @@ SELECT * FROM item WHERE id IN (
     return (ids: ids, changes: changes, more: false);
   }
 
-  /// Stores one answer to a request that carried the changes [sent]. Those are
-  /// finished, also the ones the server ignored. Changes made meanwhile have
-  /// other numbers and stay. Returns whether an item in the answer made older
-  /// changes ready to send.
+  /// Acknowledge supported changes by outbox number so edits made during
+  /// the request stay queued. True means sync needs another request for a
+  /// backfill or for changes that are now ready to send.
   bool apply(Map<String, dynamic> answer, {required List<int> sent, required int clockOffset}) {
     var moved = false;
     _transaction(() {
-      final delete = _db.prepare('DELETE FROM change WHERE id=?');
+      final bookmarks = answer['bookmarks'] as List?;
+      final supported = bookmarks != null;
+      final upgraded = supported && !_bookmarkSupport;
+      final backfill = upgraded && cursor != 0;
+      final paging = supported && answer['more'] == true;
+      // A pre-bookmark server ignores unknown changes individually. If it
+      // replaced a newer server mid-request, only acknowledge watch state.
+      final delete = _db.prepare(
+        supported && !paging
+            ? 'DELETE FROM change WHERE id=?'
+            : 'DELETE FROM change WHERE id=? AND bookmark_id IS NULL',
+      );
+      // Keep the overlay through pagination. Otherwise an accepted delete
+      // could briefly revive its old value before the tombstone arrives.
+      final acknowledge = paging
+          ? _db.prepare("UPDATE change SET type='bookmarkAck' WHERE id=? AND bookmark_id IS NOT NULL")
+          : null;
       try {
         for (final id in sent) {
           delete.execute([id]);
+          acknowledge?.execute([id]);
         }
       } finally {
         delete.close();
+        acknowledge?.close();
       }
+      if (supported) {
+        for (final json in bookmarks) {
+          _confirmBookmark(json as Map<String, dynamic>);
+        }
+        if (!backfill && !paging) _db.execute("DELETE FROM change WHERE type='bookmarkAck'");
+      }
+      // Persist the capability and cursor in the same transaction, so a
+      // restart resumes the backfill instead of skipping it or starting over.
+      _setMeta('bookmarkSupport', supported ? 1 : 0);
+      moved = backfill || (upgraded && hasUnsent);
       for (final json in answer['items'] as List) {
         final item = WatchItem.fromJson(json as Map<String, dynamic>);
         final file = item.file;
@@ -508,7 +711,7 @@ SELECT * FROM item WHERE id IN (
           jsonEncode(pref['choice']),
         ]);
       }
-      _setMeta('cursor', (answer['cursor'] as num).round());
+      _setMeta('cursor', backfill ? 0 : (answer['cursor'] as num).round());
       _setMeta('clockOffset', clockOffset);
     });
     notifyListeners();
