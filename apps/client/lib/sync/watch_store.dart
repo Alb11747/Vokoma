@@ -544,9 +544,19 @@ UNION ALL SELECT choice FROM series_pref WHERE series_key=? LIMIT 1
     required Duration position,
     required Duration duration,
     List<({int startMs, int endMs, RangeKind kind})> seen = const [],
+  }) => saveBroadcastProgress(itemId, position: position, duration: duration, seenByItem: {itemId: seen});
+
+  /// Saves one resume point and all ranges since the last save atomically.
+  /// [position] and [duration] are local to the active part [itemId]. Each
+  /// range is local to its owner, which may have no resume point of its own.
+  void saveBroadcastProgress(
+    String itemId, {
+    required Duration position,
+    required Duration duration,
+    required Map<String, List<({int startMs, int endMs, RangeKind kind})>> seenByItem,
   }) {
-    final id = resolve(itemId);
     _transaction(() {
+      final id = resolve(itemId);
       final known = _db.select('SELECT duration FROM item WHERE id=?', [id]).firstOrNull?['duration'] as int? ?? 0;
       final durationMs = max(known, duration.inMilliseconds);
       // A new number each time: the old one may be on its way to the server.
@@ -555,8 +565,11 @@ UNION ALL SELECT choice FROM series_pref WHERE series_key=? LIMIT 1
         'positionMs': max(0, position.inMilliseconds),
         'durationMs': durationMs > 0 && durationMs + 5000 >= position.inMilliseconds ? durationMs : null,
       });
-      for (final range in seen) {
-        _addRange(id, range.kind, range.startMs, range.endMs);
+      for (final entry in seenByItem.entries) {
+        final owner = entry.key == itemId ? id : resolve(entry.key);
+        for (final range in entry.value) {
+          _addRange(owner, range.kind, range.startMs, range.endMs);
+        }
       }
       _setMeta('lastItem', id);
     });
