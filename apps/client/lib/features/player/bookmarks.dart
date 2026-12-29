@@ -6,6 +6,7 @@ import '../../engine/player_engine.dart';
 import '../../format.dart';
 import '../../sync/sync_client.dart';
 import '../../sync/watch_store.dart';
+import 'broadcast.dart';
 import 'player_controller.dart';
 
 /// What the user has entered in the editor and not saved.
@@ -23,13 +24,14 @@ class BookmarkDraft {
 
 /// The bookmarks of the open video, by time.
 class PlayerBookmarks extends ValueNotifier<List<Bookmark>> {
-  PlayerBookmarks(this._sync, this._itemId) : super(const []) {
+  PlayerBookmarks(this._sync, this._itemId, {this.timeline}) : super(const []) {
     _sync.store.addListener(_read);
     _read();
   }
 
   final SyncClient _sync;
   final String _itemId;
+  final BroadcastTimeline? timeline;
 
   /// Set while the editor is open. The player closes the editor when the
   /// connection is lost, and opens it again with this.
@@ -39,8 +41,19 @@ class PlayerBookmarks extends ValueNotifier<List<Bookmark>> {
   // The item can get another id while the video is open.
   String get _item => _sync.store.resolve(_itemId);
 
-  void _read() =>
-      value = [..._sync.store.bookmarks(itemId: _item)]..sort((a, b) => a.positionMs.compareTo(b.positionMs));
+  int timeMs(Bookmark b) => timeline?.globalMs(b.itemId, b.positionMs) ?? b.positionMs;
+
+  void _read() {
+    final group = timeline;
+    value = [
+      if (group == null)
+        ..._sync.store.bookmarks(itemId: _item)
+      else
+        for (final part in group.parts)
+          for (final mark in _sync.store.bookmarks(itemId: part.itemId))
+            if (mark.positionMs >= 0 && mark.positionMs <= part.durationMs) mark,
+    ]..sort((a, b) => timeMs(a).compareTo(timeMs(b)));
+  }
 
   /// The subfolders in use for the same kind of video.
   List<String> get subfolders {
@@ -56,12 +69,20 @@ class PlayerBookmarks extends ValueNotifier<List<Bookmark>> {
     }.toList()..sort();
   }
 
-  void add(Duration position, {required String name, required String? subfolder}) =>
-      _write((store) => store.addBookmark(_item, positionMs: _ms(position), name: name, subfolder: subfolder));
+  void add(Duration position, {required String name, required String? subfolder}) {
+    final target = timeline?.locate(_ms(position));
+    _write((store) => store.addBookmark(
+      target?.part.itemId ?? _item,
+      positionMs: target?.positionMs ?? _ms(position),
+      name: name,
+      subfolder: subfolder,
+    ));
+  }
 
-  void edit(Bookmark bookmark, Duration position, {required String name, required String? subfolder}) => _write(
-    (store) => store.editBookmark(bookmark.bookmarkId, positionMs: _ms(position), name: name, subfolder: subfolder),
-  );
+  void edit(Bookmark bookmark, Duration position, {required String name, required String? subfolder}) {
+    final ms = timeline?.bookmarkLocalMs(bookmark.itemId, _ms(position)) ?? _ms(position);
+    _write((store) => store.editBookmark(bookmark.bookmarkId, positionMs: ms, name: name, subfolder: subfolder));
+  }
 
   void delete(Bookmark bookmark) => _write((store) => store.deleteBookmark(bookmark.bookmarkId));
 
@@ -110,7 +131,7 @@ class BookmarkPanel extends StatelessWidget {
   );
 
   Widget _tile(BuildContext context, Bookmark bookmark) {
-    final position = Duration(milliseconds: bookmark.positionMs);
+    final position = Duration(milliseconds: bookmarks.timeMs(bookmark));
     final time = formatDuration(position);
     final label = bookmark.name.isEmpty ? time : bookmark.name;
     final details = [if (bookmark.name.isNotEmpty) time, ?bookmark.subfolder].join('  ·  ');
@@ -253,9 +274,14 @@ class _EditorState extends State<_Editor> {
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Text('At ${formatDuration(_draft.position)}'),
-          if (_draft.bookmark != null)
+          if (_draft.bookmark != null &&
+              (widget.controller.activePart == null || widget.controller.activePart!.itemId == _draft.bookmark!.itemId))
             TextButton(
-              onPressed: () => setState(() => _draft.position = widget.controller.position),
+              onPressed: () {
+                final owner = widget.controller.activePart?.itemId;
+                if (owner != null && owner != _draft.bookmark!.itemId) return;
+                setState(() => _draft.position = widget.controller.position);
+              },
               child: const Text('Use current position'),
             ),
           TextFormField(

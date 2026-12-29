@@ -4,6 +4,7 @@ import 'dart:collection';
 import 'package:flutter/foundation.dart';
 
 import '../../engine/player_engine.dart';
+import 'broadcast.dart';
 import 'hotkeys.dart';
 import 'loudness.dart';
 import 'tracks.dart';
@@ -12,7 +13,14 @@ import 'tracks.dart';
 /// frame steps and touch seeks, holding, and track choices. Window actions
 /// (fullscreen, leaving) belong to the screen.
 class PlayerController {
-  PlayerController(this.engine, {TrackPreference? tracks, this.onTracksChosen})
+  PlayerController(
+    this.engine, {
+    TrackPreference? tracks,
+    this.onTracksChosen,
+    this.timeline,
+    this.activePart,
+    this.switchPart,
+  })
     : trackPreference = tracks ?? TrackPreference() {
     _positions = engine.positionStream.listen((position) {
       // A 0 can also be left from before the engine went to the start position.
@@ -24,6 +32,21 @@ class PlayerController {
   static const maxSpeed = 4.0;
 
   final PlayerEngine engine;
+  final BroadcastTimeline? timeline;
+  BroadcastPart? activePart;
+  final Future<void> Function(PartPosition target, bool play, bool Function() current, VoidCallback onOpened)? switchPart;
+  bool switching = false;
+  int _seekVersion = 0;
+  bool pauseRequested = false;
+
+  Duration get offset => Duration(milliseconds: activePart?.offsetMs ?? 0);
+  Duration get duration => timeline == null ? engine.duration : Duration(milliseconds: timeline!.durationMs);
+  Duration globalSample(Duration local) => timeline?.enginePosition(activePart!.itemId, local) ?? local;
+  Duration get localPosition => position - offset;
+  List<Chapter> get chapters => timeline == null
+      ? engine.chapters
+      : [for (final c in engine.chapters) Chapter(start: c.start + offset, title: c.title)];
+
   final TrackPreference trackPreference;
 
   /// Called after the user changed [trackPreference].
@@ -59,7 +82,7 @@ class PlayerController {
   double _gain = 0;
   bool _night = false;
 
-  ({Duration position, SeekMode mode})? _nextSeek;
+  ({Duration position, SeekMode mode, bool scrub, bool advance})? _nextSeek;
   Future<void>? _seeking;
   bool _disposed = false;
   late final StreamSubscription<Duration> _positions;
@@ -96,10 +119,10 @@ class PlayerController {
         return null;
       case SeekSection(:final forward):
         // Keep bookmarks out of the embedded chapter list used for intro skipping.
-        final markers = {for (final chapter in engine.chapters) chapter.start, ...bookmarks}.toList()..sort();
+        final markers = {for (final chapter in chapters) chapter.start, ...bookmarks}.toList()..sort();
         final at = position;
         final target = forward
-            ? markers.firstWhere((time) => time > at, orElse: () => engine.duration)
+            ? markers.firstWhere((time) => time > at, orElse: () => duration)
             : markers.lastWhere((time) => time < at, orElse: () => Duration.zero);
         // A zero duration can mean the end is still unknown.
         if (forward ? target > at : target < at) touchSeek(target, mode: SeekMode.exact);
@@ -146,7 +169,7 @@ class PlayerController {
   /// running, so releasing the key stops stepping at once instead of
   /// draining a backlog. Back steps cost 20–500 ms depending on the file.
   void step({required bool forward, bool isRepeat = false}) {
-    if (_disposed) return;
+    if (_disposed || switching) return;
     if (isRepeat && _stepping != null) return;
     _steps.add(forward);
     _stepping ??= _drainSteps();
@@ -181,7 +204,8 @@ class PlayerController {
 
   // A failed seek can settle at the old time after the stream was closed.
   Duration? _suspendedAt;
-  Duration get position => _suspendedAt ?? seekTarget.value ?? _openedAt ?? engine.position;
+  Duration get position => _suspendedAt ?? seekTarget.value ?? actualPosition;
+  Duration get actualPosition => _openedAt ?? globalSample(engine.position);
 
   /// Call right after the engine opened a file at [start].
   void opened(Duration start) {
@@ -192,7 +216,7 @@ class PlayerController {
   bool get scrubbing => _scrubResumes != null;
 
   Duration _inside(Duration position) {
-    final end = engine.duration;
+    final end = duration;
     return position < Duration.zero
         ? Duration.zero
         : end > Duration.zero && position > end
@@ -204,12 +228,25 @@ class PlayerController {
   void touchSeek(Duration position, {SeekMode mode = SeekMode.responsive}) =>
       _touchSeek(position, mode: mode, scrubbing: false);
 
-  void _touchSeek(Duration position, {required SeekMode mode, required bool scrubbing}) {
+  /// Only the screen can distinguish EOF from a broken network stream.
+  void advance({bool play = true}) {
+    final part = activePart!;
+    final end = Duration(milliseconds: part.offsetMs + part.durationMs);
+    if (end < duration && seekTarget.value == null && !scrubbing) {
+      _touchSeek(end, mode: SeekMode.exact, scrubbing: !play, advance: true);
+    }
+  }
+
+  void _touchSeek(Duration position, {required SeekMode mode, required bool scrubbing, bool advance = false}) {
     if (_disposed) return;
+    _seekVersion++;
     final target = _inside(position);
-    onSeek?.call(this.position, target, scrubbing: scrubbing);
-    if (_openedAt != null) _openedAt = target;
-    _nextSeek = (position: target, mode: mode);
+    // A cross-file target is only a proposal until its source is available.
+    if (timeline == null) {
+      onSeek?.call(this.position, target, scrubbing: scrubbing);
+      if (_openedAt != null) _openedAt = target;
+    }
+    _nextSeek = (position: target, mode: mode, scrub: scrubbing, advance: advance);
     seekTarget.value = target;
     _seeking ??= _drainSeeks();
   }
@@ -218,17 +255,39 @@ class PlayerController {
   Future<void> get seeksIdle => _seeking ?? Future.value();
 
   Future<void> _drainSeeks() async {
+    Duration? origin;
     try {
       for (var next = _nextSeek; next != null; next = _nextSeek) {
         _nextSeek = null;
-        await engine.seekAndSettle(next.position, mode: next.mode);
+        final target = timeline?.locate(next.position.inMilliseconds);
+        if (target != null && target.part != activePart) {
+          final from = origin ?? actualPosition;
+          final version = _seekVersion;
+          bool current() => !_disposed && version == _seekVersion;
+          switching = true;
+          final request = next;
+          final play = !_pausing && !request.scrub && (request.advance || (_wantedPlaying ?? engine.playing));
+          await switchPart!(target, play, current, () {
+            if (current() && !request.advance) onSeek?.call(from, request.position, scrubbing: request.scrub);
+          });
+          origin = current() ? null : from;
+          switching = false;
+          continue;
+        }
+        if (target != null) {
+          onSeek?.call(origin ?? actualPosition, next.position, scrubbing: next.scrub);
+          origin = null;
+          if (_openedAt != null) _openedAt = next.position;
+        }
+        await engine.seekAndSettle(next.position - offset, mode: next.mode);
         if (_disposed || _nextSeek != null) continue;
-        if ((engine.position - next.position).abs() > _missedBy) onSeekMissed?.call();
+        if ((globalSample(engine.position) - next.position).abs() > _missedBy) onSeekMissed?.call();
       }
     } catch (_) {
       // The engine rejects commands once it is disposed.
       if (!_disposed) rethrow;
     } finally {
+      switching = false;
       _seeking = null;
       if (!_disposed && _scrubResumes == null) seekTarget.value = null;
     }
@@ -265,11 +324,20 @@ class PlayerController {
     if (_disposed || resume == null) return;
     _scrubResumes = null;
     _touchSeek(position, mode: SeekMode.responsive, scrubbing: true);
-    if (resume) unawaited(engine.play());
+    if (resume) {
+      if (timeline == null) {
+        unawaited(engine.play());
+      } else {
+        final command = _toggle;
+        unawaited(seeksIdle.then((_) async {
+          if (!_disposed && command == _toggle && _suspendedAt == null && !scrubbing) await engine.play();
+        }));
+      }
+    }
   }
 
   void holdStart(double speed) {
-    if (_held != null || engine.state == EngineState.ended) return;
+    if (switching || _held != null || engine.state == EngineState.ended) return;
     _held = (speed: engine.speed, playing: engine.playing);
     unawaited(engine.setSpeed(speed));
     if (!engine.playing) unawaited(engine.play());
@@ -289,8 +357,10 @@ class PlayerController {
   int _toggle = 0;
 
   Future<void> togglePlay() async {
+    if (switching) return;
     final command = ++_toggle;
     _wantedPlaying = !(_wantedPlaying ?? engine.playing);
+    pauseRequested = !_wantedPlaying!;
     try {
       await engine.playOrPause();
     } finally {
@@ -304,6 +374,9 @@ class PlayerController {
 
   /// Pauses, also for after a touch that is in progress.
   Future<void> pause() {
+    _toggle++;
+    _wantedPlaying = null;
+    pauseRequested = true;
     _pausing = true;
     if (_held case final held?) _held = (speed: held.speed, playing: false);
     if (_scrubResumes != null) _scrubResumes = false;

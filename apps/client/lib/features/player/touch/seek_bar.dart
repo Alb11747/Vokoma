@@ -9,6 +9,7 @@ import '../../../engine/player_engine.dart';
 import '../../../format.dart';
 import '../../../sync/watch_state.dart';
 import '../../../sync/watch_store.dart';
+import '../broadcast.dart';
 import '../chapters.dart';
 import '../chat/heatmap.dart';
 import '../previews.dart';
@@ -22,6 +23,8 @@ class SeekBar extends StatefulWidget {
     required this.position,
     required this.duration,
     required this.chapters,
+    this.timeline,
+    this.activePart,
     this.watched = const [],
     this.bookmarks = const [],
     this.heatmap = const [],
@@ -36,6 +39,8 @@ class SeekBar extends StatefulWidget {
   final Duration position;
   final Duration duration;
   final List<Chapter> chapters;
+  final BroadcastTimeline? timeline;
+  final BroadcastPart? activePart;
   final List<WatchRange> watched;
   final List<Bookmark> bookmarks;
   final List<double> heatmap;
@@ -72,10 +77,12 @@ class _SeekBarState extends State<SeekBar> {
     super.dispose();
   }
 
+  int _timeMs(Bookmark b) => widget.timeline?.globalMs(b.itemId, b.positionMs) ?? b.positionMs;
+
   /// The name of the bookmark at [shown], as near as a mouse can point.
   String? _bookmarkAt(Duration shown, double width) {
     final near = widget.duration * (6 / width);
-    int distance(Bookmark b) => (b.positionMs - shown.inMilliseconds).abs();
+    int distance(Bookmark b) => (_timeMs(b) - shown.inMilliseconds).abs();
     final named = widget.bookmarks.where((b) => b.name.isNotEmpty && distance(b) <= near.inMilliseconds);
     return named.isEmpty ? null : named.reduce((a, b) => distance(b) < distance(a) ? b : a).name;
   }
@@ -90,6 +97,7 @@ class _SeekBarState extends State<SeekBar> {
   @override
   Widget build(BuildContext context) {
     final total = widget.duration;
+    final part = widget.activePart;
     final position = _drag ?? widget.position;
     final fraction = total > Duration.zero ? (position.inMicroseconds / total.inMicroseconds).clamp(0.0, 1.0) : 0.0;
     final shown = _drag ?? _hover;
@@ -139,8 +147,8 @@ class _SeekBarState extends State<SeekBar> {
                   if (widget.heatmap.isNotEmpty)
                     Positioned(
                       bottom: 20,
-                      left: 0,
-                      right: 0,
+                      left: part == null ? 0 : width * part.offsetMs / total.inMilliseconds,
+                      width: part == null ? width : width * part.durationMs / total.inMilliseconds,
                       height: 24,
                       child: IgnorePointer(
                         child: RepaintBoundary(child: CustomPaint(painter: ChatHeatmap(widget.heatmap))),
@@ -159,7 +167,7 @@ class _SeekBarState extends State<SeekBar> {
                       marks: [
                         if (enabled)
                           for (final b in widget.bookmarks)
-                            if (b.positionMs <= total.inMilliseconds) b.positionMs / total.inMilliseconds,
+                            if (_timeMs(b) <= total.inMilliseconds) _timeMs(b) / total.inMilliseconds,
                       ],
                       watched: enabled ? widget.watched : const [],
                       durationMs: total.inMilliseconds,

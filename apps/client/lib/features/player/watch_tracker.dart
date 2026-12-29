@@ -79,8 +79,10 @@ class WatchTracker {
   /// The user jumps forward or back from what was shown. A jump made before
   /// the last one has landed starts at the target of that one: while an arrow
   /// key is held, [from] is still the old position.
-  void jump(Duration from, Duration to) {
-    if (_target case final target?) {
+  /// With [absolute] the caller already resolved the target on a cumulative
+  /// timeline. Rebasing it again could credit time beyond the last part.
+  void jump(Duration from, Duration to, {bool absolute = false}) {
+    if (_target case final target? when !absolute) {
       to = target + (to - from);
       from = target;
     }

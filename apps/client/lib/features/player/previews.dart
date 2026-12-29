@@ -5,6 +5,7 @@ import 'dart:ui' as ui;
 import 'package:flutter/foundation.dart';
 
 import '../../api/api.dart';
+import 'broadcast.dart';
 
 /// Preview images of a video, as the server describes them: JPEG sheets of
 /// many images, one after the other in one file.
@@ -52,10 +53,11 @@ typedef PreviewFrame = ({ui.Image? image, ui.Rect place});
 /// Nothing here may disturb playback. Whatever goes wrong, the seek bar just
 /// has no images.
 class Previews extends ChangeNotifier {
-  Previews(this._api, this._fileId, {Map<String, dynamic>? saved, this.imageFile, required this.mayLoad}) {
+  Previews(this._api, this._fileId, {Map<String, dynamic>? saved, this.imageFile, this.part, required this.mayLoad}) {
     if (saved != null) _use(saved);
   }
 
+  final BroadcastPart? part;
   final Api _api;
   final String _fileId;
 
@@ -175,6 +177,10 @@ class Previews extends ChangeNotifier {
   PreviewFrame? frame(Duration position) {
     final images = _images;
     if (images == null || images.count < 1) return null;
+    if (part case final active?) {
+      position -= Duration(milliseconds: active.offsetMs);
+      if (position.isNegative || position.inMilliseconds >= active.durationMs) return null;
+    }
     final (:sheet, :place) = images.at(position);
     final image = _sheets.remove(sheet);
     if (image != null) {

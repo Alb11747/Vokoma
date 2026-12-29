@@ -54,7 +54,7 @@ class _ChatLayoutState extends State<ChatLayout> {
   @override
   void didUpdateWidget(ChatLayout oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (widget.enabled != oldWidget.enabled) {
+    if (widget.enabled != oldWidget.enabled || widget.fileId != oldWidget.fileId) {
       _stop();
       _state = 'none';
       _heatmap = const [];
@@ -156,6 +156,7 @@ class _ChatLayoutState extends State<ChatLayout> {
                       left: portrait,
                       child: switch (_state) {
                         'ready' => ChatPanel(
+                          key: ValueKey(widget.fileId),
                           api: widget.api,
                           fileId: widget.fileId,
                           controller: widget.controller,

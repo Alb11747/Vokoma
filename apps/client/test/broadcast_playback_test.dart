@@ -1,0 +1,434 @@
+import 'dart:async';
+
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+import 'package:vokoma/api/api.dart';
+import 'package:vokoma/engine/player_engine.dart';
+import 'package:vokoma/features/browser/continue_watching.dart';
+import 'package:vokoma/features/downloads/downloads.dart';
+import 'package:vokoma/features/player/bookmarks.dart';
+import 'package:vokoma/features/player/broadcast.dart';
+import 'package:vokoma/features/player/broadcast_session.dart';
+import 'package:vokoma/features/player/player_controller.dart';
+import 'package:vokoma/features/player/player_screen.dart';
+import 'package:vokoma/features/player/player_settings.dart';
+import 'package:vokoma/features/player/touch/touch_player.dart';
+import 'package:vokoma/platform/player_host.dart';
+import 'package:vokoma/sync/sync_client.dart';
+import 'package:vokoma/sync/watch_state.dart';
+import 'package:vokoma/sync/watch_store.dart';
+
+import 'fake_engine.dart';
+
+class _Offline implements Api {
+  @override
+  String get deviceId => 'here';
+  @override
+  dynamic noSuchMethod(Invocation invocation) => throw const ApiException(404, 'unavailable', '');
+}
+
+class _Library extends _Offline {
+  final requests = <String>[];
+  late Future<Json?> lookup;
+
+  @override
+  Future<Json?> broadcastMetadata(String itemId) async {
+    requests.add('broadcast $itemId');
+    return lookup;
+  }
+
+  @override
+  Future<Json> readMetadata(String fileId) async {
+    requests.add('metadata $fileId');
+    throw const ApiException(404, 'missing', '');
+  }
+
+  @override
+  Future<Json> previews(String fileId, {required Future<void> abort}) async {
+    requests.add('previews $fileId');
+    throw const ApiException(404, 'missing', '');
+  }
+}
+
+class _Copies extends Downloads {
+  _Copies(WatchStore store) : super(Uri.https('media.example'), store);
+  int snapshots = 0;
+
+  @override
+  Future<void> command(String action, [Json args = const {}]) async {
+    if (action == 'snapshot') {
+      snapshots++;
+      snapshotAvailable = true;
+    }
+  }
+}
+
+class _Sync extends SyncClient {
+  _Sync(WatchStore store) : super(_Offline(), store);
+  final events = StreamController<SyncedPosition>.broadcast(sync: true);
+  @override
+  Stream<SyncedPosition> get positions => events.stream;
+
+  @override
+  void close() {
+    unawaited(events.close());
+    super.close();
+  }
+
+  @override
+  Future<SyncResult> sync() async => SyncResult.ok;
+}
+
+void main() {
+  final metadata = <String, dynamic>{
+    'revision': 'first',
+    'durationMs': 90000,
+    'watched': false,
+    'parts': [
+      for (var i = 0; i < 3; i++)
+        {'itemId': 'i$i', 'fileId': 'f$i', 'durationMs': 30000, 'offsetMs': i * 30000},
+    ],
+  };
+  final timeline = BroadcastTimeline.fromJson('i0', metadata);
+  const place = MediaPlace('r', 'folder', kind: 'stream');
+  final files = {
+    for (final p in timeline.parts)
+      p.itemId: (FileEntry('${p.fileId}.ts', fileId: p.fileId, itemId: p.itemId, sizeBytes: 1), place),
+  };
+  PartSource source(BroadcastPart part) => (
+    file: files[part.itemId]!.$1,
+    place: place,
+    local: Uri.file('/generated/${part.fileId}.ts'),
+    previews: null,
+    image: null,
+  );
+
+  late FakeEngine engine;
+  late WatchStore store;
+  late _Sync sync;
+  late PlayerController controller;
+
+  setUp(() {
+    SharedPreferences.setMockInitialValues({});
+    PlayerSettings.reset();
+    engine = FakeEngine()..duration = const Duration(seconds: 30);
+    store = WatchStore.inMemory();
+    for (final entry in files.entries) {
+      store.remember(entry.key, entry.value.$1, place);
+    }
+    sync = _Sync(store);
+    final previous = PlayerScreen.createEngine;
+    PlayerScreen.createEngine = () => engine;
+    addTearDown(() {
+      PlayerScreen.createEngine = previous;
+      sync.close();
+      store.dispose();
+    });
+  });
+
+  Future<void> open(WidgetTester tester, {bool play = false, Future<PartSource?> Function(BroadcastPart)? resolve}) async {
+    final first = source(timeline.parts.first);
+    const start = Duration(seconds: 20);
+    final session = BroadcastSession(timeline, files, first, start, resolve ?? (part) async => source(part));
+    final settings = await PlayerSettings.load();
+    await tester.pumpWidget(MaterialApp(
+      home: PlayerScreen(
+        api: _Offline(),
+        file: first.file,
+        itemId: 'i0',
+        place: place,
+        localFile: first.local,
+        start: start,
+        play: play,
+        settings: settings,
+        broadcast: session,
+        sync: sync,
+        releasePlayback: () {},
+      ),
+    ));
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 1));
+    controller = tester.widget<TouchPlayer>(find.byType(TouchPlayer)).controller;
+  }
+
+  Future<(_Library, _Copies)> playSaved(WidgetTester tester, {
+    bool requireLocal = false,
+    bool play = true,
+    Future<Json?>? lookup,
+    Duration? start,
+  }) async {
+    const file = FileEntry('[2026-01-01T00-00-00.000Z] sample - test.ts', fileId: 'f0', itemId: 'i0', sizeBytes: 1);
+    final api = _Library()..lookup = lookup ?? Future.value(metadata);
+    final copies = _Copies(store)
+      ..state = {
+        'items': [
+          {...describeFile(file, place), 'status': 'completed', 'path': '/generated/f0.ts'},
+        ],
+      };
+    addTearDown(copies.dispose);
+    await tester.pumpWidget(const MaterialApp(home: Scaffold(body: Text('Open'))));
+    final context = tester.element(find.text('Open'));
+    unawaited(playFile(context, api, file, copies, sync: sync, place: place, requireLocal: requireLocal, play: play, start: start));
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 1));
+    await tester.pump(const Duration(seconds: 1));
+    return (api, copies);
+  }
+
+  test('Continue and lastHere use the newest group position before filtering individual files', () {
+    WatchItem saved(String id, int ms, int at) => WatchItem(
+      itemId: id,
+      name: id,
+      file: files[id]!.$1,
+      place: place,
+      durationMs: 30000,
+      position: (ms: ms, at: at),
+    );
+    List<WatchItem> project(BroadcastTimeline group, WatchItem latest) =>
+        projectRecent([latest, saved('i0', 500, 1)], {for (final part in group.parts) part.itemId: group});
+    WatchItem? startup(List<WatchItem> items) => itemToOpen(
+      items,
+      onStart: OnStart.lastHere,
+      lastHere: 'i0',
+      isSaved: (_) => true,
+      unmetered: false,
+      serverReachable: true,
+    );
+    final boundary = project(timeline, saved('i1', 30000, 2));
+    expect(itemsToContinue(boundary).single.position!.ms, 60000);
+    expect(startup(boundary)!.position!.ms, 60000);
+    expect(timeline.locate(60000).part.itemId, 'i2');
+    final watched = BroadcastTimeline.fromJson('i0', {...metadata, 'watched': true});
+    for (final items in [project(timeline, saved('i2', 30000, 2)), project(watched, saved('i1', 10, 2))]) {
+      expect(itemsToContinue(items), isEmpty);
+      expect(startup(items), isNull);
+    }
+  });
+
+  testWidgets('manual replay of a completed broadcast starts at the beginning', (tester) async {
+    store.saveProgress('i2', position: const Duration(seconds: 30), duration: const Duration(seconds: 30));
+    await playSaved(tester);
+    expect(tester.widget<PlayerScreen>(find.byType(PlayerScreen)).broadcast, isNotNull);
+    expect(engine.calls.first, 'open f0.ts 0');
+    await tester.pumpWidget(const SizedBox());
+    await tester.pump();
+  });
+
+  testWidgets('an explicit target in a watched broadcast wins over replay', (tester) async {
+    await playSaved(tester, lookup: Future.value({...metadata, 'watched': true}), start: const Duration(seconds: 9));
+    expect(engine.calls.first, 'open f0.ts 9');
+    await tester.pumpWidget(const SizedBox());
+    await tester.pump();
+  });
+
+  testWidgets('a delayed switch superseded by a seek back earns no credit', (tester) async {
+    final pending = Completer<PartSource?>();
+    await open(tester, resolve: (_) => pending.future);
+    controller.touchSeek(const Duration(seconds: 31));
+    await tester.pump();
+    controller.touchSeek(const Duration(seconds: 20));
+    pending.complete(source(timeline.parts[1]));
+    await tester.pump();
+    engine.finishSeek();
+    await tester.pump(const Duration(seconds: 2));
+    expect(engine.calls.where((c) => c.startsWith('open ')), ['open f0.ts 20']);
+    expect(store.item('i0')!.ranges, isEmpty);
+    expect(store.item('i1')!.ranges, isEmpty);
+    expect(store.item('i1')!.position, isNull);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('remote offers use the latest timestamp across the frozen group', (tester) async {
+    await open(tester);
+    void send(String id, int at) {
+      store.now = () => at;
+      store.saveProgress(id, position: const Duration(seconds: 5), duration: const Duration(seconds: 30));
+      sync.events.add((itemId: id, at: at, ms: 5000, deviceId: 'remote'));
+    }
+    send('i2', 100);
+    await tester.pump();
+    expect(tester.widget<ContinueOffer>(find.byType(ContinueOffer)).target, const Duration(seconds: 65));
+    send('i1', 90);
+    await tester.pump();
+    expect(tester.widget<ContinueOffer>(find.byType(ContinueOffer)).target, const Duration(seconds: 65));
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('playing false before EOF still advances and retry resolves the next file again', (tester) async {
+    var calls = 0;
+    await open(tester, play: true, resolve: (part) async => ++calls == 1 ? null : source(part));
+    engine.position = engine.duration;
+    engine.positions.add(engine.duration);
+    await engine.pause();
+    engine.ended = true;
+    engine.states.add(EngineState.ended);
+    await tester.pump();
+    await tester.pump();
+    expect(find.byType(CannotPlayPanel), findsOneWidget);
+    await tester.tap(find.text('Try again'));
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 1));
+    expect(engine.calls.where((c) => c.startsWith('open ')), ['open f0.ts 20', 'open f1.ts 0']);
+    expect(engine.playing, isTrue);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('explicit Downloads playback skips lookup and stays local', (tester) async {
+    final (api, _) = await playSaved(tester, requireLocal: true);
+    expect(api.requests, isEmpty);
+    expect(tester.widget<PlayerScreen>(find.byType(PlayerScreen)).broadcast, isNull);
+    expect(engine.uri?.scheme, 'file');
+    await tester.pumpWidget(const SizedBox());
+    await tester.pump();
+  });
+
+  testWidgets('an unanswered lookup cannot hold a saved recording indefinitely', (tester) async {
+    final lookup = Completer<Json?>();
+    await playSaved(tester, lookup: lookup.future);
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 1));
+    expect(engine.uri?.scheme, 'file');
+    lookup.complete(metadata);
+    await tester.pump();
+    expect(tester.widget<PlayerScreen>(find.byType(PlayerScreen)).broadcast, isNull);
+    await tester.pumpWidget(const SizedBox());
+    await tester.pump();
+  });
+
+  testWidgets('an incomplete group falls back to the selected recording', (tester) async {
+    await playSaved(tester, lookup: Future.value({...metadata, 'durationMs': 91000}));
+    expect(tester.widget<PlayerScreen>(find.byType(PlayerScreen)).broadcast, isNull);
+    expect(engine.uri?.pathSegments.last, 'f0.ts');
+    await tester.pumpWidget(const SizedBox());
+    await tester.pump();
+  });
+
+  testWidgets('automatic startup never replaces a saved file with an unsaved resume', (tester) async {
+    store.saveProgress('i2', position: const Duration(seconds: 3), duration: const Duration(seconds: 30));
+    final (api, _) = await playSaved(tester, play: false);
+    expect(api.requests, ['broadcast i0']);
+    expect(engine.uri?.pathSegments.last, 'f0.ts');
+    expect(engine.playing, isFalse);
+    await tester.pumpWidget(const SizedBox());
+    await tester.pump();
+  });
+
+  testWidgets('a saved-to-stream switch checks downloads and waits for metered consent', (tester) async {
+    final (api, copies) = await playSaved(tester);
+    final host = tester.state(find.byType(PlayerScreen)) as PlayerHostEvents;
+    host.onNetwork(false);
+    controller = tester.widget<TouchPlayer>(find.byType(TouchPlayer)).controller;
+    controller.touchSeek(const Duration(seconds: 31));
+    await tester.pump();
+    await tester.pump();
+    expect(copies.snapshots, 2);
+    expect(find.byType(MeteredNetworkPanel), findsOneWidget);
+    expect(api.requests, ['broadcast i0']);
+    expect(engine.calls.where((c) => c.startsWith('open ')), ['open f0.ts 0']);
+    expect(store.item('i1')!.position, isNull);
+    await tester.pumpWidget(const SizedBox());
+    await tester.pump();
+  });
+
+  testWidgets('paused cross-part seek stores local position and splits a global skim', (tester) async {
+    await open(tester);
+    controller.touchSeek(const Duration(seconds: 65));
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 1));
+    expect(engine.calls, contains('open f2.ts 5'));
+    expect(engine.playing, isFalse);
+    expect(controller.position, const Duration(seconds: 65));
+    expect(controller.duration, const Duration(seconds: 90));
+    expect(store.item('i2')!.position!.ms, 5000);
+    expect(store.item('i1')!.position, isNull);
+    expect(store.item('i0')!.ranges.single.startMs, 20000);
+    expect(store.item('i1')!.ranges.single.endMs, 30000);
+    expect(store.item('i2')!.ranges.single.kind, RangeKind.skimmed);
+    engine.chapters = const [Chapter(start: Duration(seconds: 2))];
+    expect(controller.chapters.single.start, const Duration(seconds: 62));
+    controller.touchSeek(const Duration(seconds: 69));
+    expect(engine.calls.last, 'settle 9 responsive');
+    engine.finishSeek();
+    await tester.pump();
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('a long jump and a cross-part scrub do not earn watch credit', (tester) async {
+    await open(tester);
+    controller.touchSeek(const Duration(seconds: 66));
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 1));
+    expect(store.item('i2')!.position!.ms, 6000);
+    controller.scrubStart();
+    controller.scrubEnd(const Duration(seconds: 29));
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 1));
+    expect(engine.playing, isFalse);
+    expect(store.item('i0')!.position!.ms, 29000);
+    for (final part in timeline.parts) {
+      expect(store.item(part.itemId)!.ranges, isEmpty);
+    }
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('only a genuine intermediate EOF advances and a stale EOF cannot skip another file', (tester) async {
+    await open(tester, play: true);
+    engine
+      ..position = engine.duration
+      ..positions.add(engine.duration)
+      ..ended = true
+      ..states.add(EngineState.ended);
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 1));
+    expect(engine.calls, contains('open f1.ts 0'));
+    expect(engine.playing, isTrue);
+    engine.states.add(EngineState.ended);
+    await tester.pump();
+    expect(engine.calls.where((c) => c.startsWith('open ')), hasLength(2));
+    expect(controller.position, const Duration(seconds: 30));
+    engine
+      ..position = const Duration(seconds: 4)
+      ..ended = true
+      ..states.add(EngineState.ended);
+    await tester.pump();
+    expect(find.byType(CannotPlayPanel), findsOneWidget);
+    expect(engine.calls.where((c) => c.startsWith('open ')), hasLength(2));
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('missing local part cannot become a stream or earn a skim', (tester) async {
+    await open(tester, resolve: (_) async => null);
+    controller.touchSeek(const Duration(seconds: 31));
+    await tester.pump();
+    expect(engine.calls.where((c) => c.startsWith('open ')), hasLength(1));
+    expect(store.item('i1')!.position, isNull);
+    expect(store.item('i0')!.ranges, isEmpty);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('a download snapshot arriving after close cannot reopen playback', (tester) async {
+    final pending = Completer<PartSource?>();
+    await open(tester, resolve: (_) => pending.future);
+    controller.touchSeek(const Duration(seconds: 32));
+    await tester.pump();
+    await tester.pumpWidget(const SizedBox());
+    pending.complete(source(timeline.parts[1]));
+    await tester.pump();
+    expect(engine.calls.where((c) => c.startsWith('open ')), hasLength(1));
+  });
+
+  test('bookmark edits keep the original owner even at an internal endpoint', () async {
+    final marks = PlayerBookmarks(sync, 'i0', timeline: timeline);
+    addTearDown(marks.dispose);
+    store.addBookmark('i0', positionMs: 30000);
+    marks.add(const Duration(seconds: 30), name: 'next', subfolder: null);
+    await Future<void>.delayed(Duration.zero);
+    final old = marks.value.singleWhere((b) => b.itemId == 'i0');
+    marks.edit(old, const Duration(seconds: 30), name: 'previous', subfolder: null);
+    await Future<void>.delayed(Duration.zero);
+    expect(marks.value.map(marks.timeMs), [30000, 30000]);
+    expect(store.bookmarks(itemId: 'i0').single.positionMs, 30000);
+    expect(store.bookmarks(itemId: 'i1').single.positionMs, 0);
+  });
+}

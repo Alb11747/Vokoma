@@ -16,6 +16,7 @@ import '../benchmark/results.dart';
 import '../bookmarks/bookmarks_screen.dart';
 import '../downloads/downloads.dart';
 import '../downloads/downloads_screen.dart';
+import '../player/broadcast.dart';
 import '../player/player_settings.dart';
 import '../../platform/player_host.dart';
 import '../../sync/sync_client.dart';
@@ -69,6 +70,61 @@ class _BrowserScreenState extends State<BrowserScreen> {
 
   WatchStore get _store => widget.sync.store;
 
+  Map<String, BroadcastTimeline> _groups = {};
+  String? _groupKey;
+  Future<void>? _discovering;
+
+  // Bound discovery independently of the number of rows or rebuilds. Share
+  // in-flight work with startup and resolve lastHere even outside the lane.
+  Future<void> _discover() {
+    final recent = _store.recent();
+    final candidates = recent.where((i) => i.isStream && i.file != null &&
+        !i.itemId.startsWith('file:') && broadcastCandidate(i.file!.name));
+    final lastHere = _store.lastItemHere;
+    final ids = {
+      ...candidates.take(2).map((i) => i.itemId),
+      for (final item in candidates) if (item.itemId == lastHere) item.itemId,
+    };
+    final key = jsonEncode([
+      widget.sync.result.value == SyncResult.failed,
+      for (final i in candidates) if (ids.contains(i.itemId)) [i.itemId, i.file!.fileId, i.position?.at, i.watched, i.markedWatchedAt, i.markedUnwatchedAt],
+    ]);
+    if (key == _groupKey) return _discovering ?? Future.value();
+    _groupKey = key;
+    _groups = {};
+    if (ids.isEmpty || widget.sync.result.value == SyncResult.failed) return _discovering = Future<void>.value();
+    return _discovering = _loadGroups(ids, key);
+  }
+
+  Future<void> _loadGroups(Set<String> ids, String key) async {
+    final api = widget.api;
+    final groups = <String, BroadcastTimeline>{};
+    await Future.wait(ids.map((id) async {
+      try {
+        final group = await api.broadcast(id).timeout(BrowserScreen.syncWait);
+        if (group == null) return;
+        for (final part in group.parts) {
+          groups[part.itemId] = group;
+        }
+      } on Exception catch (error) {
+        debugPrint('Standalone Continue entry: ${error.runtimeType}');
+      }
+    }));
+    if (mounted && key == _groupKey) setState(() => _groups = groups);
+  }
+
+  void _refreshGroups() {
+    if (mounted && ModalRoute.of(context)?.isCurrent == true) unawaited(_discover());
+  }
+
+  bool _resumeSaved(WatchItem item) {
+    final group = _groups[item.itemId];
+    if (group == null) return _isSaved(item);
+    final part = group.locate(item.position!.ms).part;
+    final copies = _downloads?.index();
+    return copies != null && preferredDownload(copies, part.fileId, part.itemId)?['status'] == 'completed';
+  }
+
   @override
   void initState() {
     super.initState();
@@ -79,6 +135,9 @@ class _BrowserScreenState extends State<BrowserScreen> {
       unawaited(ready.then((_) => _identifyDownloads(downloads)));
     }
     _reload();
+    _store.addListener(_refreshGroups);
+    widget.sync.result.addListener(_refreshGroups);
+    unawaited(_discover());
     if (widget.openLastAfter case final after?) unawaited(_openLast(after, ready));
   }
 
@@ -89,6 +148,14 @@ class _BrowserScreenState extends State<BrowserScreen> {
     final synced = widget.sync.settled.timeout(BrowserScreen.syncWait, onTimeout: () => null);
     await Future.wait([after, downloadsReady]);
     final result = await synced;
+    if (!mounted || _touched) return;
+    final recent = _store.recent();
+    final lastHere = _store.lastItemHere;
+    final last = settings.onStart == OnStart.lastHere
+        ? recent.where((i) => i.itemId == lastHere).firstOrNull
+        : recent.firstOrNull;
+    if (last != null && last.isStream && last.file != null && broadcastCandidate(last.file!.name)) await _discover();
+    if (!mounted || _touched) return;
     final unmetered = await widget.unmetered();
     if (!mounted || _touched || !(ModalRoute.of(context)?.isCurrent ?? true)) return;
     // Installing an update can take long, and the user can have left the app.
@@ -96,14 +163,16 @@ class _BrowserScreenState extends State<BrowserScreen> {
     final lifecycle = WidgetsBinding.instance.lifecycleState;
     if (lifecycle != null && lifecycle != AppLifecycleState.resumed && lifecycle != AppLifecycleState.inactive) return;
     final item = itemToOpen(
-      _store.recent(),
+      projectRecent(_store.recent(), _groups),
       onStart: settings.onStart,
       lastHere: _store.lastItemHere,
-      isSaved: _isSaved,
+      isSaved: _resumeSaved,
       unmetered: unmetered,
       serverReachable: result != SyncResult.failed,
     );
-    if (item != null) await _openItem(item, play: false);
+    if (item != null) {
+      await _openItem(item, play: false, savedOnly: unmetered != true || result == SyncResult.failed);
+    }
   }
 
   /// Resolve whole automatic folders first (also works with older servers),
@@ -163,7 +232,7 @@ class _BrowserScreenState extends State<BrowserScreen> {
   bool _isSaved(WatchItem item) => _copyOf(item)?['status'] == 'completed';
 
   /// [at] is where to start instead of where the user left it.
-  Future<void> _openItem(WatchItem item, {bool play = true, Duration? at}) async {
+  Future<void> _openItem(WatchItem item, {bool play = true, Duration? at, bool savedOnly = false}) async {
     final copy = _copyOf(item);
     final file = item.file ?? (copy == null ? null : asFile({...copy, 'itemId': item.itemId}));
     if (file == null) {
@@ -179,11 +248,18 @@ class _BrowserScreenState extends State<BrowserScreen> {
       _downloads,
       sync: widget.sync,
       place: item.place,
+      verified: at == null ? _groups[item.itemId] : null,
+      discover: play,
+      savedOnly: savedOnly,
       requireLocal: item.file == null,
       play: play,
       start: at,
       onDownloads: _onDownloads,
     );
+    if (mounted) {
+      _groupKey = null;
+      _refreshGroups();
+    }
   }
 
   /// A download can still lead to a video that the server has not sent yet.
@@ -212,6 +288,8 @@ class _BrowserScreenState extends State<BrowserScreen> {
 
   @override
   void dispose() {
+    _store.removeListener(_refreshGroups);
+    widget.sync.result.removeListener(_refreshGroups);
     _downloads?.dispose();
     super.dispose();
   }
@@ -433,14 +511,14 @@ class _BrowserScreenState extends State<BrowserScreen> {
       ListenableBuilder(
         listenable: Listenable.merge([_store, _downloads, widget.sync.result]),
         builder: (context, _) {
-          final items = itemsToContinue(_store.recent());
+          final items = itemsToContinue(projectRecent(_store.recent(), _groups));
           final saved = _downloads?.rows.where((row) => row['status'] == 'completed').length ?? 0;
           return Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               if (items.isNotEmpty) ...[
                 _Heading('Continue', note: _syncNote()),
-                ContinueRow(items: items, isSaved: _isSaved, onOpen: _openItem),
+                ContinueRow(items: items, isSaved: _resumeSaved, onOpen: _openItem),
               ],
               if (_downloads case final downloads?)
                 ListTile(

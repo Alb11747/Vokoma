@@ -7,6 +7,8 @@ import 'watch_tracker.dart';
 typedef BroadcastPart = ({String itemId, String fileId, int durationMs, int offsetMs});
 typedef PartPosition = ({BroadcastPart part, int positionMs});
 
+bool broadcastCandidate(String name) => RegExp(r'^\[\d{4}-\d\d-\d\dT').hasMatch(name);
+
 extension BroadcastApi on Api {
   /// Call once when opening an item. Keep the returned snapshot through all
   /// file switches, even if a later lookup returns a different revision.
@@ -109,7 +111,9 @@ final class BroadcastTimeline {
 
   /// Use raw positions, since finishing an intermediate file is not finishing
   /// the broadcast. Equal timestamps at a file switch prefer the later part.
-  int? latestResumeMs(Iterable<WatchItem> items) {
+  int? latestResumeMs(Iterable<WatchItem> items) => latestPosition(items)?.ms;
+
+  ({int ms, int at})? latestPosition(Iterable<WatchItem> items) {
     int? latestAt, result;
     for (final item in items) {
       final position = item.position;
@@ -122,8 +126,13 @@ final class BroadcastTimeline {
         result = ms;
       }
     }
-    return result;
+    return latestAt == null ? null : (ms: result!, at: latestAt);
   }
+
+  // Apply the usual near-end rule only inside the last file. Even a very
+  // short last part has a playable start at the preceding endpoint.
+  bool completeAt(int ms) => watched || ms == durationMs ||
+      (ms > parts.last.offsetMs && durationMs - ms <= min(60000, durationMs * .02));
 
   /// Feed one [WatchTracker] global positions and jumps, then split its
   /// take() output. This applies the 45 s limit once per jump, even across

@@ -186,7 +186,7 @@ class _TouchPlayerState extends State<TouchPlayer> implements TouchActions {
   }
 
   void _updateSection() {
-    final section = skipAt(_sections, _controller.position);
+    final section = skipAt(_sections, _controller.localPosition);
     if (section?.start == _section?.start && section?.label == _section?.label) return;
     _sectionTimer?.cancel();
     setState(() {
@@ -359,7 +359,7 @@ class _TouchPlayerState extends State<TouchPlayer> implements TouchActions {
                     padding: const EdgeInsets.only(bottom: 100),
                     child: FilledButton.tonal(
                       onPressed: () {
-                        _controller.touchSeek(section.end, mode: SeekMode.exact);
+                        _controller.touchSeek(_controller.offset + section.end, mode: SeekMode.exact);
                         _updateSection();
                       },
                       child: Text(section.label),
@@ -499,14 +499,16 @@ class _TouchPlayerState extends State<TouchPlayer> implements TouchActions {
       stream: _engine.positionStream,
       builder: (context, _) {
         final position = _controller.position;
-        final chapter = chapterAt(_engine.chapters, position)?.title ?? '';
+        final chapter = chapterAt(_controller.chapters, position)?.title ?? '';
         return Column(
           mainAxisSize: MainAxisSize.min,
           children: [
             SeekBar(
               position: position,
-              duration: _engine.duration,
-              chapters: _engine.chapters,
+              duration: _controller.duration,
+              chapters: _controller.chapters,
+              timeline: _controller.timeline,
+              activePart: _controller.activePart,
               watched: widget.watched?.value ?? const [],
               bookmarks: widget.bookmarks?.value ?? const [],
               heatmap: widget.heatmap,
@@ -534,7 +536,7 @@ class _TouchPlayerState extends State<TouchPlayer> implements TouchActions {
                   child: IgnorePointer(
                     child: Text(
                       [
-                        '${formatDuration(position)} / ${formatDuration(_engine.duration)}',
+                        '${formatDuration(position)} / ${formatDuration(_controller.duration)}',
                         if (chapter.isNotEmpty) chapter,
                       ].join('  ·  '),
                       maxLines: 1,

@@ -18,13 +18,15 @@ class WatchRecorder {
     _subscriptions = [
       engine.positionStream.listen((position) {
         if (!_recording) return;
-        _tracker.position(position, playing: engine.playing, speed: engine.speed);
+        _tracker.position(_controller.globalSample(position), playing: engine.playing, speed: engine.speed);
         // The position still moves a little after a pause, and with frame
         // steps. Saved only when the app is left, maybe hours later, it would
         // count as newer than what another device did in between.
         if (!engine.playing && _touched) _saveSoon();
       }),
-      engine.seekingStream.listen((seeking) => _tracker.seeking = seeking),
+      engine.seekingStream.listen((seeking) {
+        if (_recording) _tracker.seeking = seeking;
+      }),
       engine.playingStream.listen(_onPlaying),
     ];
     _sync.store.addListener(_showRanges);
@@ -61,6 +63,7 @@ class WatchRecorder {
   /// its start, must not make it the last one played.
   bool _touched = false;
   Duration? _saved;
+  String? _savedOwner;
 
   /// Seen but not saved because of an error. The next save tries again.
   List<SeenRange> _unsaved = const [];
@@ -102,7 +105,7 @@ class WatchRecorder {
   void _onSeek(Duration from, Duration to, {required bool scrubbing}) {
     if (!_recording) return;
     _touched = true;
-    scrubbing ? _tracker.scrub() : _tracker.jump(from, to);
+    scrubbing ? _tracker.scrub() : _tracker.jump(from, to, absolute: _controller.timeline != null);
     // While the finger moves nothing is saved: the user may still go back.
     if (!scrubbing) save(at: to);
     _saveSoon();
@@ -123,12 +126,24 @@ class WatchRecorder {
 
   void save({Duration? at}) {
     if (!_recording || !_touched || _controller.scrubbing) return;
-    final position = at ?? _controller.position;
+    final timeline = _controller.timeline;
+    final position = at ?? (timeline == null ? _controller.position : _controller.actualPosition);
     final seen = [..._unsaved, ..._tracker.take()];
-    if (seen.isEmpty && position == _saved) return;
+    if (seen.isEmpty && position == _saved && _savedOwner == _controller.activePart?.itemId) return;
     try {
-      _sync.store.saveProgress(itemId, position: position, duration: _controller.engine.duration, seen: seen);
+      if (timeline == null) {
+        _sync.store.saveProgress(itemId, position: position, duration: _controller.engine.duration, seen: seen);
+      } else {
+        final part = _controller.activePart!;
+        _sync.store.saveBroadcastProgress(
+          part.itemId,
+          position: position - _controller.offset,
+          duration: Duration(milliseconds: part.durationMs),
+          seenByItem: timeline.split(seen),
+        );
+      }
       _saved = position;
+      _savedOwner = _controller.activePart?.itemId;
       _unsaved = const [];
     } on SqliteException catch (error) {
       // The video goes on, and the next call tries again.
@@ -144,7 +159,14 @@ class WatchRecorder {
   }
 
   void _showRanges() {
-    final now = _sync.store.item(itemId)?.ranges ?? const <WatchRange>[];
+    final timeline = _controller.timeline;
+    final now = timeline == null
+        ? _sync.store.item(itemId)?.ranges ?? const <WatchRange>[]
+        : [
+            for (final part in timeline.parts)
+              for (final local in _sync.store.item(part.itemId)?.ranges ?? const <WatchRange>[])
+                ?timeline.globalRange(part.itemId, local),
+          ];
     if (!listEquals(now, ranges.value)) ranges.value = now;
   }
 
