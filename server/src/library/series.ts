@@ -31,6 +31,11 @@ const numbered =
 const delimited = / +[-–—] +(\d{1,4}(?:\.\d+)?)(?:v\d+)?(?=$| - )/i;
 const leading = /^(\d{1,4}(?:\.\d+)?)(?:v\d+)?(?=$| - )/i;
 
+// Unmarked years and resolutions are ambiguous.
+function isEpisode(value: string) {
+  return !/^(?:19\d\d|20\d\d|480|576|720|1080|2160|4320)$/.test(value);
+}
+
 function clean(name: string) {
   return name
     .normalize("NFC")
@@ -89,13 +94,22 @@ export function parseSeries(
   if (suffix) season ??= Number(suffix[1]);
   const fallback = titleBefore(release, suffix?.index);
 
-  // Prefer explicit markers. Bare numbers require an episode context,
-  // otherwise years, numeric movie titles and resolution tags are ambiguous.
+  // Once a delimited episode starts, later markers can be part of its
+  // title ("03 - The Ending"). Keep leading numbers behind explicit
+  // markers so numeric series titles like "86 S01E03" survive.
   let title = file;
   let episode: number | undefined;
   const explicit = numbered.exec(file);
   const bonus = specialPattern.exec(file);
-  if (bonus && (!explicit || bonus.index < explicit.index)) {
+  const separated = kind === "movie" ? null : delimited.exec(file);
+  const marker = Math.min(
+    explicit?.index ?? Infinity,
+    bonus?.index ?? Infinity,
+  );
+  if (separated && separated.index < marker && isEpisode(separated[1]!)) {
+    episode = Number(separated[1]);
+    title = titleBefore(file, separated.index);
+  } else if (bonus && bonus.index === marker) {
     special = specialNames[bonus[1]!.toLowerCase()];
     title = titleBefore(file, bonus.index);
     if (bonus[2]) episode = Number(bonus[2]);
@@ -103,12 +117,9 @@ export function parseSeries(
     if (explicit[1] || explicit[2]) season = Number(explicit[1] ?? explicit[2]);
     episode = Number(explicit[3]);
     title = titleBefore(file, explicit.index);
-  } else if (kind !== "movie") {
-    const match = delimited.exec(file) ?? leading.exec(file);
-    if (
-      match &&
-      !/^(?:19\d\d|20\d\d|480|576|720|1080|2160|4320)$/.test(match[1]!)
-    ) {
+  } else if (!separated && kind !== "movie") {
+    const match = leading.exec(file);
+    if (match && isEpisode(match[1]!)) {
       episode = Number(match[1]);
       title = titleBefore(file, match.index);
     }
