@@ -1,6 +1,6 @@
 # Vokoma client
 
-The Flutter app for Windows and Android (web, iOS and macOS later). M0 scope:
+The Flutter app for Windows, Android and web (iOS and macOS later). M0 scope:
 log in, browse the server's media folders, play a file with the M0 hotkeys. See
 [docs/milestones/M0.md](../../docs/milestones/M0.md).
 
@@ -21,8 +21,8 @@ flutter analyze
 flutter test
 flutter build apk --release     # Local/PR builds are debug-signed; never distribute
 flutter build windows --release # Windows (needs Windows and Visual Studio)
-flutter build web --release     # Compile only, no application screen yet
-flutter test --platform chrome test/player_controller_test.dart test/watch_state_test.dart test/watch_tracker_test.dart
+flutter build web --release     # Serve it at the root of the server's origin
+flutter test --platform chrome test/player_controller_test.dart test/watch_state_test.dart test/watch_tracker_test.dart test/web_app_test.dart
 ```
 
 `test/mpv_core_test.dart` runs `MpvEngine` with a real libmpv (`apt install libmpv2`, or its path in `LIBMPV_LIBRARY_PATH`). It is skipped on Windows, and on a Linux machine without libmpv. CI always runs it.
@@ -33,11 +33,16 @@ debug key; do not distribute it. Release builds use the existing CI keystore sec
 
 ## Web build
 
-`lib/main.dart` selects `main_native.dart` on Windows and Android and `main_web.dart` in a browser. The web runner initializes Flutter and stops there. It makes no server requests. The separate web CI job checks compilation and shared logic in Chrome. It publishes nothing.
+`lib/main.dart` selects `main_native.dart` on Windows and Android and `main_web.dart` in a browser. The separate web CI job checks compilation and shared logic in Chrome. It publishes nothing.
 
 - Import `engine/web_engine.dart` only in browser code. Pass `WebEngine()` to `PlayerController` and mount one bounded `engine.buildView()` per engine. Use `BoxFit.cover` for crop. Subscribe to `errorStream` and `failedStream` before opening a file. Dispose the engine on exit.
-- Use `api/library.dart` for roots and folder listings and `sync/watch_state.dart` for watch data and merging. The browser transport needs equivalents of `Api.roots`, `Api.entries` and `Api.sync`. Keep the native token store out of it.
+- `api/web_api.dart` is the browser transport: session, roots, folders and signing out. The HttpOnly session cookie is the only credential, so it never sends or stores one. A 401 on any request opens the sign-in page. Watch sync still needs an equivalent of `Api.sync` there.
+- `features/web/` has the library and the player. `WebWatch` is where watch storage and sync join: it gives the start position and hears about listed files, the open player and signing out. The default keeps nothing. Pass another one as `createWatch` in `main_web.dart`.
 - To reuse `WatchStore`, separate its file opening and connection cache from its SQL and use sqlite3's `CommonDatabase` for the latter. Browser SQLite needs a WASM module and persistent storage before startup. `SyncClient` currently takes the concrete native `Api` and `WatchStore`.
+
+### Signing in
+
+`web/login.html` is a plain form without any script, so password managers work and the app never sees the password. It posts `username` and `password` to `/api/auth/login`, which redirects to `/`. The proxy must serve the build and the API on one origin, at its root, without a `no-referrer` policy, which would hide the Origin header from the server. After a wrong password the browser shows the server's JSON error, and the user goes back to the form. Changing that needs a redirect from the server.
 
 ### Browser playback
 
@@ -59,10 +64,10 @@ flutter test --platform chrome test/web_engine_chrome.dart
 
 ```
 lib/api/          Server API client, token storage, and the loopback media proxy
-lib/engine/       PlayerEngine and MpvEngine — the only code that touches mpv/media_kit
+lib/engine/       PlayerEngine, MpvEngine (the only code that touches mpv/media_kit) and WebEngine
 lib/sync/         Watch state: the local database, merging, and the exchange with the server
-lib/features/     login, browser (with the start screen), bookmarks (of all videos), downloads, benchmark, player (touch interface in player/touch)
-lib/platform/     Calls into the native runners (window modes on Windows, PlayerHost.kt on Android)
+lib/features/     login, browser (with the start screen), bookmarks (of all videos), downloads, benchmark, player (touch interface in player/touch), web (library and player in a browser)
+lib/platform/     Calls into the native runners (window modes on Windows, PlayerHost.kt on Android) and the browser page
 windows/          Runner; libmpv.cmake pins the bundled libmpv
 test/             Unit tests, with a fake server in test/fake_server.dart
 ```

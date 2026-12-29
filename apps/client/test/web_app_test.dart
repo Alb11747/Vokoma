@@ -1,0 +1,341 @@
+import 'dart:async';
+import 'dart:convert';
+
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
+import 'package:vokoma/api/web_api.dart';
+import 'package:vokoma/engine/player_engine.dart';
+import 'package:vokoma/features/player/player_controller.dart';
+import 'package:vokoma/features/web/web_app.dart';
+import 'package:vokoma/features/web/web_watch.dart';
+import 'package:vokoma/platform/web_page.dart';
+import 'package:vokoma/sync/watch_state.dart';
+
+import 'fake_engine.dart';
+
+const content = 'https://example.invalid/api/files/f%2F1/content';
+
+class FakePage implements WebPage {
+  final calls = <String>[];
+  @override
+  bool canFullscreen = true;
+  @override
+  void openSignIn() => calls.add('sign in');
+  @override
+  void openAppDownloads() => calls.add('downloads');
+  @override
+  Future<void> toggleFullscreen() async => calls.add('fullscreen');
+  @override
+  Future<void> leaveFullscreen() async {}
+}
+
+/// Like `WebEngine`, it has nothing open any more after a failure.
+class FailingEngine extends FakeEngine {
+  bool failed = false;
+
+  @override
+  EngineState get state => failed ? EngineState.idle : super.state;
+
+  @override
+  Future<void> open(
+    Uri uri, {
+    Map<String, String> httpHeaders = const {},
+    String? fileName,
+    bool play = true,
+    Duration start = Duration.zero,
+  }) {
+    expect(httpHeaders, isEmpty);
+    expect(play, isFalse);
+    return super.open(uri, fileName: fileName, play: play, start: start);
+  }
+
+  void stop() {
+    failed = true;
+    playing = false;
+    position = Duration.zero;
+    positions.add(position);
+    states.add(state);
+  }
+}
+
+class FakeWatch extends WebWatch {
+  final calls = <String>[];
+  FailingEngine? engine;
+
+  @override
+  void listed(MediaPlace place, Iterable<FileEntry> files) =>
+      calls.add('listed ${place.rootId} ${place.folder} ${files.length}');
+  @override
+  Future<Duration> startOf(FileEntry file, MediaPlace place) async => const Duration(seconds: 42);
+  @override
+  VoidCallback? opened(PlayerController controller, FileEntry file, MediaPlace place) {
+    calls.add('opened at ${controller.position.inSeconds}');
+    return () => calls.add('closed ${engine!.disposed}');
+  }
+
+  @override
+  Future<void> beforeSignOut() async => calls.add('flush');
+}
+
+void main() {
+  late FakePage page;
+  late FakeWatch watch;
+  late List<FailingEngine> engines;
+  late List<http.Request> requests;
+  late Map<String, FutureOr<http.Response> Function()> answers;
+  String? deviceId;
+  var engineFails = false;
+
+  http.Response json(Object body, [int status = 200]) =>
+      http.Response(jsonEncode(body), status, headers: {'content-type': 'application/json'});
+
+  setUp(() {
+    page = FakePage();
+    watch = FakeWatch();
+    engines = [];
+    requests = [];
+    deviceId = null;
+    engineFails = false;
+    answers = {
+      'GET /api/auth/session': () => json({'deviceId': 'browser-1'}),
+      'POST /api/auth/logout': () => http.Response('', 204),
+      'GET /api/roots': () => json({
+        'roots': [
+          {'id': 'r1', 'name': 'Shows', 'kind': 'anime'},
+        ],
+      }),
+      'GET /api/roots/r1/entries': () => json({
+        'path': '',
+        'entries': [
+          {'type': 'folder', 'name': 'A & B'},
+        ],
+      }),
+      'GET /api/roots/r1/entries?path=A+%26+B': () => json({
+        'path': 'A & B',
+        'entries': [
+          {'type': 'file', 'name': 'Episode 1.mp4', 'fileId': 'f/1', 'itemId': 'i1', 'sizeBytes': 1500000},
+        ],
+      }),
+      'HEAD /api/files/f%2F1/content': () => http.Response('', 200),
+    };
+  });
+
+  Future<void> start(WidgetTester tester) async {
+    final client = MockClient((request) async {
+      requests.add(request);
+      final uri = request.url;
+      expect(uri.origin, 'https://example.invalid');
+      return answers['${request.method} ${uri.path}${uri.hasQuery ? '?${uri.query}' : ''}']!();
+    });
+    await tester.pumpWidget(
+      WebApp(
+        // A page address can have more than an origin. None of it may go on.
+        api: WebApi(Uri.parse('https://example.invalid/?old=1#there'), client),
+        page: page,
+        createEngine: () {
+          final engine = watch.engine = FailingEngine()..duration = const Duration(minutes: 2);
+          engine.failed = engineFails;
+          engines.add(engine);
+          return engine;
+        },
+        createWatch: (id) {
+          deviceId = id;
+          return watch;
+        },
+      ),
+    );
+    await tester.pumpAndSettle();
+  }
+
+  Future<FailingEngine> openVideo(WidgetTester tester) async {
+    await start(tester);
+    for (final name in ['Shows', 'A & B', 'Episode 1.mp4']) {
+      await tester.tap(find.text(name));
+      await tester.pumpAndSettle();
+    }
+    return engines.single;
+  }
+
+  testWidgets('without a session only the sign-in page opens', (tester) async {
+    answers['GET /api/auth/session'] = () => json({
+      'error': {'code': 'unauthorized', 'message': 'No session'},
+    }, 401);
+    final client = MockClient((request) async => answers['${request.method} ${request.url.path}']!());
+    await tester.pumpWidget(
+      WebApp(api: WebApi(Uri.parse('https://example.invalid/'), client), page: page, createEngine: FakeEngine.new),
+    );
+    // Not pumpAndSettle: the progress indicator turns until the page changes.
+    await tester.pump();
+    await tester.pump();
+    expect(page.calls, ['sign in']);
+    expect(find.text('Shows'), findsNothing);
+  });
+
+  testWidgets('a server that does not answer can be tried again', (tester) async {
+    final working = answers['GET /api/auth/session']!;
+    answers['GET /api/auth/session'] = () => throw http.ClientException('offline');
+    await start(tester);
+    expect(find.text('Cannot reach the server.'), findsOneWidget);
+    expect(page.calls, isEmpty);
+
+    answers['GET /api/auth/session'] = working;
+    await tester.tap(find.text('Try again'));
+    await tester.pumpAndSettle();
+    expect(find.text('Shows'), findsOneWidget);
+    expect(deviceId, 'browser-1');
+  });
+
+  testWidgets('browses to a file and plays it on a click', (tester) async {
+    final engine = await openVideo(tester);
+    expect(engine.uri.toString(), content);
+    expect(engine.calls, ['open null 42']);
+    expect(engine.playing, isFalse);
+    expect(find.text('0:42 / 2:00'), findsOneWidget);
+    expect(watch.calls, ['listed r1  0', 'listed r1 A & B 1', 'opened at 42']);
+    for (final request in requests) {
+      expect(request.headers.keys.map((k) => k.toLowerCase()), isNot(contains('authorization')));
+      expect(request.body, isEmpty);
+    }
+
+    await tester.tap(find.byTooltip('Play'));
+    await tester.pump();
+    expect(engine.playing, isTrue);
+    expect(find.byTooltip('Pause'), findsOneWidget);
+
+    // The controls hide while it plays, and a tap brings them back.
+    await tester.pump(const Duration(seconds: 5));
+    expect(find.byTooltip('Pause'), findsNothing);
+    await tester.tapAt(const Offset(400, 300));
+    await tester.pump();
+    await tester.tap(find.byTooltip('Pause'));
+    await tester.pumpAndSettle();
+    expect(engine.playing, isFalse);
+
+    await tester.tap(find.byTooltip('Back'));
+    await tester.pumpAndSettle();
+    // The watch state is closed while the engine still knows its position.
+    expect(watch.calls.last, 'closed false');
+    expect(engine.disposed, isTrue);
+    expect(find.text('Episode 1.mp4'), findsOneWidget);
+  });
+
+  testWidgets('keys, speed and fullscreen', (tester) async {
+    final engine = await openVideo(tester);
+    await tester.sendKeyEvent(LogicalKeyboardKey.space);
+    await tester.pump();
+    expect(engine.playing, isTrue);
+    await tester.sendKeyEvent(LogicalKeyboardKey.space);
+    await tester.pump();
+    expect(engine.playing, isFalse);
+
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
+    await tester.pump();
+    expect(engine.calls.last, 'settle 47 exact');
+    engine
+      ..position = const Duration(seconds: 47)
+      ..finishSeek();
+    await tester.pump();
+
+    await tester.tap(find.byTooltip('Speed'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('1.50×'));
+    await tester.pumpAndSettle();
+    expect(engine.speed, 1.5);
+    expect(find.text('1.50×'), findsOneWidget);
+
+    await tester.sendKeyEvent(LogicalKeyboardKey.keyF);
+    await tester.tap(find.byTooltip('Fullscreen'));
+    await tester.pump();
+    expect(page.calls, ['fullscreen', 'fullscreen']);
+  });
+
+  testWidgets('says that the browser cannot play a file, and offers the app', (tester) async {
+    final engine = await openVideo(tester);
+    engine.failures.add(Uri.parse('https://example.invalid/api/files/other/content'));
+    await tester.pumpAndSettle();
+    expect(find.text("This browser can't play this video"), findsNothing);
+
+    engine.errors.add('No supported source');
+    await tester.pump();
+    engine.failures.add(engine.uri!);
+    await tester.pumpAndSettle();
+    expect(requests.last.method, 'HEAD');
+    expect(find.text("This browser can't play this video"), findsOneWidget);
+    expect(find.text('No supported source'), findsNothing);
+    expect(find.byTooltip('Play'), findsNothing);
+    await tester.tap(find.text('Get the Vokoma app'));
+    expect(page.calls, ['downloads']);
+
+    await tester.tap(find.text('Try again'));
+    await tester.pumpAndSettle();
+    expect(engine.calls, ['open null 42', 'open null 42']);
+    expect(find.byTooltip('Play'), findsOneWidget);
+  });
+
+  for (final (reason, answer, title) in <(String, http.Response Function(), String)>[
+    ('a missing file', () => http.Response('', 404), 'This video is not available'),
+    ('no connection', () => throw http.ClientException('offline'), 'No connection to the server'),
+  ]) {
+    testWidgets('does not blame the format for $reason', (tester) async {
+      answers['HEAD /api/files/f%2F1/content'] = answer;
+      final engine = await openVideo(tester);
+      engine.failures.add(engine.uri!);
+      await tester.pumpAndSettle();
+      expect(find.text(title), findsOneWidget);
+      expect(find.text('Get the Vokoma app'), findsNothing);
+      expect(page.calls, isEmpty);
+    });
+  }
+
+  testWidgets('an open that fails without an error never counts as opened', (tester) async {
+    engineFails = true;
+    await openVideo(tester);
+    expect(find.text("This browser can't play this video"), findsOneWidget);
+    expect(watch.calls.where((c) => c.startsWith('opened')), isEmpty);
+  });
+
+  testWidgets('goes on from the same place after playback stopped', (tester) async {
+    final engine = await openVideo(tester);
+    engine
+      ..position = const Duration(seconds: 70)
+      ..positions.add(const Duration(seconds: 70))
+      ..stop();
+    await tester.pumpAndSettle();
+    expect(find.text('Playback stopped'), findsOneWidget);
+    expect(find.text('Get the Vokoma app'), findsNothing);
+
+    engine.failed = false;
+    await tester.tap(find.text('Try again'));
+    await tester.pumpAndSettle();
+    expect(engine.calls.last, 'open null 70');
+    expect(find.text('1:10 / 2:00'), findsOneWidget);
+    expect(watch.calls.where((c) => c.startsWith('opened')), hasLength(1));
+  });
+
+  testWidgets('a video that fails because the session ended leads to signing in', (tester) async {
+    answers['HEAD /api/files/f%2F1/content'] = () => http.Response('', 401);
+    final engine = await openVideo(tester);
+    engine.failures.add(engine.uri!);
+    await tester.pumpAndSettle();
+    expect(page.calls, ['sign in']);
+  });
+
+  testWidgets('signing out needs the answer of the server', (tester) async {
+    final working = answers['POST /api/auth/logout']!;
+    answers['POST /api/auth/logout'] = () => throw http.ClientException('offline');
+    await start(tester);
+    await tester.tap(find.byTooltip('Sign out'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('This browser is still signed in.'), findsOneWidget);
+    expect(page.calls, isEmpty);
+
+    answers['POST /api/auth/logout'] = working;
+    await tester.tap(find.byTooltip('Sign out'));
+    await tester.pumpAndSettle();
+    expect(watch.calls, ['flush', 'flush']);
+    expect(page.calls, ['sign in']);
+  });
+}

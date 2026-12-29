@@ -65,7 +65,7 @@ jobs:
           ffmpeg -nostdin -f lavfi -i testsrc2=size=160x90:rate=30 -t 2 -c:v libvpx -g 10 test/engine_fixture.webm
           printf 'invalid video' > test/engine_invalid.webm
       - run: flutter test --platform chrome test/web_engine_chrome.dart
-      - run: flutter test --platform chrome test/player_controller_test.dart test/watch_state_test.dart test/watch_tracker_test.dart
+      - run: flutter test --platform chrome test/player_controller_test.dart test/watch_state_test.dart test/watch_tracker_test.dart test/web_app_test.dart
 
   android:
     needs: check

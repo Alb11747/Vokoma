@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="robots" content="noindex">
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'">
+    <title>Sign in – Vokoma</title>
+    <style>
+      :root { color-scheme: dark; }
+      body {
+        margin: 0;
+        min-height: 100vh;
+        display: grid;
+        place-items: center;
+        background: #0e1514;
+        color: #dde4e2;
+        font: 16px/1.5 Roboto, system-ui, sans-serif;
+      }
+      main { box-sizing: border-box; width: 100%; max-width: 448px; padding: 24px; }
+      h1 { margin: 0 0 24px; font-size: 28px; font-weight: 400; }
+      label { display: block; margin-bottom: 16px; }
+      input {
+        display: block;
+        box-sizing: border-box;
+        width: 100%;
+        margin-top: 4px;
+        padding: 12px;
+        border: 1px solid #899391;
+        border-radius: 4px;
+        background: transparent;
+        color: inherit;
+        font: inherit;
+      }
+      button {
+        width: 100%;
+        margin-top: 8px;
+        padding: 10px;
+        border: 0;
+        border-radius: 20px;
+        background: #81d5ca;
+        color: #003732;
+        font: inherit;
+        font-weight: 500;
+        cursor: pointer;
+      }
+      :focus-visible { outline: 2px solid #81d5ca; outline-offset: 2px; }
+      p { color: #bec9c6; font-size: 14px; }
+    </style>
+  </head>
+  <body>
+    <main>
+      <h1>Vokoma</h1>
+      <!-- No script on this page. The browser sends the form itself, so password
+           managers work and the app never sees the password. The server takes
+           exactly these two fields, and needs the Origin header: never set a
+           no-referrer policy here, which would make it "null". -->
+      <form method="post" action="/api/auth/login" enctype="application/x-www-form-urlencoded">
+        <label>User name
+          <input name="username" type="text" autocomplete="username" autocapitalize="none" spellcheck="false" required autofocus>
+        </label>
+        <label>Password
+          <input name="password" type="password" autocomplete="current-password" required>
+        </label>
+        <button type="submit">Sign in</button>
+      </form>
+      <p>If an error appears after signing in, go back and try again. After several wrong attempts, wait a minute first.</p>
+    </main>
+  </body>
+</html>
