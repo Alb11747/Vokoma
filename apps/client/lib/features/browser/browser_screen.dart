@@ -395,7 +395,7 @@ class _BrowserScreenState extends State<BrowserScreen> {
               itemBuilder: (_) => [
                 PopupMenuItem(
                   onTap: () => Navigator.of(context)
-                      .push(MaterialPageRoute<void>(builder: (_) => PlayerSettingsScreen(touch: PlayerHost.supported))),
+                      .push(MaterialPageRoute<void>(builder: (_) => PlayerSettingsScreen(phone: PlayerHost.supported))),
                   child: const Text('Settings'),
                 ),
                 PopupMenuItem(onTap: _signOut, child: const Text('Sign out')),

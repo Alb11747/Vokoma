@@ -131,6 +131,39 @@ void main() {
     expect(engine.speed, 1.8);
   });
 
+  test('steps stop at normal speed instead of passing it', () async {
+    engine.speed = 0.25;
+    for (final expected in [0.75, 1.0, 1.5]) {
+      await c.perform(const ChangeSpeed(0.5));
+      expect(engine.speed, expected);
+    }
+    engine.speed = 1.1;
+    await c.perform(const ChangeSpeed(-0.25));
+    expect(engine.speed, 1.0);
+    await c.perform(const ChangeSpeed(-0.25));
+    expect(engine.speed, 0.75);
+  });
+
+  test('no speed is above the maximum, also when it is lowered later', () async {
+    engine.speed = 3;
+    await c.perform(const ToggleNormalSpeed());
+    c.maxSpeed = 2;
+    expect(engine.speed, 1.0, reason: 'already below it');
+    expect(await c.perform(const ToggleNormalSpeed()), '2.00×', reason: 'the previous speed was 3');
+    expect(await c.perform(const ChangeSpeed(0.1)), '2.00×');
+    expect(await c.setSpeed(4), 2.0);
+
+    // Lowered during a hold: neither the hold nor the speed after it is above.
+    c.holdStart(3);
+    expect(engine.speed, 2.0);
+    c.maxSpeed = 1.5;
+    expect(engine.speed, 1.5);
+    c.holdEnd();
+    expect(engine.speed, 1.5);
+    await c.perform(const ToggleNormalSpeed());
+    expect(engine.speed, 1.0);
+  });
+
   test('mute toggles', () async {
     expect(await c.perform(const ToggleMute()), 'Muted');
     expect(await c.perform(const ToggleMute()), 'Sound on');
