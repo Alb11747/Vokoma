@@ -109,7 +109,7 @@ class PlayerController {
         final muted = !engine.muted;
         await engine.setMuted(muted);
         return muted ? 'Muted' : 'Sound on';
-      case ToggleFullscreen() || Back():
+      case ToggleFullscreen() || AddBookmark() || Back():
         return null;
     }
   }
