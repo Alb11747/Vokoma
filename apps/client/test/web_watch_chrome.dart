@@ -1,17 +1,34 @@
 import 'dart:convert';
+import 'dart:js_interop';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:sqlite3/wasm.dart';
+import 'package:vokoma/api/sync_api.dart';
 import 'package:vokoma/api/web_api.dart';
 import 'package:vokoma/engine/browser_engine.dart';
 import 'package:vokoma/features/player/player_controller.dart';
 import 'package:vokoma/features/web/browser_watch.dart';
 import 'package:vokoma/features/web/web_watch.dart';
 import 'package:vokoma/sync/watch_state.dart';
+import 'package:web/web.dart' as web;
 
 import 'fake_engine.dart';
+
+// sqlite3 3.9.4 explicitly commits after all IndexedDB requests have succeeded.
+// Intercept that boundary only in this Chrome test realm.
+@JS('IDBTransaction.prototype.commit')
+external JSFunction get _commit;
+@JS('IDBTransaction.prototype.commit')
+external set _commit(JSFunction value);
+
+class _Offline implements SyncApi {
+  @override
+  Future<Map<String, dynamic>> sync(Map<String, Object?> Function() body, {required Duration timeout}) async {
+    throw StateError('Offline fixture');
+  }
+}
 
 class _Video extends FakeEngine implements BrowserEngine {
   @override
@@ -22,6 +39,75 @@ void main() {
   const place = MediaPlace('root', 'series', kind: 'anime');
   const file = FileEntry('episode.mp4', fileId: 'file', itemId: 'item', sizeBytes: 100);
   const resume = Duration(seconds: 42);
+
+  test('an IndexedDB abort preserves the last commit despite a concurrent edit and shutdown', () async {
+    final id = 'abort-fixture-${DateTime.now().microsecondsSinceEpoch}';
+    final name = 'vokoma-watch-$id';
+    final video = _Video()..duration = const Duration(minutes: 5);
+    final controller = PlayerController(video);
+    final watch = await openBrowserWatch(_Offline(), id);
+    addTearDown(() async {
+      await watch.close();
+      controller.dispose();
+      await video.dispose();
+      await IndexedDbFileSystem.deleteDatabase(name);
+    });
+    expect(watch, isA<SyncedWebWatch>());
+    expect(await watch.startOf(file, place), Duration.zero);
+    expect(watch.opened(controller, file, place), isNotNull);
+
+    void seek(Duration target) {
+      controller.touchSeek(target);
+      video.position = target;
+      video.finishSeek();
+    }
+
+    seek(resume);
+    await controller.seeksIdle;
+    await watch.beforeSignOut(); // Drain all writes, leaving the offline outbox on disk.
+
+    final original = _commit;
+    var aborted = false;
+    void onAbort(web.Event event) {
+      aborted = true;
+    }
+
+    void intercept(web.IDBTransaction tx) {
+      if (tx.db.name != name || tx.mode != 'readwrite') {
+        original.callAsFunction(tx);
+        return;
+      }
+      _commit = original;
+      // The second edit must never enter the VFS's automatic queue drain.
+      // Leave shutdown and any later transactions free to commit normally.
+      tx.addEventListener('abort', onAbort.toJS);
+      seek(const Duration(seconds: 104));
+      tx.abort();
+    }
+
+    addTearDown(() {
+      _commit = original;
+    });
+    try {
+      _commit = intercept.toJSCaptureThis;
+      seek(const Duration(seconds: 73));
+      await controller.seeksIdle;
+      await watch.beforeSignOut();
+      await watch.close();
+    } finally {
+      _commit = original;
+    }
+    expect(aborted, isTrue);
+    expect(video.position, const Duration(seconds: 104));
+    expect(watch.warning.value, contains('stopped saving'));
+
+    // No server answer can restore the position. Only the committed SQLite
+    // image can supply it, and the original lock must have been released.
+    final reopened = await openBrowserWatch(_Offline(), id);
+    addTearDown(reopened.close);
+    expect(reopened, isA<SyncedWebWatch>());
+    expect(await reopened.startOf(file, place), resume);
+  });
 
   test('one tab owns a device, pages resume data and keeps expired edits on that device', () async {
     final prefix = 'fixture-${DateTime.now().microsecondsSinceEpoch}';
