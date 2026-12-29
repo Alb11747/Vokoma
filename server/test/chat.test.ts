@@ -208,6 +208,12 @@ async function fixture(t: TestContext) {
   }
   return {
     get,
+    previews: (url: string) =>
+      app.inject({
+        method: "POST",
+        url: url.replace(/\/chat$/, "/previews"),
+        headers: { authorization },
+      }),
     config,
     root,
     clip,
@@ -393,6 +399,39 @@ test("shutdown halfway through a download never publishes a partial transcript",
   const names = await readdir(path.join(f.dataDirectory, "chat"));
   assert.equal(names.filter((n) => n.endsWith(".gz")).length, 1);
   assert.ok(!names.some((n) => n.endsWith(".part")));
+});
+
+test("previews use only this part's ready chat without requesting logs", async (t) => {
+  const f = await fixture(t);
+  const url = await f.clip("ts", stem + ".ts", true);
+  const other = await f.clip("ts", stem.replace("05.123", "35.123") + ".ts");
+  const jobs = () => {
+    const db = openDatabase(path.join(f.dataDirectory, "vokoma.sqlite"));
+    try {
+      return db.prepare("SELECT * FROM chat").all().length;
+    } finally {
+      db.close();
+    }
+  };
+  const pending = await f.previews(url);
+  assert.equal(jobs(), 0);
+  assert.equal(pending.statusCode, 200);
+  assert.ok(!("chatSpikes" in pending.json()));
+  assert.equal(f.requests.length, 0);
+  f.respond((_, res) => {
+    const messages = Array.from({ length: 10 }, (_, i) => ({
+      timestamp: instant(88000 + i),
+      raw: `@id=m${i} :mock PRIVMSG #mock_cast :here`,
+    }));
+    res.end(JSON.stringify({ messages }));
+  });
+  const ready = await f.until(url, "ready");
+  assert.deepEqual(ready.chatSpikes, [{ startMs: 0, endMs: 20000 }]);
+  const requests = f.requests.length;
+  assert.deepEqual((await f.previews(url)).json().chatSpikes, ready.chatSpikes);
+  assert.ok(!("chatSpikes" in (await f.previews(other)).json()));
+  assert.equal(jobs(), 1);
+  assert.equal(f.requests.length, requests);
 });
 
 test("a break in video PTS keeps the player's positions after the break", async (t) => {

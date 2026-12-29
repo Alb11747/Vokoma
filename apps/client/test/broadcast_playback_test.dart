@@ -19,7 +19,7 @@ import 'package:vokoma/features/player/touch/touch_player.dart';
 import 'package:vokoma/platform/player_host.dart';
 import 'package:vokoma/sync/sync_client.dart';
 import 'package:vokoma/sync/watch_state.dart';
-import 'package:vokoma/sync/watch_store.dart';
+import 'package:vokoma/sync/native_watch_store.dart';
 
 import 'fake_engine.dart';
 
@@ -88,8 +88,7 @@ void main() {
     'durationMs': 90000,
     'watched': false,
     'parts': [
-      for (var i = 0; i < 3; i++)
-        {'itemId': 'i$i', 'fileId': 'f$i', 'durationMs': 30000, 'offsetMs': i * 30000},
+      for (var i = 0; i < 3; i++) {'itemId': 'i$i', 'fileId': 'f$i', 'durationMs': 30000, 'offsetMs': i * 30000},
     ],
   };
   final timeline = BroadcastTimeline.fromJson('i0', metadata);
@@ -115,7 +114,7 @@ void main() {
     SharedPreferences.setMockInitialValues({});
     PlayerSettings.reset();
     engine = FakeEngine()..duration = const Duration(seconds: 30);
-    store = WatchStore.inMemory();
+    store = NativeWatchStore.inMemory();
     for (final entry in files.entries) {
       store.remember(entry.key, entry.value.$1, place);
     }
@@ -139,22 +138,24 @@ void main() {
     const start = Duration(seconds: 20);
     final session = BroadcastSession(timeline, files, first, start, resolve ?? (part) async => source(part));
     final settings = await PlayerSettings.load();
-    await tester.pumpWidget(MaterialApp(
-      home: PlayerScreen(
-        api: _Offline(),
-        file: first.file,
-        itemId: 'i0',
-        place: place,
-        localFile: first.local,
-        start: start,
-        play: play,
-        settings: settings,
-        broadcast: session,
-        downloads: downloads,
-        sync: sync,
-        releasePlayback: () {},
+    await tester.pumpWidget(
+      MaterialApp(
+        home: PlayerScreen(
+          api: _Offline(),
+          file: first.file,
+          itemId: 'i0',
+          place: place,
+          localFile: first.local,
+          start: start,
+          play: play,
+          settings: settings,
+          broadcast: session,
+          downloads: downloads,
+          sync: sync,
+          releasePlayback: () {},
+        ),
       ),
-    ));
+    );
     await tester.pump();
     await tester.pump(const Duration(seconds: 1));
     controller = tester.widget<TouchPlayer>(find.byType(TouchPlayer)).controller;
@@ -174,7 +175,8 @@ void main() {
     engine.tracksOpened.add(engine.tracks);
   }
 
-  Future<(_Library, _Copies)> playSaved(WidgetTester tester, {
+  Future<(_Library, _Copies)> playSaved(
+    WidgetTester tester, {
     bool requireLocal = false,
     bool play = true,
     Future<Json?>? lookup,
@@ -191,7 +193,19 @@ void main() {
     addTearDown(copies.dispose);
     await tester.pumpWidget(const MaterialApp(home: Scaffold(body: Text('Open'))));
     final context = tester.element(find.text('Open'));
-    unawaited(playFile(context, api, file, copies, sync: sync, place: place, requireLocal: requireLocal, play: play, start: start));
+    unawaited(
+      playFile(
+        context,
+        api,
+        file,
+        copies,
+        sync: sync,
+        place: place,
+        requireLocal: requireLocal,
+        play: play,
+        start: start,
+      ),
+    );
     await tester.pump();
     await tester.pump(const Duration(seconds: 1));
     await tester.pump(const Duration(seconds: 1));
@@ -247,22 +261,26 @@ void main() {
   testWidgets('offers and local speed windows follow only the committed part', (tester) async {
     final copies = _Copies(store);
     addTearDown(copies.dispose);
-    await open(tester, downloads: copies, resolve: (part) async {
-      final copy = source(part);
-      return (
-        file: copy.file,
-        place: copy.place,
-        local: copy.local,
-        image: null,
-        previews: <String, dynamic>{
-          'silenceByTrack': [
-            [
-              {'startMs': 0, 'endMs': 10000},
+    await open(
+      tester,
+      downloads: copies,
+      resolve: (part) async {
+        final copy = source(part);
+        return (
+          file: copy.file,
+          place: copy.place,
+          local: copy.local,
+          image: null,
+          previews: <String, dynamic>{
+            'silenceByTrack': [
+              [
+                {'startMs': 0, 'endMs': 10000},
+              ],
             ],
-          ],
-        },
-      );
-    });
+          },
+        );
+      },
+    );
     ScopeOffer? offer() => tester.widget<TouchPlayer>(find.byType(TouchPlayer)).offer as ScopeOffer?;
     expect(offer()!.itemId, 'i0');
     controller.autoSpeed = true;
@@ -431,10 +449,14 @@ void main() {
   testWidgets('missing C after delayed B stays stopped until retry resolves C', (tester) async {
     var missing = true;
     final resolved = <String>[];
-    await open(tester, play: true, resolve: (part) async {
-      resolved.add(part.itemId);
-      return missing && part.itemId == 'i2' ? null : source(part);
-    });
+    await open(
+      tester,
+      play: true,
+      resolve: (part) async {
+        resolved.add(part.itemId);
+        return missing && part.itemId == 'i2' ? null : source(part);
+      },
+    );
     final played = recordPlayback();
     engine.opens = false;
     controller.touchSeek(const Duration(seconds: 31));
@@ -473,14 +495,18 @@ void main() {
 
   Future<PlayerHostEvents> retryDelayed(WidgetTester tester, {required bool metered, required bool play}) async {
     var attempts = 0;
-    await open(tester, play: play, resolve: (part) async {
-      final copy = source(part);
-      // A copy becomes available between the hold and consent. No real
-      // transport is needed to exercise the second download check.
-      if (part.itemId != 'i1' || ++attempts > 1) return copy;
-      if (!metered) return null;
-      return (file: copy.file, place: copy.place, local: null, previews: null, image: null);
-    });
+    await open(
+      tester,
+      play: play,
+      resolve: (part) async {
+        final copy = source(part);
+        // A copy becomes available between the hold and consent. No real
+        // transport is needed to exercise the second download check.
+        if (part.itemId != 'i1' || ++attempts > 1) return copy;
+        if (!metered) return null;
+        return (file: copy.file, place: copy.place, local: null, previews: null, image: null);
+      },
+    );
     final host = tester.state(find.byType(PlayerScreen)) as PlayerHostEvents;
     if (metered) host.onNetwork(false);
     engine.opens = false;
@@ -585,6 +611,7 @@ void main() {
       store.saveProgress(id, position: const Duration(seconds: 5), duration: const Duration(seconds: 30));
       sync.events.add((itemId: id, at: at, ms: 5000, deviceId: 'remote'));
     }
+
     send('i2', 100);
     await tester.pump();
     expect(tester.widget<ContinueOffer>(find.byType(ContinueOffer)).target, const Duration(seconds: 65));

@@ -6,9 +6,24 @@ import type { Metadata, SyncItem } from "../schemas.js";
 import { joinRanges, type WatchRange, type WatchState } from "../sync/merge.js";
 import { isWatched, type LibraryKind } from "../sync/watched.js";
 import { seriesForItem } from "./series.js";
-const extensions = ["mkv", "mp4", "ts", "webm", "mov", "avi", "m4v"] as const;
+// Keep the serving types and the library's supported extensions in sync.
+// Use the indexed name without probing or reading extra bytes on every seek.
+const types = new Map([
+  ["mkv", "video/x-matroska"],
+  ["mp4", "video/mp4"],
+  ["ts", "video/mp2t"],
+  ["webm", "video/webm"],
+  ["mov", "video/quicktime"],
+  ["avi", "video/x-msvideo"],
+  ["m4v", "video/mp4"],
+]);
+const extensions = [...types.keys()];
 const media = new RegExp(`\\.(${extensions.join("|")})$`, "i");
 export const isMedia = (name: string) => media.test(name);
+export function mediaType(name: string) {
+  const extension = media.exec(name)?.[1]?.toLowerCase();
+  return types.get(extension ?? "") ?? "application/octet-stream";
+}
 export type ItemRow = {
   id: string;
   root_id: string;

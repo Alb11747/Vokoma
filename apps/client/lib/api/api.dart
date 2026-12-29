@@ -5,7 +5,13 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:http/http.dart' as http;
 
+import 'library.dart';
+import 'response.dart';
+import 'sync_api.dart';
 import 'token_store.dart';
+
+export 'library.dart';
+export 'response.dart';
 
 /// Client for the M0 server API (docs/milestones/M0.md).
 ///
@@ -15,7 +21,7 @@ import 'token_store.dart';
 /// Tokens: the access token lives in memory only; the refresh token and
 /// device id are kept in the platform keystore through [TokenStore]. Tokens
 /// are only ever sent in the `Authorization` header and never logged.
-class Api {
+class Api implements SyncApi {
   Api._(this.server, this._store, this._http, this._session);
 
   /// Refresh this long before the access token expires, so a request started
@@ -257,6 +263,7 @@ class Api {
   /// `POST /api/sync`. [body] is called for every attempt, because it holds the
   /// time of sending. After [timeout] the request is aborted, so it cannot
   /// arrive after a later one.
+  @override
   Future<Map<String, dynamic>> sync(Map<String, Object?> Function() body, {required Duration timeout}) async {
     final uri = _apiUri(server, ['sync']);
     final expired = Completer<void>();
@@ -429,40 +436,7 @@ class Api {
   static Uri _apiUri(Uri server, List<String> path, {Map<String, String>? query}) =>
       server.replace(pathSegments: [...server.pathSegments, 'api', ...path], queryParameters: query);
 
-  static Map<String, dynamic> _decode(http.Response response) {
-    final status = response.statusCode;
-    Object? body;
-    try {
-      body = response.body.isEmpty ? null : jsonDecode(response.body);
-    } on FormatException {
-      body = null;
-    }
-    if (status >= 200 && status < 300 && body is Map<String, dynamic>) return body;
-    if (body is Map<String, dynamic> && body['error'] is Map<String, dynamic>) {
-      final error = body['error'] as Map<String, dynamic>;
-      throw ApiException(status, error['code'] as String? ?? 'unknown', error['message'] as String? ?? '');
-    }
-    throw ApiException(status, 'bad_response', 'Unexpected response from the server (HTTP $status).');
-  }
-}
-
-class ApiException implements Exception {
-  const ApiException(this.statusCode, this.code, this.message);
-
-  final int statusCode;
-  final String code;
-  final String message;
-
-  @override
-  String toString() => message.isEmpty ? 'Server error $code (HTTP $statusCode)' : message;
-}
-
-/// The server no longer accepts this device's refresh token.
-class SessionExpiredException implements Exception {
-  const SessionExpiredException();
-
-  @override
-  String toString() => 'Signed out: log in again.';
+  static Map<String, dynamic> _decode(http.Response response) => decodeResponse(response);
 }
 
 class ServerInfo {
@@ -493,142 +467,4 @@ class TokenGrant {
   final int expiresInSeconds;
   final String refreshToken;
   final String deviceId;
-}
-
-class MediaRoot {
-  const MediaRoot({required this.id, required this.name, required this.kind});
-
-  factory MediaRoot.fromJson(Map<String, dynamic> json) =>
-      MediaRoot(id: json['id'] as String, name: json['name'] as String, kind: json['kind'] as String);
-
-  final String id;
-  final String name;
-
-  /// `anime`, `stream`, `movie` or `tv`.
-  final String kind;
-}
-
-class Listing {
-  const Listing({required this.path, required this.entries});
-
-  factory Listing.fromJson(Map<String, dynamic> json) => Listing(
-    path: json['path'] as String,
-    entries: [for (final e in json['entries'] as List) Entry.fromJson(e as Map<String, dynamic>)],
-  );
-
-  /// Relative to the root, normalised by the server, '' for the root itself.
-  final String path;
-  final List<Entry> entries;
-}
-
-sealed class Entry {
-  const Entry(this.name);
-
-  factory Entry.fromJson(Map<String, dynamic> json) => switch (json['type']) {
-    'folder' => FolderEntry(json['name'] as String),
-    'file' => FileEntry(
-      json['name'] as String,
-      fileId: json['fileId'] as String,
-      sizeBytes: (json['sizeBytes'] as num).toInt(),
-      itemId: json['itemId'] as String?,
-      duration: json['durationMs'] == null ? null : Duration(milliseconds: (json['durationMs'] as num).round()),
-      smallerCopyBytes: (json['smallerCopyBytes'] as num?)?.toInt(),
-      series: json['series'] == null ? null : SeriesInfo.fromJson(json['series'] as Map<String, dynamic>),
-    ),
-    final type => throw FormatException('Unknown entry type: $type'),
-  };
-
-  final String name;
-}
-
-class FolderEntry extends Entry {
-  const FolderEntry(super.name);
-}
-
-class FileEntry extends Entry {
-  const FileEntry(
-    super.name, {
-    required this.fileId,
-    required this.sizeBytes,
-    this.duration,
-    this.itemId,
-    this.smallerCopyBytes,
-    this.series,
-  });
-
-  final String fileId;
-
-  /// What watch state belongs to. It survives a new file, for example when an
-  /// archive replaces a recording. Null from an older server.
-  final String? itemId;
-  final int sizeBytes;
-  final Duration? duration;
-
-  /// Estimated size of the smaller copy that the server can make for a
-  /// download. Null if it cannot, or if it is an older server. Until the server
-  /// has read the file, this is only likely; [Api.smallerCopyBytes] is certain.
-  final int? smallerCopyBytes;
-
-  /// What the server read from the file and folder names. Null if it found no
-  /// series, or if it is an older server.
-  final SeriesInfo? series;
-}
-
-/// The server identifies a series independently of its display title.
-class SeriesInfo {
-  const SeriesInfo({required this.title, this.key, this.season, this.episode, this.special});
-
-  factory SeriesInfo.fromJson(Map<String, dynamic> json) => SeriesInfo(
-    key: json['key'] as String?,
-    title: json['title'] as String,
-    season: (json['season'] as num?)?.toInt(),
-    episode: json['episode'] as num?,
-    special: json['special'] as String?,
-  );
-
-  final String title;
-  final String? key;
-
-  Map<String, Object?> toJson() => {
-    'key': ?key,
-    'title': title,
-    'season': ?season,
-    'episode': ?episode,
-    'special': ?special,
-  };
-
-  /// 0 holds the specials.
-  final int? season;
-
-  /// Can be a fraction, such as 12.5 for a recap between two episodes.
-  final num? episode;
-
-  /// `ova`, `ona`, `special`, `extra`, `opening` or `ending`; null for a
-  /// regular episode or a movie.
-  final String? special;
-
-  /// `Season 2 · Episode 3` or `Season 2 · OVA 1`. Null if only the title is
-  /// known, as for a movie.
-  String? get details {
-    final kind = switch (special) {
-      'ova' => 'OVA',
-      'ona' => 'ONA',
-      'extra' => 'Extra',
-      'opening' => 'Opening',
-      'ending' => 'Ending',
-      null when season != 0 => null,
-      // Also a kind that only a newer server knows: it is no regular episode.
-      _ => 'Special',
-    };
-    final number = switch (episode) {
-      null => null,
-      final n when n == n.truncate() => '${n.toInt()}',
-      final n => '$n',
-    };
-    final parts = [
-      if (season != null && season != 0) 'Season $season',
-      if (kind != null || number != null) [kind ?? 'Episode', ?number].join(' '),
-    ];
-    return parts.isEmpty ? null : parts.join(' · ');
-  }
 }

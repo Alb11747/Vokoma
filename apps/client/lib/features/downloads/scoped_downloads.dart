@@ -51,7 +51,7 @@ extension ScopedDownloads on Downloads {
   /// Called on intentional playback. A listing or a paused restore alone
   /// should never prompt or request candidates.
   Future<DownloadScope?> downloadScope(Api api, String itemId) async {
-    if (_disposed || api.server != server || !_store.belongsTo(api)) return null;
+    if (_disposed || api.server != server || !_store.belongsTo(api.server, api.username)) return null;
     final anchor = _store.resolve(itemId);
     if (anchor.startsWith('file:')) return null;
     try {
@@ -79,7 +79,7 @@ extension ScopedDownloads on Downloads {
         !_disposed &&
         (eligible?.call() ?? true) &&
         api.server == server &&
-        _store.belongsTo(api) &&
+        _store.belongsTo(api.server, api.username) &&
         consent(scope) == true;
     if (!allowed()) return null;
     final anchor = _store.resolve(itemId);

@@ -25,7 +25,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends /tmp/ffmpeg.deb
     && ln -s ../lib/jellyfin-ffmpeg/ffmpeg ../lib/jellyfin-ffmpeg/ffprobe /kept/usr/bin/ \
     && find /usr/share/doc -name 'copyright*' -exec cp --parents '{}' /kept \;
 
-FROM node:24-bookworm-slim
+FROM node:24-bookworm-slim AS runtime
 # Links the published image to this repository so the release workflow may push it.
 LABEL org.opencontainers.image.source="https://github.com/Alb11747/Vokoma"
 COPY --from=ffmpeg /kept/ /
@@ -40,3 +40,10 @@ USER node
 EXPOSE 3000
 ENTRYPOINT ["node", "dist/main.js"]
 CMD ["api"]
+
+FROM runtime AS web
+COPY apps/client/build/web/ /app/web/
+ENV VOKOMA_PACKAGED_WEB=1
+
+# The default build needs only the server checkout.
+FROM runtime AS standalone

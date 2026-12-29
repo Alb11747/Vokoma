@@ -3,7 +3,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:vokoma/api/api.dart';
 import 'package:vokoma/features/bookmarks/bookmarks_screen.dart';
 import 'package:vokoma/sync/watch_state.dart';
-import 'package:vokoma/sync/watch_store.dart';
+import 'package:vokoma/sync/native_watch_store.dart';
 
 void main() {
   late WatchStore store;
@@ -11,7 +11,7 @@ void main() {
   final saved = <String>{};
 
   setUp(() {
-    store = WatchStore.inMemory();
+    store = NativeWatchStore.inMemory();
     opened = [];
     saved.clear();
   });

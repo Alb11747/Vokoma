@@ -9,6 +9,18 @@
       "bearerAuth": {
         "type": "http",
         "scheme": "bearer"
+      },
+      "browserSession": {
+        "type": "apiKey",
+        "in": "cookie",
+        "name": "__Host-vokoma",
+        "description": "Use the session cookie without Authorization. Cookie-authenticated writes require an Origin matching the configured HTTPS browserOrigin exactly. GET and HEAD may omit Origin."
+      },
+      "browserDevice": {
+        "type": "apiKey",
+        "in": "header",
+        "name": "X-Vokoma-Device",
+        "description": "The deviceId returned by GET /api/auth/session for this tab. A missing or mismatched ID returns 401 without applying changes or clearing the cookie."
       }
     },
     "schemas": {}
@@ -85,6 +97,28 @@
                   "platform"
                 ]
               }
+            },
+            "application/x-www-form-urlencoded": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "username",
+                  "password"
+                ],
+                "properties": {
+                  "username": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 256
+                  },
+                  "password": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 4096
+                  }
+                }
+              }
             }
           }
         },
@@ -116,6 +150,284 @@
                     "accessToken",
                     "expiresInSeconds",
                     "refreshToken",
+                    "deviceId"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "303": {
+            "description": "Browser forms only. Invalid credentials and rate limits redirect only when Accept explicitly permits text/html. Otherwise they return JSON with 401 or 429. Origin failures remain 403.",
+            "headers": {
+              "Location": {
+                "required": true,
+                "description": "Success redirects to /. Invalid credentials redirect to /login.html#invalid and rate limits to /login.html#limited.",
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "/",
+                    "/login.html#invalid",
+                    "/login.html#limited"
+                  ]
+                }
+              },
+              "Set-Cookie": {
+                "description": "Success only. Sets the host-only __Host-vokoma cookie with Secure, HttpOnly, SameSite=Strict, Path=/ and a rolling 365-day lifetime. Error redirects leave the cookie unchanged.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Default Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "object",
+                      "properties": {
+                        "code": {
+                          "type": "string"
+                        },
+                        "message": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "code",
+                        "message"
+                      ],
+                      "additionalProperties": false
+                    }
+                  },
+                  "required": [
+                    "error"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Default Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "object",
+                      "properties": {
+                        "code": {
+                          "type": "string"
+                        },
+                        "message": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "code",
+                        "message"
+                      ],
+                      "additionalProperties": false
+                    }
+                  },
+                  "required": [
+                    "error"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Default Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "object",
+                      "properties": {
+                        "code": {
+                          "type": "string"
+                        },
+                        "message": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "code",
+                        "message"
+                      ],
+                      "additionalProperties": false
+                    }
+                  },
+                  "required": [
+                    "error"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Default Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "object",
+                      "properties": {
+                        "code": {
+                          "type": "string"
+                        },
+                        "message": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "code",
+                        "message"
+                      ],
+                      "additionalProperties": false
+                    }
+                  },
+                  "required": [
+                    "error"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Default Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "object",
+                      "properties": {
+                        "code": {
+                          "type": "string"
+                        },
+                        "message": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "code",
+                        "message"
+                      ],
+                      "additionalProperties": false
+                    }
+                  },
+                  "required": [
+                    "error"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Default Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "object",
+                      "properties": {
+                        "code": {
+                          "type": "string"
+                        },
+                        "message": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "code",
+                        "message"
+                      ],
+                      "additionalProperties": false
+                    }
+                  },
+                  "required": [
+                    "error"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Default Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "object",
+                      "properties": {
+                        "code": {
+                          "type": "string"
+                        },
+                        "message": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "code",
+                        "message"
+                      ],
+                      "additionalProperties": false
+                    }
+                  },
+                  "required": [
+                    "error"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          }
+        },
+        "description": "Native JSON login returns tokens with 200 and rejects Origin and Fetch Metadata headers. Browser forms require Origin matching the configured HTTPS browserOrigin exactly. Successful forms replace any presented browser session and return 303 without tokens in the body."
+      }
+    },
+    "/api/auth/session": {
+      "get": {
+        "security": [
+          {
+            "browserSession": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Default Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "deviceId": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
                     "deviceId"
                   ],
                   "additionalProperties": false
@@ -347,7 +659,8 @@
               }
             }
           }
-        }
+        },
+        "description": "Returns the current browser deviceId using the session cookie alone. Origin may be omitted on GET and HEAD. When present it must match browserOrigin exactly."
       }
     },
     "/api/auth/refresh": {
@@ -638,7 +951,7 @@
       "post": {
         "responses": {
           "204": {
-            "description": "Device revoked; no response body"
+            "description": "Device revoked and browser cookie expired for cookie requests; no response body"
           },
           "400": {
             "description": "Default Response",
@@ -864,7 +1177,17 @@
               }
             }
           }
-        }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "browserSession": [],
+            "browserDevice": []
+          }
+        ],
+        "description": "Native clients use bearer authentication. Browser clients must send the session cookie, X-Vokoma-Device and an Origin matching the configured HTTPS browserOrigin exactly."
       }
     },
     "/api/roots": {
@@ -1281,6 +1604,409 @@
                   "required": [
                     "path",
                     "entries"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Default Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "object",
+                      "properties": {
+                        "code": {
+                          "type": "string"
+                        },
+                        "message": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "code",
+                        "message"
+                      ],
+                      "additionalProperties": false
+                    }
+                  },
+                  "required": [
+                    "error"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Default Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "object",
+                      "properties": {
+                        "code": {
+                          "type": "string"
+                        },
+                        "message": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "code",
+                        "message"
+                      ],
+                      "additionalProperties": false
+                    }
+                  },
+                  "required": [
+                    "error"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Default Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "object",
+                      "properties": {
+                        "code": {
+                          "type": "string"
+                        },
+                        "message": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "code",
+                        "message"
+                      ],
+                      "additionalProperties": false
+                    }
+                  },
+                  "required": [
+                    "error"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Default Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "object",
+                      "properties": {
+                        "code": {
+                          "type": "string"
+                        },
+                        "message": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "code",
+                        "message"
+                      ],
+                      "additionalProperties": false
+                    }
+                  },
+                  "required": [
+                    "error"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Default Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "object",
+                      "properties": {
+                        "code": {
+                          "type": "string"
+                        },
+                        "message": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "code",
+                        "message"
+                      ],
+                      "additionalProperties": false
+                    }
+                  },
+                  "required": [
+                    "error"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Default Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "object",
+                      "properties": {
+                        "code": {
+                          "type": "string"
+                        },
+                        "message": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "code",
+                        "message"
+                      ],
+                      "additionalProperties": false
+                    }
+                  },
+                  "required": [
+                    "error"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Default Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "object",
+                      "properties": {
+                        "code": {
+                          "type": "string"
+                        },
+                        "message": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "code",
+                        "message"
+                      ],
+                      "additionalProperties": false
+                    }
+                  },
+                  "required": [
+                    "error"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/items/{itemId}/download-candidates": {
+      "get": {
+        "description": "Indexed episodes or recordings in this item's scope, including watched items for pending offline resets. Refresh file details before downloading.",
+        "parameters": [
+          {
+            "schema": {
+              "default": 50,
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100
+            },
+            "in": "query",
+            "name": "limit",
+            "required": false
+          },
+          {
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256
+            },
+            "in": "query",
+            "name": "cursor",
+            "required": false
+          },
+          {
+            "schema": {
+              "type": "string"
+            },
+            "in": "path",
+            "name": "itemId",
+            "required": true
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Default Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "scope": {
+                      "type": "object",
+                      "properties": {
+                        "rootId": {
+                          "type": "string"
+                        },
+                        "kind": {
+                          "type": "string",
+                          "enum": [
+                            "anime",
+                            "stream",
+                            "movie",
+                            "tv"
+                          ]
+                        },
+                        "title": {
+                          "nullable": true,
+                          "type": "string"
+                        },
+                        "seriesKey": {
+                          "nullable": true,
+                          "type": "string"
+                        },
+                        "channel": {
+                          "nullable": true,
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "rootId",
+                        "kind",
+                        "title",
+                        "seriesKey",
+                        "channel"
+                      ],
+                      "additionalProperties": false
+                    },
+                    "candidates": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "itemId": {
+                            "type": "string"
+                          },
+                          "fileId": {
+                            "type": "string"
+                          },
+                          "folder": {
+                            "type": "string"
+                          },
+                          "name": {
+                            "type": "string"
+                          },
+                          "sizeBytes": {
+                            "type": "number"
+                          },
+                          "copySize": {
+                            "description": "Estimated bytes for a smaller copy of a known local source.",
+                            "type": "integer",
+                            "minimum": 0,
+                            "exclusiveMinimum": true,
+                            "maximum": 9007199254740991
+                          },
+                          "season": {
+                            "nullable": true,
+                            "type": "integer",
+                            "minimum": -9007199254740991,
+                            "maximum": 9007199254740991
+                          },
+                          "episode": {
+                            "nullable": true,
+                            "type": "number"
+                          },
+                          "startMs": {
+                            "nullable": true,
+                            "description": "Recording start in UTC Unix milliseconds.",
+                            "type": "integer",
+                            "minimum": -9007199254740991,
+                            "maximum": 9007199254740991
+                          },
+                          "watched": {
+                            "type": "boolean"
+                          },
+                          "variants": {
+                            "description": "Other indexed items with this channel and exact start time.",
+                            "type": "array",
+                            "items": {
+                              "type": "object",
+                              "properties": {
+                                "itemId": {
+                                  "type": "string"
+                                },
+                                "watched": {
+                                  "type": "boolean"
+                                }
+                              },
+                              "required": [
+                                "itemId",
+                                "watched"
+                              ],
+                              "additionalProperties": false
+                            }
+                          }
+                        },
+                        "required": [
+                          "itemId",
+                          "fileId",
+                          "folder",
+                          "name",
+                          "sizeBytes",
+                          "season",
+                          "episode",
+                          "startMs",
+                          "watched"
+                        ],
+                        "additionalProperties": false
+                      }
+                    },
+                    "nextCursor": {
+                      "nullable": true,
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "scope",
+                    "candidates",
+                    "nextCursor"
                   ],
                   "additionalProperties": false
                 }
@@ -2296,6 +3022,12 @@
                   "type": "string",
                   "format": "binary"
                 }
+              },
+              "video/*": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
               }
             }
           },
@@ -2303,6 +3035,12 @@
             "description": "Partial file",
             "content": {
               "application/octet-stream": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              },
+              "video/*": {
                 "schema": {
                   "type": "string",
                   "format": "binary"
@@ -2596,6 +3334,12 @@
                   "type": "string",
                   "format": "binary"
                 }
+              },
+              "video/*": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
               }
             }
           },
@@ -2603,6 +3347,12 @@
             "description": "Partial file",
             "content": {
               "application/octet-stream": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              },
+              "video/*": {
                 "schema": {
                   "type": "string",
                   "format": "binary"
@@ -4679,6 +5429,31 @@
                         "failed"
                       ]
                     },
+                    "chatSpikes": {
+                      "description": "Protected chat bursts including a 15-second lead, in half-open part-local milliseconds. Omitted without cached chat.",
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "startMs": {
+                            "type": "integer",
+                            "minimum": 0,
+                            "maximum": 9007199254740991
+                          },
+                          "endMs": {
+                            "type": "integer",
+                            "minimum": 0,
+                            "exclusiveMinimum": true,
+                            "maximum": 9007199254740991
+                          }
+                        },
+                        "required": [
+                          "startMs",
+                          "endMs"
+                        ],
+                        "additionalProperties": false
+                      }
+                    },
                     "heatmap": {
                       "type": "array",
                       "items": {
@@ -5661,6 +6436,59 @@
                         "offsets"
                       ],
                       "additionalProperties": false
+                    },
+                    "chatSpikes": {
+                      "description": "Protected chat bursts including a 15-second lead, in half-open part-local milliseconds. Omitted without cached chat.",
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "startMs": {
+                            "type": "integer",
+                            "minimum": 0,
+                            "maximum": 9007199254740991
+                          },
+                          "endMs": {
+                            "type": "integer",
+                            "minimum": 0,
+                            "exclusiveMinimum": true,
+                            "maximum": 9007199254740991
+                          }
+                        },
+                        "required": [
+                          "startMs",
+                          "endMs"
+                        ],
+                        "additionalProperties": false
+                      }
+                    },
+                    "silenceByTrack": {
+                      "description": "Silent intervals in half-open part-local milliseconds, in loudness track order. Omitted for older previews and when unavailable.",
+                      "type": "array",
+                      "items": {
+                        "type": "array",
+                        "items": {
+                          "type": "object",
+                          "properties": {
+                            "startMs": {
+                              "type": "integer",
+                              "minimum": 0,
+                              "maximum": 9007199254740991
+                            },
+                            "endMs": {
+                              "type": "integer",
+                              "minimum": 0,
+                              "exclusiveMinimum": true,
+                              "maximum": 9007199254740991
+                            }
+                          },
+                          "required": [
+                            "startMs",
+                            "endMs"
+                          ],
+                          "additionalProperties": false
+                        }
+                      }
                     },
                     "loudness": {
                       "nullable": true,
@@ -6828,7 +7656,7 @@
     },
     "/api/sync": {
       "post": {
-        "description": "Sends this device's changes and returns every item and track preference that changed after `since`. Items are complete: replace the local copy, then apply unsent changes on top. Sending a change again is safe.",
+        "description": "Sends this device's changes and returns every item and track preference that changed after `since`. Items are complete: replace the local copy, then apply unsent changes on top. Sending a change again is safe. Retry changes only for the same device. Never replay an old tab's changes under a replacement device ID. Native clients use bearer authentication. Browser clients must send the session cookie, X-Vokoma-Device and an Origin matching the configured HTTPS browserOrigin exactly.",
         "requestBody": {
           "required": true,
           "content": {
@@ -7877,13 +8705,25 @@
               }
             }
           }
-        }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "browserSession": [],
+            "browserDevice": []
+          }
+        ]
       }
     }
   },
   "security": [
     {
       "bearerAuth": []
+    },
+    {
+      "browserSession": []
     }
   ]
 }

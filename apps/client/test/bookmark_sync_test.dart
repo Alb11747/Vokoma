@@ -4,7 +4,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:vokoma/api/api.dart';
 import 'package:vokoma/sync/sync_client.dart';
 import 'package:vokoma/sync/watch_state.dart';
-import 'package:vokoma/sync/watch_store.dart';
+import 'package:vokoma/sync/native_watch_store.dart';
 
 import 'fake_server.dart';
 
@@ -59,7 +59,7 @@ class ScriptedApi implements Api {
 void main() {
   late WatchStore store;
   setUp(() {
-    store = WatchStore.inMemory()..now = () => 100;
+    store = NativeWatchStore.inMemory()..now = () => 100;
     addTearDown(store.database.close);
   });
 
@@ -187,10 +187,10 @@ void main() {
   test('migration preserves v1 outbox and a restart resumes a paged backfill', () {
     final dir = Directory.systemTemp.createTempSync('bookmark-test');
     addTearDown(() {
-      WatchStore.closeAll();
+      NativeWatchStore.closeAll();
       dir.deleteSync(recursive: true);
     });
-    WatchStore open() => WatchStore.open(dir, server: Uri.https('media.example'), username: null);
+    WatchStore open() => NativeWatchStore.open(dir, server: Uri.https('media.example'), username: null);
     store = open();
     receive(page(cursor: 17, bookmarks: null));
     store.mark('i', watched: true);
@@ -199,17 +199,17 @@ void main() {
       ..execute('DROP TABLE bookmark; DROP INDEX change_bookmark; ALTER TABLE change DROP COLUMN bookmark_id;')
       ..execute("DELETE FROM meta WHERE key='bookmarkSupport'")
       ..userVersion = 1;
-    WatchStore.closeAll();
+    NativeWatchStore.closeAll();
     store = open();
     expect(store.unsent().changes.single['type'], 'markWatched');
     final local = store.addBookmark('i', positionMs: 23);
     expect(receive(page(cursor: 18), store.unsent().ids), isTrue);
-    WatchStore.closeAll();
+    NativeWatchStore.closeAll();
     store = open();
     expect(store.cursor, 0);
     expect(store.unsent().changes.single['bookmarkId'], local.bookmarkId);
     receive(page(cursor: 4, more: true, bookmarks: [remote()]), store.unsent().ids);
-    WatchStore.closeAll();
+    NativeWatchStore.closeAll();
     store = open();
     expect(store.cursor, 4);
     expect(store.unsent().changes, isEmpty);

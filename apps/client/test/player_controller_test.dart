@@ -149,7 +149,10 @@ void main() {
 
   group('while an earlier speed is on its way', () {
     late Completer<void> earlier;
-    setUp(() => engine.speedAfter = (earlier = Completer<void>()).future);
+    setUp(() {
+      earlier = Completer<void>();
+      engine.speedAfter = earlier.future;
+    });
 
     Future<void> carryOut() async {
       earlier.complete();

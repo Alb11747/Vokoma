@@ -316,7 +316,8 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
   }
 
   void _onPosition(SyncedPosition position) {
-    final member = _timeline?.parts.any((p) => p.itemId == position.itemId) ??
+    final member =
+        _timeline?.parts.any((p) => p.itemId == position.itemId) ??
         (position.itemId == widget.sync.store.resolve(_itemId));
     if (!member || position.at <= _latestPositionAt) return;
     _latestPositionAt = position.at;
@@ -473,9 +474,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     if (last != null && (position - last).abs() < const Duration(seconds: 10)) return;
     final probe = _probe = Completer<void>();
     try {
-      final ready = await widget.api
-          .contentAvailable(_file.fileId, probe.future)
-          .timeout(const Duration(seconds: 10));
+      final ready = await widget.api.contentAvailable(_file.fileId, probe.future).timeout(const Duration(seconds: 10));
       if (!ready || probe.isCompleted) return;
     } catch (_) {
       return;
@@ -612,17 +611,23 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
       // cannot be opened; then `failedStream` or [_checkConnection] says it.
       if (_engine.tracks.isEmpty) {
         final ready = Completer<void>();
-        final tracks = _engine.tracksStream.listen((tracks) {
-          if (!ready.isCompleted && tracks.isNotEmpty && _engine.tracks.isNotEmpty) ready.complete();
-        }, onError: (Object error, StackTrace stack) {
-          if (!ready.isCompleted) ready.completeError(error, stack);
-        }, onDone: () {
-          if (!ready.isCompleted) ready.complete();
-        });
+        final tracks = _engine.tracksStream.listen(
+          (tracks) {
+            if (!ready.isCompleted && tracks.isNotEmpty && _engine.tracks.isNotEmpty) ready.complete();
+          },
+          onError: (Object error, StackTrace stack) {
+            if (!ready.isCompleted) ready.completeError(error, stack);
+          },
+          onDone: () {
+            if (!ready.isCompleted) ready.complete();
+          },
+        );
         try {
           await Future.any<void>([cancel.future, ready.future]);
         } finally {
-          await tracks.cancel();
+          // Cancellation stops delivery synchronously. A new source does
+          // not depend on cleanup of this broadcast subscription.
+          unawaited(tracks.cancel());
         }
       }
       if (outdated()) return;
@@ -910,14 +915,14 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     if (event is KeyUpEvent || ModalRoute.of(context)?.isCurrent == false) return KeyEventResult.ignored;
     // With NumLock off a passed-through Alt code can look like Alt+arrow.
     if (AppWindow.supported &&
-        const {
+        const [
           PhysicalKeyboardKey.numpad1,
           PhysicalKeyboardKey.numpad2,
           PhysicalKeyboardKey.numpad3,
           PhysicalKeyboardKey.numpad4,
           PhysicalKeyboardKey.numpad5,
           PhysicalKeyboardKey.numpad6,
-        }.contains(event.physicalKey)) {
+        ].contains(event.physicalKey)) {
       return KeyEventResult.ignored;
     }
     final action = actionForKeyboard(event.logicalKey, HardwareKeyboard.instance, steps: widget.settings.keySteps);
@@ -1037,8 +1042,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
               fileId: _file.fileId,
               controller: _controller,
               settings: widget.settings,
-              enabled:
-                  _place?.kind == 'stream' && _opened && !_offline && _blocked == null && _gate.mayLoadExtras,
+              enabled: _place?.kind == 'stream' && _opened && !_offline && _blocked == null && _gate.mayLoadExtras,
               pip: _inPip,
               desktop: !PlayerHost.supported,
               overlay: offer,

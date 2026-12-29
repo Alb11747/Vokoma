@@ -8,7 +8,7 @@ import 'package:vokoma/api/api.dart';
 import 'package:vokoma/api/token_store.dart';
 import 'package:vokoma/features/downloads/downloads.dart';
 import 'package:vokoma/sync/watch_state.dart';
-import 'package:vokoma/sync/watch_store.dart';
+import 'package:vokoma/sync/native_watch_store.dart';
 
 import 'fake_server.dart';
 
@@ -43,7 +43,7 @@ void main() {
   Iterable<String> ids() => queued().map((row) => row['itemId'] as String);
 
   setUp(() async {
-    store = WatchStore.inMemory();
+    store = NativeWatchStore.inMemory();
     downloads = Downloads(server, store)..state = {'skipped': 0};
     calls = [];
     scope = {'rootId': 'r', 'kind': 'anime', 'seriesKey': 'key', 'title': 'Show\nOne'};
@@ -96,7 +96,7 @@ void main() {
     final reopened = Downloads(server, store);
     addTearDown(reopened.dispose);
     expect(reopened.consent(reopened.rememberedScopes.single), isTrue);
-    final other = WatchStore.inMemory();
+    final other = NativeWatchStore.inMemory();
     addTearDown(other.database.close);
     expect(other.downloadDecisions, isEmpty);
     downloads.setConsent(show, null);

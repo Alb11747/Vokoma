@@ -9,10 +9,7 @@ import '../player/player_settings.dart';
 /// lastHere still finds the group even if another device moved to a sibling.
 List<WatchItem> projectRecent(List<WatchItem> recent, Map<String, BroadcastTimeline> groups) => [
   for (final item in recent)
-    if (groups[item.itemId] case final group?)
-      _BroadcastCard(item, group, group.latestPosition(recent)!)
-    else
-      item,
+    if (groups[item.itemId] case final group?) _BroadcastCard(item, group, group.latestPosition(recent)!) else item,
 ];
 
 class _BroadcastCard extends WatchItem {

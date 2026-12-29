@@ -55,7 +55,13 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
       - run: pnpm install --frozen-lockfile && pnpm check
         working-directory: server
-      - run: docker build -f server/Dockerfile --build-arg VOKOMA_VERSION="$VOKOMA_VERSION" --label org.opencontainers.image.source=https://github.com/${{ github.repository }} --label org.opencontainers.image.revision=${{ github.sha }} -t vokoma-server:release .
+      - uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2
+        with:
+          channel: stable
+          flutter-version-file: apps/client/pubspec.yaml
+          cache: true
+      - run: bash tools/release/build-web.sh
+      - run: docker build --target web -f server/Dockerfile --build-arg VOKOMA_VERSION="$VOKOMA_VERSION" --label org.opencontainers.image.source=https://github.com/${{ github.repository }} --label org.opencontainers.image.revision=${{ github.sha }} -t vokoma-server:release .
         env:
           VOKOMA_VERSION: ${{ needs.prepare.outputs.version }}
       - run: node --test test/image.test.mjs
@@ -63,6 +69,7 @@ jobs:
         env:
           IMAGE: vokoma-server:release
           EXPECTED_VERSION: ${{ needs.prepare.outputs.version }}
+      - run: bash tools/release/smoke-web.sh vokoma-server:release
       - run: docker save vokoma-server:release | gzip > server-image.tar.gz
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:

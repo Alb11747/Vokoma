@@ -18,9 +18,10 @@ import 'package:vokoma/features/player/touch/touch_player.dart';
 import 'package:vokoma/platform/player_host.dart';
 import 'package:vokoma/sync/sync_client.dart';
 import 'package:vokoma/sync/watch_state.dart';
-import 'package:vokoma/sync/watch_store.dart';
+import 'package:vokoma/sync/native_watch_store.dart';
 
 import 'fake_engine.dart';
+import 'fake_server.dart';
 
 void main() {
   late FakeEngine engine;
@@ -132,7 +133,7 @@ void main() {
         return answer();
       }),
     ))!;
-    sync = SyncClient(api, WatchStore.inMemory());
+    sync = SyncClient(api, NativeWatchStore.inMemory());
     downloads = Downloads(api.server, sync.store);
   });
 
@@ -371,10 +372,7 @@ void main() {
       (tester) => phone(tester).onPictureInPicture(true),
       (tester) async => phone(tester).onPictureInPicture(false),
     ),
-    'a metered network': (
-      (tester) => phone(tester).onNetwork(false),
-      (tester) async => phone(tester).onNetwork(true),
-    ),
+    'a metered network': ((tester) => phone(tester).onNetwork(false), (tester) async => phone(tester).onNetwork(true)),
     'a dialog': (
       (tester) => unawaited(
         showDialog<void>(

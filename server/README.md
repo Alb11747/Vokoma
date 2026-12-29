@@ -16,8 +16,7 @@ cp config.example.json config.json
 VOKOMA_CONFIG=config.json pnpm dev
 ```
 
-Do not commit passwords, configuration, key files, or database files. Send passwords
-in the login JSON body over HTTPS; access tokens go in Authorization headers. The
+Do not commit passwords, configuration, key files, or database files. Native apps send passwords in the login JSON body over HTTPS; access tokens go in Authorization headers. The
 API never accepts credentials in query parameters. Put the service behind TLS for
 remote access. Set `trustProxy` (passed to Fastify) to the reverse proxy's address
 so clients are told apart by `X-Forwarded-For`; otherwise every client behind the
@@ -35,6 +34,14 @@ signed in until it logs out or is revoked. They rotate on use and are stored onl
 SHA-256 hashes. Until the new token is used, the previous one still works and returns
 the same new token, so a client that lost the response stays logged in. Logout
 immediately revokes both token types for that device. Already running byte transfers finish normally.
+
+Browser sessions are off unless `browserOrigin` is set to the exact public HTTPS origin (scheme, canonical host and any non-default port, no trailing slash). Serve the UI and API together there. Preserve Origin, Sec-Fetch-Site, Cookie and Set-Cookie through the proxy. Never log those cookies or authentication bodies.
+
+Browsers POST only `username` and `password` to `/api/auth/login` as `application/x-www-form-urlencoded`. This uses the same account and limiter. JSON login is for native clients and rejects Origin or Fetch Metadata headers. Signing in again replaces the browser device only after password verification succeeds. Older JSON-only servers reject that media type. Success sets a Secure, HttpOnly, SameSite=Strict host cookie and redirects with 303 to `/` with no tokens in the body. For forms explicitly accepting `text/html`, invalid credentials redirect with 303 to `/login.html#invalid` and rate limits to `/login.html#limited`. Other errors and API clients retain JSON errors. Send the exact Origin on login and all cookie-authenticated writes. GET and HEAD can omit Origin. Cross-site and sibling-origin requests are refused. Keep Authorization and refresh credentials out of cookie requests.
+
+At startup, keep the `deviceId` from `GET /api/auth/session` with the tab's outbox. Send it as `X-Vokoma-Device` on cookie-authenticated `POST /api/sync` and `POST /api/auth/logout` only. A missing or mismatched ID returns 401 without applying changes or clearing the cookie. Another tab may have signed in again. Stop using the old outbox in that case. Never retry it under the new ID. Native bearer requests do not require this header.
+
+`GET /api/auth/session` returns only the browser's `deviceId`. Authenticated responses, including byte ranges, renew the same cookie and its server expiry for 365 days. Renewals within one second are combined. A delayed response checks that the device is still active before renewing. `POST /api/auth/logout` revokes the device and expires its cookie. Browser devices use the same CLI as native devices. Disabling browser access suspends acceptance of existing cookies. Revoke devices to invalidate them permanently before re-enabling it.
 
 `pnpm build` produces `dist/`; `node dist/main.js api` runs the server (with `tsx
 src/main.ts` the same commands work from source). `devices` lists registered devices
@@ -106,8 +113,7 @@ writable data directory first. `docker compose -f deploy/compose.example.yaml up
 --build` starts it. Media mounts are read
 only and only the API port is published, on loopback for a reverse proxy.
 
-No scanning jobs, persistent series or broadcast model, recorder behavior, web
-player or nginx deployment are included.
+The standalone build includes no scanning jobs, persistent series or broadcast model, recorder behavior, web player or nginx deployment.
 
 ## Combined recordings
 
@@ -206,6 +212,18 @@ Settings, both optional, under `previews` in the configuration:
 | `minFreeGB`  | 20      | No previews are made with less space free on the drive of the data directory        |
 
 Images are in `previews/` in the data directory. They are made again when they are missing, so leave them out of backups.
+
+## Web image
+
+Published images include the Flutter web build. Set `browserOrigin` to enable it and proxy the entire origin to the API. The standalone build remains the default and has no web files. To reproduce the packaged image on Linux from the repository root with the Flutter version pinned in the client pubspec, run the following commands.
+
+```sh
+bash tools/release/build-web.sh
+docker build --target web -f server/Dockerfile -t vokoma:web .
+bash tools/release/smoke-web.sh vokoma:web
+```
+
+The smoke test uses Chrome, Node, npm, OpenSSL, curl and FFmpeg with libvpx. It creates an isolated account and temporary media, proxies HTTPS on loopback and checks the packaged player before CI saves the release image.
 
 ## Published images and manual updates
 

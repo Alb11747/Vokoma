@@ -79,17 +79,21 @@ class _BrowserScreenState extends State<BrowserScreen> {
   // in-flight work with startup and resolve lastHere even outside the lane.
   Future<void> _discover() {
     final recent = _store.recent();
-    final candidates = recent.where((i) => i.isStream && i.file != null &&
-        !i.itemId.startsWith('file:') && broadcastCandidate(i.file!.name));
+    final candidates = recent.where(
+      (i) => i.isStream && i.file != null && !i.itemId.startsWith('file:') && broadcastCandidate(i.file!.name),
+    );
     final lastHere = _store.lastItemHere;
     final ids = {
       ...candidates.take(2).map((i) => i.itemId),
-      for (final item in candidates) if (item.itemId == lastHere) item.itemId,
+      for (final item in candidates)
+        if (item.itemId == lastHere) item.itemId,
     };
     final key = jsonEncode([
       _groupGeneration,
       widget.sync.result.value == SyncResult.failed,
-      for (final i in candidates) if (ids.contains(i.itemId)) [i.itemId, i.file!.fileId, i.position?.at, i.watched, i.markedWatchedAt, i.markedUnwatchedAt],
+      for (final i in candidates)
+        if (ids.contains(i.itemId))
+          [i.itemId, i.file!.fileId, i.position?.at, i.watched, i.markedWatchedAt, i.markedUnwatchedAt],
     ]);
     if (key == _groupKey) return _discovering ?? Future.value();
     _groupKey = key;
@@ -101,17 +105,19 @@ class _BrowserScreenState extends State<BrowserScreen> {
   Future<void> _loadGroups(Set<String> ids, String key) async {
     final api = widget.api;
     final groups = <String, BroadcastTimeline>{};
-    await Future.wait(ids.map((id) async {
-      try {
-        final group = await api.broadcast(id).timeout(BrowserScreen.syncWait);
-        if (group == null) return;
-        for (final part in group.parts) {
-          groups[part.itemId] = group;
+    await Future.wait(
+      ids.map((id) async {
+        try {
+          final group = await api.broadcast(id).timeout(BrowserScreen.syncWait);
+          if (group == null) return;
+          for (final part in group.parts) {
+            groups[part.itemId] = group;
+          }
+        } on Exception catch (error) {
+          debugPrint('Standalone Continue entry: ${error.runtimeType}');
         }
-      } on Exception catch (error) {
-        debugPrint('Standalone Continue entry: ${error.runtimeType}');
-      }
-    }));
+      }),
+    );
     if (mounted && key == _groupKey) setState(() => _groups = groups);
   }
 
@@ -126,12 +132,14 @@ class _BrowserScreenState extends State<BrowserScreen> {
     final generation = _groupGeneration;
     // Disposal starts a final sync. Its result may change watched without
     // changing any of the timestamps used as discovery keys.
-    unawaited(widget.sync.settled.timeout(BrowserScreen.syncWait, onTimeout: () => null).then((_) async {
-      if (mounted && generation == _groupGeneration) {
-        _groupGeneration++;
-        await _discover();
-      }
-    }));
+    unawaited(
+      widget.sync.settled.timeout(BrowserScreen.syncWait, onTimeout: () => null).then((_) async {
+        if (mounted && generation == _groupGeneration) {
+          _groupGeneration++;
+          await _discover();
+        }
+      }),
+    );
   }
 
   bool _resumeSaved(WatchItem item) {
@@ -319,11 +327,13 @@ class _BrowserScreenState extends State<BrowserScreen> {
 
   void _showDownloads(Downloads downloads) {
     unawaited(downloads.command('snapshot'));
-    Navigator.of(context).push(
-      MaterialPageRoute<void>(
-        builder: (_) => DownloadsScreen(api: widget.api, downloads: downloads, sync: widget.sync),
-      ),
-    ).whenComplete(_playerReturned);
+    Navigator.of(context)
+        .push(
+          MaterialPageRoute<void>(
+            builder: (_) => DownloadsScreen(api: widget.api, downloads: downloads, sync: widget.sync),
+          ),
+        )
+        .whenComplete(_playerReturned);
   }
 
   /// Queues [files], after asking which version if the server offers one.

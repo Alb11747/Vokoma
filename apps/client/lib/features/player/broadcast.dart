@@ -120,7 +120,7 @@ final class BroadcastTimeline {
       if (position == null) continue;
       final part = parts.where((p) => p.itemId == item.itemId).firstOrNull;
       if (part == null) continue;
-      final ms = part.offsetMs + min(part.durationMs, max(0, position.ms));
+      final ms = part.offsetMs + position.ms.clamp(0, part.durationMs).toInt();
       if (latestAt == null || position.at > latestAt || (position.at == latestAt && ms > result!)) {
         latestAt = position.at;
         result = ms;
@@ -131,8 +131,8 @@ final class BroadcastTimeline {
 
   // Apply the usual near-end rule only inside the last file. Even a very
   // short last part has a playable start at the preceding endpoint.
-  bool completeAt(int ms) => watched || ms == durationMs ||
-      (ms > parts.last.offsetMs && durationMs - ms <= min(60000, durationMs * .02));
+  bool completeAt(int ms) =>
+      watched || ms == durationMs || (ms > parts.last.offsetMs && durationMs - ms <= min(60000, durationMs * .02));
 
   /// Feed one [WatchTracker] global positions and jumps, then split its
   /// take() output. This applies the 45 s limit once per jump, even across

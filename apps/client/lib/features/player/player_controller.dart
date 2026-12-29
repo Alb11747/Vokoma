@@ -39,8 +39,7 @@ class PlayerController {
     this.switchPart,
     this.beginSwitch,
     this.cancelReadiness,
-  })
-    : trackPreference = tracks ?? TrackPreference() {
+  }) : trackPreference = tracks ?? TrackPreference() {
     _positions = engine.positionStream.listen((position) {
       if (switching) return;
       // A 0 can also be left from before the engine went to the start position.
@@ -368,10 +367,16 @@ class PlayerController {
       if (_openedAt != null) _openedAt = target;
     } else if (switching || local.part != activePart) {
       final previous = _switch;
-      final play = previous?.play ??
-          (!_pausing && !pauseRequested &&
+      final play =
+          previous?.play ??
+          (!_pausing &&
+              !pauseRequested &&
               (advance || (_held?.playing ?? _scrubResumes ?? _wantedPlaying ?? engine.playing)));
-      final kind = advance ? SwitchKind.advance : scrubbing ? SwitchKind.scrub : SwitchKind.jump;
+      final kind = advance
+          ? SwitchKind.advance
+          : scrubbing
+          ? SwitchKind.scrub
+          : SwitchKind.jump;
       final request = PartSwitch(scrubOrigin ?? actualPosition, local, kind, play);
       if (previous == null) {
         if (beginSwitch?.call() == false) return;
@@ -503,11 +508,13 @@ class PlayerController {
       } else {
         final command = ++_toggle;
         _wantedPlaying = true;
-        unawaited(seeksIdle.then((_) async {
-          if (_disposed || command != _toggle) return;
-          _wantedPlaying = null;
-          if (_suspendedAt == null && !scrubbing && !switching) await engine.play();
-        }));
+        unawaited(
+          seeksIdle.then((_) async {
+            if (_disposed || command != _toggle) return;
+            _wantedPlaying = null;
+            if (_suspendedAt == null && !scrubbing && !switching) await engine.play();
+          }),
+        );
       }
     }
   }

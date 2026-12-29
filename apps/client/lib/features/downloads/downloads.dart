@@ -425,11 +425,21 @@ Future<BroadcastSession?> _broadcast(
       final remaining = budget - elapsed.elapsed;
       if (remaining <= Duration.zero) return null;
       final data = await api.readMetadata(part.fileId).timeout(remaining);
-      if (data case {
-        'fileId': String id, 'itemId': String item, 'name': String name, 'sizeBytes': int size,
-        'rootId': String root, 'folder': String folder, 'durationMs': int duration,
-      } when id == part.fileId && item == part.itemId && duration == part.durationMs && size > 0) {
-        files[item] = (FileEntry(name, fileId: id, itemId: item, sizeBytes: size), MediaPlace(root, folder, kind: 'stream'));
+      if (data
+          case {
+            'fileId': String id,
+            'itemId': String item,
+            'name': String name,
+            'sizeBytes': int size,
+            'rootId': String root,
+            'folder': String folder,
+            'durationMs': int duration,
+          }
+          when id == part.fileId && item == part.itemId && duration == part.durationMs && size > 0) {
+        files[item] = (
+          FileEntry(name, fileId: id, itemId: item, sizeBytes: size),
+          MediaPlace(root, folder, kind: 'stream'),
+        );
       } else {
         return null;
       }
@@ -498,7 +508,8 @@ Future<void> playFile(
   try {
     final store = sync.store;
     if (requireLocal && downloads == null) {
-      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Local copy unavailable. Check storage.')));
+      ScaffoldMessenger.of(context)
+          .showSnackBar(const SnackBar(content: Text('Local copy unavailable. Check storage.')));
       return;
     }
     final selected = file;
@@ -575,7 +586,7 @@ Future<void> playFile(
           start: session?.start ?? start ?? store.item(itemId)?.resumeAt ?? Duration.zero,
           play: play,
           localFile: initial == null ? local : initial.local,
-          savedPreviews: initial == null ? saved?['previews'] : initial.previews,
+          savedPreviews: initial == null ? (saved?['previews']) : initial.previews,
           previewFile: initial == null ? previewFile(saved) : initial.image,
           onDownloads: onDownloads,
           // Opening a saved copy from Downloads asks and looks up nothing.

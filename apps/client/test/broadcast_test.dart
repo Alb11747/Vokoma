@@ -16,8 +16,7 @@ Map<String, dynamic> fixture() => {
   'durationMs': 90000,
   'watched': false,
   'parts': [
-    for (var i = 0; i < 3; i++)
-      {'itemId': 'i$i', 'fileId': 'f$i', 'durationMs': 30000, 'offsetMs': i * 30000},
+    for (var i = 0; i < 3; i++) {'itemId': 'i$i', 'fileId': 'f$i', 'durationMs': 30000, 'offsetMs': i * 30000},
   ],
 };
 
@@ -115,8 +114,7 @@ void main() {
   });
 
   test('historical ranges intersect only their owner and keep their kind and timestamp', () {
-    WatchRange? project(int start, int end) =>
-        timeline.globalRange('i1', WatchRange(start, end, RangeKind.skimmed, 8));
+    WatchRange? project(int start, int end) => timeline.globalRange('i1', WatchRange(start, end, RangeKind.skimmed, 8));
 
     expect(project(-500, 200), const WatchRange(30000, 30200, RangeKind.skimmed, 8));
     expect(project(29900, 32000), const WatchRange(59900, 60000, RangeKind.skimmed, 8));

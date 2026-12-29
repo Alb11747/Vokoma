@@ -23,6 +23,17 @@ export const configSchema = z.object({
   trustProxy: z
     .union([z.boolean(), z.string(), z.array(z.string())])
     .default(false),
+  // Compare Origin verbatim. Never infer it from proxy or request headers.
+  browserOrigin: z
+    .string()
+    .refine(
+      (value) =>
+        value.startsWith("https://") &&
+        URL.canParse(value) &&
+        new URL(value).origin === value,
+      "Expected a canonical HTTPS origin without a trailing slash",
+    )
+    .optional(),
   dataDirectory: z.string().min(1),
   account: z.object({
     username: z.string().min(1),

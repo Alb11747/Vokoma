@@ -14,6 +14,8 @@ import {
 } from "node:fs/promises";
 import type { FileHandle } from "node:fs/promises";
 import path from "node:path";
+import type { Chat } from "../chat/chat.js";
+import { SilenceParser } from "./auto-speed.js";
 import type { Config } from "../config.js";
 import { transaction, type Database } from "../db.js";
 import { HttpError } from "../errors.js";
@@ -39,7 +41,7 @@ const failedFor = 7 * 24 * 60 * minute;
 /** The images are not used if pictures are further apart on average. */
 const rarePictures = 30_000;
 
-type Result = Pick<PreviewsStatus, "images" | "loudness">;
+type Result = Pick<PreviewsStatus, "images" | "loudness" | "silenceByTrack">;
 type Job = {
   id: string;
   file_id: string;
@@ -80,6 +82,7 @@ export class Previews {
       changedAt: number;
     }>,
     private log: FastifyBaseLogger,
+    private chat: Pick<Chat, "cachedSpikes">,
   ) {
     this.folder = path.join(config.dataDirectory, "previews");
     const jobs =
@@ -175,6 +178,11 @@ export class Previews {
       state: job?.state ?? "queued",
       images: result?.images ?? null,
       loudness: result?.loudness ?? null,
+      silenceByTrack: result?.silenceByTrack,
+      chatSpikes:
+        this.files.kindOf(fileId) === "stream"
+          ? this.chat.cachedSpikes(fileId, source)
+          : undefined,
     };
   }
   async content(id: string): Promise<FileHandle> {
@@ -300,12 +308,17 @@ export class Previews {
         audioTracks.map((track) => track.index),
         interval,
         part,
+        stream,
       ),
       handle,
       true,
     );
+    const silence = stream
+      ? new SilenceParser(audioTracks.length, metadata.durationMs)
+      : undefined;
     let report = "";
     child.stderr!.setEncoding("utf8").on("data", (text: string) => {
+      silence?.write(text);
       report = (report + text).slice(-256 * 1024);
     });
     child.stdout!.resume();
@@ -351,6 +364,7 @@ export class Previews {
             offsets,
           }
         : null,
+      silenceByTrack: silence?.finish(),
       loudness: audioTracks.map((_, n) => loudness(report, n)),
     };
   }
