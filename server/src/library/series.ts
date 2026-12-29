@@ -84,6 +84,7 @@ function releaseTags(name: string) {
       tag
         .replace(/\b(Dual|Multi) Audio\b/gi, "$1-Audio")
         .split(/[\s_+,/]+/)
+        .filter(Boolean)
         .every((part) => technicalToken.test(part))
     )
       continue;

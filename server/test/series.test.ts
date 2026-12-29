@@ -152,7 +152,7 @@ test("release tags before and after episode markers survive metadata cleanup", (
   assert.notEqual(one.key, anime("Mixed/Sky - 02 [Two].mkv")!.key);
   for (const name of [
     "[One] Sky [02v2] [BEEFC0DE]",
-    "Sky - 03 [One] [BD 1080p HEVC 10bit FLAC]",
+    "Sky - 03 [One] [BD 1080p HEVC 10bit FLAC] [HDR10+]",
     "Sky [One] [S02E04] [WEB-DL] [1920x1080] [H.264] [Dual Audio]",
     "Sky [OVA1] [One] [720p] [12345678]",
   ]) {
