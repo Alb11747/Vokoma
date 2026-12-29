@@ -10,7 +10,11 @@ export function recording(name: string) {
   const iso = match[1] + ":" + match[2] + ":" + match[3];
   const start = Date.parse(iso);
   if (Number.isFinite(start) && new Date(start).toISOString() === iso)
-    return { channel: match[4]!.toLowerCase(), start };
+    return {
+      channel: match[4]!.toLowerCase(),
+      start,
+      title: name.slice(match[0].length),
+    };
 }
 
 export type Point = { at: number; offset: number };

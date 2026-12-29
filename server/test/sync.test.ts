@@ -6,6 +6,7 @@ import {
   readdir,
   readlink,
   truncate,
+  utimes,
   readFile,
   rename,
   rm,
@@ -1314,4 +1315,169 @@ test("bookmark file checks rotate past the first ten items", async () => {
   const changed = only(await device.sync([], first.cursor));
   assert.equal(changed.itemId, last.itemId);
   assert.equal(changed.file, null);
+});
+
+// Plain text fixtures with synthetic cached probes. A request that tried to
+// probe the content could never derive a usable duration from these files.
+async function broadcastFixture(t: import("node:test").TestContext) {
+  const d = await login();
+  const db = openDatabase(path.join(config.dataDirectory, "vokoma.sqlite"));
+  t.after(() => db.close());
+  const epoch = Date.UTC(2025, 0, 1);
+  const url = (id: string) => "/api/items/" + id + "/broadcast";
+  const get = (id: string) =>
+    app.inject({ url: url(id), headers: d.headers() });
+  const probe = ({ name, fileId }: Entry, durationMs: number | null) => {
+    db.prepare("UPDATE media_file SET probe=? WHERE id=?").run(
+      JSON.stringify({
+        name,
+        fileId,
+        sizeBytes: 9,
+        durationMs,
+        container: "mpegts",
+        video: null,
+        audioTracks: [],
+        subtitleTracks: [],
+        chapters: [],
+      }),
+      fileId,
+    );
+  };
+  const add = async (
+    start: number,
+    duration: number | null,
+    suffix = "mock_cast - Title",
+    ext = "ts",
+  ) => {
+    const stamp = new Date(epoch + start).toISOString().replaceAll(":", "-");
+    const name = `[${stamp}] ${suffix}.${ext}`;
+    await writeFile(stream(name), "recording");
+    await utimes(stream(name), epoch / 1000, epoch / 1000);
+    const entry = (await d.list("streams", "channel")).find(
+      (e) => e.name === name,
+    )!;
+    probe(entry, duration);
+    return entry;
+  };
+  return { d, db, get, url, probe, add, epoch };
+}
+
+test("broadcast uses canonical archive, strict gap boundaries and stable membership", async (t) => {
+  const { d, get, url, probe, add } = await broadcastFixture(t);
+  const b = await add(2 * minute, minute, "Mock_Cast - Title");
+  const a = await add(0, 2 * minute);
+  assert.equal((await app.inject({ url: url(a.itemId) })).statusCode, 401);
+  assert.equal((await get("unknown")).statusCode, 404);
+  const initial = (await get(a.itemId)).json();
+  assert.deepEqual(initial.parts, [
+    { itemId: a.itemId, fileId: a.fileId, durationMs: 2 * minute, offsetMs: 0 },
+    {
+      itemId: b.itemId,
+      fileId: b.fileId,
+      durationMs: minute,
+      offsetMs: 2 * minute,
+    },
+  ]);
+  assert.equal(initial.durationMs, 3 * minute);
+  assert.deepEqual((await get(b.itemId)).json(), initial);
+  const c = await add(13 * minute, minute);
+  assert.equal((await get(c.itemId)).statusCode, 404);
+  probe(b, minute + 1);
+  const extended = (await get(c.itemId)).json();
+  assert.equal(extended.parts[2].offsetMs, 3 * minute + 1);
+  assert.notEqual(extended.revision, initial.revision);
+  probe(c, minute + 1);
+  const resized = (await get(c.itemId)).json();
+  assert.notEqual(resized.revision, extended.revision);
+  const archive = await add(0, 2 * minute, "mock_cast - Title", "mkv");
+  assert.equal(archive.itemId, a.itemId);
+  const current = (await get(a.itemId)).json();
+  assert.notEqual(current.revision, resized.revision);
+  assert.equal(current.parts.length, 3);
+  assert.equal(current.parts[0].fileId, archive.fileId);
+  probe(archive, null);
+  await d.sync([d.position(a.itemId, 1, 0, 2 * minute)]);
+  assert.equal((await get(a.itemId)).statusCode, 404);
+  probe(archive, 2 * minute);
+  assert.deepEqual((await get(a.itemId)).json(), current);
+});
+
+test("broadcast refuses overlaps, different titles, empty titles and unknown middle parts", async (t) => {
+  const { get, probe, add, db } = await broadcastFixture(t);
+  const a = await add(0, minute);
+  const b = await add(2 * minute, minute);
+  const middle = await add(minute, minute);
+  probe(a, minute + 1);
+  assert.equal((await get(b.itemId)).statusCode, 404);
+  probe(a, minute);
+  for (const duration of [null, 0, -1, 1.5]) {
+    probe(middle, duration);
+    assert.equal((await get(a.itemId)).statusCode, 404);
+  }
+  probe(middle, minute);
+  db.prepare("UPDATE media_file SET missing=1 WHERE id=?").run(middle.fileId);
+  assert.equal((await get(b.itemId)).statusCode, 404);
+  const other = await add(3 * minute, minute, "mock_cast - Different");
+  assert.equal((await get(other.itemId)).statusCode, 404);
+  const blank = await add(0, minute, "empty - ");
+  await add(minute, minute, "empty - ");
+  assert.equal((await get(blank.itemId)).statusCode, 404);
+  await add(minute, minute, "mock_cast - Simultaneous");
+  assert.equal((await get(b.itemId)).statusCode, 404);
+});
+
+test("broadcast judges the middle once, clips excess credit and preserves revision across watch changes", async (t) => {
+  const { d, add, get } = await broadcastFixture(t);
+  const a = await add(0, 60 * minute);
+  const b = await add(60 * minute, 60 * minute);
+  await d.sync([
+    d.range(a.itemId, 0, 90 * minute),
+    d.range(b.itemId, 10 * minute, 60 * minute),
+  ]);
+  const before = (await get(a.itemId)).json();
+  assert.equal(before.watched, false);
+  await d.sync([d.mark("markWatched", b.itemId)]);
+  const after = (await get(b.itemId)).json();
+  assert.equal(after.watched, true);
+  assert.equal(before.revision, after.revision);
+});
+
+test("broadcast verifies local and offline overflow metadata without retiring files", async (t) => {
+  const inventoryFile = path.join(scratch, "inventory");
+  config.roots[0]!.overflow = {
+    inventoryFile,
+    mountPath: path.join(scratch, "offline"),
+  };
+  const publish = (recordings: object[]) =>
+    writeFile(inventoryFile, JSON.stringify({ version: 1, recordings }));
+  await publish([]);
+  await restart();
+  const { add, get, db, epoch } = await broadcastFixture(t);
+  const a = await add(0, minute);
+  const b = await add(minute, minute);
+  const initial = (await get(a.itemId)).json();
+  assert.equal(initial.parts.length, 2);
+  const local = stream(b.name);
+  const row = {
+    original_path: local,
+    drive_path: "stored/" + b.name,
+    relative_path: "channel/" + b.name,
+    size_bytes: 9,
+    mtime_ns: String(BigInt(epoch) * 1000000n),
+    sha256: "a".repeat(64),
+  };
+  await publish([row]);
+  await utimes(local, epoch / 1000 + 1, epoch / 1000 + 1);
+  assert.equal((await get(a.itemId)).statusCode, 404);
+  await rename(local, path.join(scratch, "away"));
+  assert.deepEqual((await get(a.itemId)).json(), initial);
+  await publish([{ ...row, size_bytes: 10 }]);
+  assert.equal((await get(a.itemId)).statusCode, 404);
+  await rename(inventoryFile, inventoryFile + ".old");
+  assert.equal((await get(a.itemId)).statusCode, 404);
+  assert.equal(
+    db.prepare("SELECT missing FROM media_file WHERE id=?").get(b.fileId)!
+      .missing,
+    0,
+  );
 });

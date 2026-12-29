@@ -25,7 +25,13 @@ type StateRow = {
   marked_at: number | null;
   reset_at: number | null;
 };
-type OfferedFile = { id: string; path: string; size: number; probe: string };
+type OfferedFile = {
+  id: string;
+  path: string;
+  size: number;
+  mtime: string;
+  probe: string | null;
+};
 
 /**
  * Items and what devices know about them. Every item with state or a live bookmark has a
@@ -52,7 +58,7 @@ export class Items {
       ),
       // One item can have several files while an archive replaces a recording.
       offered: db.prepare(
-        "SELECT id,path,size,probe FROM media_file WHERE item_id=? AND missing=0 ORDER BY path LIKE '%.mkv' DESC, path LIMIT 1",
+        "SELECT id,path,size,mtime,probe FROM media_file WHERE item_id=? AND missing=0 ORDER BY path LIKE '%.mkv' DESC, path LIMIT 1",
       ),
       paths: db.prepare("SELECT path FROM media_file WHERE item_id=?"),
       state: db.prepare("SELECT * FROM item_state WHERE item_id=?"),
