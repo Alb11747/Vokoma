@@ -16,6 +16,24 @@ void main() {
     expect(actionFor(right, shift: true, ctrl: true), isNull);
   });
 
+  test('audio and section keys require exact modifiers and do not repeat', () {
+    expect(actionFor(K.keyA), isA<ToggleAudioLanguage>());
+    expect(actionFor(K.keyA, shift: true), isA<CycleAudio>());
+    expect((actionFor(K.pageUp, shift: true) as SeekSection).forward, isFalse);
+    expect((actionFor(K.pageDown, shift: true) as SeekSection).forward, isTrue);
+    expect(actionFor(K.pageUp), isNull);
+    expect(actionFor(K.pageDown), isNull);
+    expect(actionFor(K.keyA)!.repeats, isFalse);
+    for (final key in [K.keyA, K.pageUp, K.pageDown]) {
+      expect(actionFor(key, shift: true)!.repeats, isFalse);
+      for (final shift in [false, true]) {
+        expect(actionFor(key, shift: shift, ctrl: true), isNull);
+        expect(actionFor(key, shift: shift, alt: true), isNull);
+        expect(actionFor(key, shift: shift, meta: true), isNull);
+      }
+    }
+  });
+
   test('plain keys', () {
     expect(actionFor(K.space), isA<TogglePlay>());
     expect(actionFor(K.comma), const StepFrame(forward: false));

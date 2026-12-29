@@ -1223,6 +1223,43 @@
                               "durationMs": {
                                 "type": "number"
                               },
+                              "series": {
+                                "type": "object",
+                                "properties": {
+                                  "key": {
+                                    "type": "string",
+                                    "description": "Opaque grouping key scoped to the library root and release path."
+                                  },
+                                  "title": {
+                                    "type": "string"
+                                  },
+                                  "season": {
+                                    "type": "integer",
+                                    "minimum": 0,
+                                    "maximum": 9007199254740991
+                                  },
+                                  "episode": {
+                                    "type": "number",
+                                    "minimum": 0
+                                  },
+                                  "special": {
+                                    "type": "string",
+                                    "enum": [
+                                      "ova",
+                                      "ona",
+                                      "special",
+                                      "extra",
+                                      "opening",
+                                      "ending"
+                                    ]
+                                  }
+                                },
+                                "required": [
+                                  "key",
+                                  "title"
+                                ],
+                                "additionalProperties": false
+                              },
                               "smallerCopyBytes": {
                                 "description": "Estimated size of a smaller copy, if the server can make one. The server may not have read the file yet; its metadata is certain.",
                                 "type": "number"
@@ -1244,6 +1281,310 @@
                   "required": [
                     "path",
                     "entries"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Default Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "object",
+                      "properties": {
+                        "code": {
+                          "type": "string"
+                        },
+                        "message": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "code",
+                        "message"
+                      ],
+                      "additionalProperties": false
+                    }
+                  },
+                  "required": [
+                    "error"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Default Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "object",
+                      "properties": {
+                        "code": {
+                          "type": "string"
+                        },
+                        "message": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "code",
+                        "message"
+                      ],
+                      "additionalProperties": false
+                    }
+                  },
+                  "required": [
+                    "error"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Default Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "object",
+                      "properties": {
+                        "code": {
+                          "type": "string"
+                        },
+                        "message": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "code",
+                        "message"
+                      ],
+                      "additionalProperties": false
+                    }
+                  },
+                  "required": [
+                    "error"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Default Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "object",
+                      "properties": {
+                        "code": {
+                          "type": "string"
+                        },
+                        "message": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "code",
+                        "message"
+                      ],
+                      "additionalProperties": false
+                    }
+                  },
+                  "required": [
+                    "error"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Default Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "object",
+                      "properties": {
+                        "code": {
+                          "type": "string"
+                        },
+                        "message": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "code",
+                        "message"
+                      ],
+                      "additionalProperties": false
+                    }
+                  },
+                  "required": [
+                    "error"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Default Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "object",
+                      "properties": {
+                        "code": {
+                          "type": "string"
+                        },
+                        "message": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "code",
+                        "message"
+                      ],
+                      "additionalProperties": false
+                    }
+                  },
+                  "required": [
+                    "error"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Default Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "object",
+                      "properties": {
+                        "code": {
+                          "type": "string"
+                        },
+                        "message": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "code",
+                        "message"
+                      ],
+                      "additionalProperties": false
+                    }
+                  },
+                  "required": [
+                    "error"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/items/{itemId}/broadcast": {
+      "get": {
+        "parameters": [
+          {
+            "schema": {
+              "type": "string"
+            },
+            "in": "path",
+            "name": "itemId",
+            "required": true
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Default Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "revision": {
+                      "type": "string"
+                    },
+                    "durationMs": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "exclusiveMinimum": true,
+                      "maximum": 9007199254740991
+                    },
+                    "watched": {
+                      "type": "boolean"
+                    },
+                    "parts": {
+                      "minItems": 2,
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "itemId": {
+                            "type": "string"
+                          },
+                          "fileId": {
+                            "type": "string"
+                          },
+                          "durationMs": {
+                            "type": "integer",
+                            "minimum": 0,
+                            "exclusiveMinimum": true,
+                            "maximum": 9007199254740991
+                          },
+                          "offsetMs": {
+                            "type": "integer",
+                            "minimum": 0,
+                            "maximum": 9007199254740991
+                          }
+                        },
+                        "required": [
+                          "itemId",
+                          "fileId",
+                          "durationMs",
+                          "offsetMs"
+                        ],
+                        "additionalProperties": false
+                      }
+                    }
+                  },
+                  "required": [
+                    "revision",
+                    "durationMs",
+                    "watched",
+                    "parts"
                   ],
                   "additionalProperties": false
                 }
@@ -6704,6 +7045,79 @@
                             "type": {
                               "type": "string",
                               "enum": [
+                                "seriesTrackPref"
+                              ]
+                            },
+                            "itemId": {
+                              "type": "string",
+                              "maxLength": 64
+                            },
+                            "at": {
+                              "type": "integer",
+                              "minimum": 0,
+                              "maximum": 8640000000000000
+                            },
+                            "seriesKey": {
+                              "type": "string",
+                              "pattern": "^[A-Za-z0-9_-]{43}$",
+                              "description": "Opaque series.key from a listing or sync item. The indexed itemId must belong to that series."
+                            },
+                            "choice": {
+                              "type": "object",
+                              "properties": {
+                                "audioLanguage": {
+                                  "nullable": true,
+                                  "type": "string",
+                                  "maxLength": 64
+                                },
+                                "subtitles": {
+                                  "type": "object",
+                                  "additionalProperties": {
+                                    "type": "object",
+                                    "properties": {
+                                      "kind": {
+                                        "type": "string",
+                                        "enum": [
+                                          "full",
+                                          "signs",
+                                          "commentary",
+                                          "off"
+                                        ]
+                                      },
+                                      "language": {
+                                        "nullable": true,
+                                        "type": "string",
+                                        "maxLength": 64
+                                      }
+                                    },
+                                    "required": [
+                                      "kind",
+                                      "language"
+                                    ]
+                                  },
+                                  "description": "The subtitle choice for each audio language."
+                                }
+                              },
+                              "required": [
+                                "audioLanguage",
+                                "subtitles"
+                              ]
+                            }
+                          },
+                          "required": [
+                            "type",
+                            "itemId",
+                            "at",
+                            "seriesKey",
+                            "choice"
+                          ]
+                        },
+                        {
+                          "type": "object",
+                          "properties": {
+                            "type": {
+                              "type": "string",
+                              "enum": [
                                 "trackPref"
                               ]
                             },
@@ -6809,6 +7223,43 @@
                       "items": {
                         "type": "object",
                         "properties": {
+                          "series": {
+                            "type": "object",
+                            "properties": {
+                              "key": {
+                                "type": "string",
+                                "description": "Opaque grouping key scoped to the library root and release path."
+                              },
+                              "title": {
+                                "type": "string"
+                              },
+                              "season": {
+                                "type": "integer",
+                                "minimum": 0,
+                                "maximum": 9007199254740991
+                              },
+                              "episode": {
+                                "type": "number",
+                                "minimum": 0
+                              },
+                              "special": {
+                                "type": "string",
+                                "enum": [
+                                  "ova",
+                                  "ona",
+                                  "special",
+                                  "extra",
+                                  "opening",
+                                  "ending"
+                                ]
+                              }
+                            },
+                            "required": [
+                              "key",
+                              "title"
+                            ],
+                            "additionalProperties": false
+                          },
                           "itemId": {
                             "type": "string"
                           },
@@ -6994,6 +7445,72 @@
                       },
                       "description": "Present even on empty pages. Use the item's kind for the top-level folder: Streams for stream, Anime otherwise."
                     },
+                    "seriesTrackPrefs": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "seriesKey": {
+                            "type": "string",
+                            "pattern": "^[A-Za-z0-9_-]{43}$",
+                            "description": "Opaque series.key from a listing or sync item. The indexed itemId must belong to that series."
+                          },
+                          "at": {
+                            "type": "number"
+                          },
+                          "choice": {
+                            "type": "object",
+                            "properties": {
+                              "audioLanguage": {
+                                "nullable": true,
+                                "type": "string",
+                                "maxLength": 64
+                              },
+                              "subtitles": {
+                                "type": "object",
+                                "additionalProperties": {
+                                  "type": "object",
+                                  "properties": {
+                                    "kind": {
+                                      "type": "string",
+                                      "enum": [
+                                        "full",
+                                        "signs",
+                                        "commentary",
+                                        "off"
+                                      ]
+                                    },
+                                    "language": {
+                                      "nullable": true,
+                                      "type": "string",
+                                      "maxLength": 64
+                                    }
+                                  },
+                                  "required": [
+                                    "kind",
+                                    "language"
+                                  ],
+                                  "additionalProperties": false
+                                },
+                                "description": "The subtitle choice for each audio language."
+                              }
+                            },
+                            "required": [
+                              "audioLanguage",
+                              "subtitles"
+                            ],
+                            "additionalProperties": false
+                          }
+                        },
+                        "required": [
+                          "seriesKey",
+                          "at",
+                          "choice"
+                        ],
+                        "additionalProperties": false
+                      },
+                      "description": "Always present. Series choices take precedence over folder choices."
+                    },
                     "trackPrefs": {
                       "type": "array",
                       "items": {
@@ -7095,6 +7612,7 @@
                     "more",
                     "items",
                     "bookmarks",
+                    "seriesTrackPrefs",
                     "trackPrefs",
                     "ignored"
                   ],

@@ -85,6 +85,11 @@ export const migrations: readonly ((db: DatabaseSync) => void)[] = [
       at INTEGER NOT NULL, device_id TEXT NOT NULL, seq INTEGER NOT NULL UNIQUE
     ) WITHOUT ROWID;
     CREATE INDEX bookmark_item ON bookmark(item_id) WHERE deleted=0;`),
+  (db) =>
+    db.exec(`CREATE TABLE series_pref (
+      series_key TEXT PRIMARY KEY, value TEXT NOT NULL, at INTEGER NOT NULL,
+      device_id TEXT NOT NULL, seq INTEGER NOT NULL UNIQUE
+    ) WITHOUT ROWID;`),
 ];
 
 export function openDatabase(path: string, steps = migrations) {

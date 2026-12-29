@@ -228,7 +228,11 @@ async function fixture(t: TestContext) {
 }
 
 test("only the downloader's UTC prefix and a valid login identify a channel", () => {
-  assert.deepEqual(recording(stem), { channel: "mock_cast", start: epoch });
+  assert.deepEqual(recording(stem), {
+    channel: "mock_cast",
+    start: epoch,
+    title: "🌠 [one] - two",
+  });
   assert.equal(recording(stem.replace("_", ".")), undefined);
   assert.equal(recording(stem.replace("Z", "")), undefined);
   assert.equal(recording(stem.replace("01-02", "02-31")), undefined);

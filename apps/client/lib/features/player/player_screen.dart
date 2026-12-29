@@ -37,7 +37,7 @@ enum _Hold {
   failed,
 }
 
-/// Plays one file. Keyboard: the M0 hotkeys. Mouse and touch: see [TouchPlayer].
+/// Plays one file. Keyboard: see [actionFor]. Mouse and touch: see [TouchPlayer].
 class PlayerScreen extends StatefulWidget {
   const PlayerScreen({
     super.key,
@@ -96,7 +96,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
   late final PlayerController _controller = PlayerController(
     _engine,
     tracks: switch (widget.place) {
-      final place? => widget.sync.store.tracks(place.rootId, place.folder),
+      final place? => widget.sync.store.tracks(place.rootId, place.folder, itemId: widget.itemId),
       null => null,
     },
     onTracksChosen: _saveTracks,
@@ -275,10 +275,10 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     setState(() => _blocked = (position: widget.start, play: widget.play, audio: null, subtitle: null, why: why));
   }
 
-  void _saveTracks() {
+  void _saveTracks(void Function(TrackPreference) edit) {
     final place = widget.place;
     if (place == null) return;
-    widget.sync.store.saveTracks(place.rootId, place.folder, _controller.trackPreference);
+    widget.sync.store.editTracks(place, widget.itemId, edit);
     unawaited(widget.sync.sync());
   }
 
@@ -606,7 +606,8 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
   }
 
   KeyEventResult _onKey(FocusNode node, KeyEvent event) {
-    if (event is KeyUpEvent) return KeyEventResult.ignored;
+    // A dialog can already be open before focus moves to its text field.
+    if (event is KeyUpEvent || ModalRoute.of(context)?.isCurrent == false) return KeyEventResult.ignored;
     final action = actionForKeyboard(event.logicalKey, HardwareKeyboard.instance);
     if (action == null) return KeyEventResult.ignored;
     final isRepeat = event is KeyRepeatEvent;
@@ -620,6 +621,11 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
         } else {
           Navigator.of(context).maybePop();
         }
+      case SeekSection() || ToggleAudioLanguage() || CycleAudio():
+        // Recovery clears the block before the engine restores the tracks.
+        if (!_opened || _pending != null || _blocked != null || isRepeat) break;
+        final bookmarks = _bookmarks.value.map((b) => Duration(milliseconds: b.positionMs));
+        unawaited(_controller.perform(action, bookmarks: bookmarks).then(_flashOsd));
       case AddBookmark():
         // The place is not known before the video is open.
         if (!isRepeat && _blocked == null && _opened) {

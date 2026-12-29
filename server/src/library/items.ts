@@ -5,6 +5,7 @@ import { transaction, type Database } from "../db.js";
 import type { Metadata, SyncItem } from "../schemas.js";
 import { joinRanges, type WatchRange, type WatchState } from "../sync/merge.js";
 import { isWatched, type LibraryKind } from "../sync/watched.js";
+import { seriesForItem } from "./series.js";
 const extensions = ["mkv", "mp4", "ts", "webm", "mov", "avi", "m4v"] as const;
 const media = new RegExp(`\\.(${extensions.join("|")})$`, "i");
 export const isMedia = (name: string) => media.test(name);
@@ -25,7 +26,13 @@ type StateRow = {
   marked_at: number | null;
   reset_at: number | null;
 };
-type OfferedFile = { id: string; path: string; size: number; probe: string };
+type OfferedFile = {
+  id: string;
+  path: string;
+  size: number;
+  mtime: string;
+  probe: string | null;
+};
 
 /**
  * Items and what devices know about them. Every item with state or a live bookmark has a
@@ -52,7 +59,7 @@ export class Items {
       ),
       // One item can have several files while an archive replaces a recording.
       offered: db.prepare(
-        "SELECT id,path,size,probe FROM media_file WHERE item_id=? AND missing=0 ORDER BY path LIKE '%.mkv' DESC, path LIMIT 1",
+        "SELECT id,path,size,mtime,probe FROM media_file WHERE item_id=? AND missing=0 ORDER BY path LIKE '%.mkv' DESC, path LIMIT 1",
       ),
       paths: db.prepare("SELECT path FROM media_file WHERE item_id=?"),
       state: db.prepare("SELECT * FROM item_state WHERE item_id=?"),
@@ -182,7 +189,9 @@ export class Items {
       : null;
     const durationMs = probed ?? position?.durationMs ?? null;
     const ranges = joinRanges(stored);
+    const series = seriesForItem(item);
     const answer: SyncItem = {
+      ...(series && { series }),
       itemId: item.id,
       name: item.name,
       rootId: item.root_id,

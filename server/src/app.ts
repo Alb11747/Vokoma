@@ -17,6 +17,7 @@ import { Chat } from "./chat/chat.js";
 import { imageId, service } from "./chat/assets.js";
 import { statusSchema, messageSchema } from "./chat/messages.js";
 import { Auth } from "./auth.js";
+import { broadcast, broadcastSchema } from "./library/broadcast.js";
 import { Files } from "./library/files.js";
 import { Items } from "./library/items.js";
 import { Sync } from "./sync/sync.js";
@@ -298,6 +299,28 @@ export async function buildApp(
       },
     },
     async (req) => files.list(req.params.rootId, req.query.path),
+  );
+  app.get(
+    "/api/items/:itemId/broadcast",
+    {
+      preHandler: secured,
+      schema: {
+        params: z.object({ itemId: z.string() }),
+        response: { 200: broadcastSchema, ...errors },
+      },
+    },
+    async (req) => {
+      const result = await broadcast(
+        db,
+        config,
+        items,
+        files,
+        req.params.itemId,
+      );
+      if (!result)
+        throw new HttpError(404, "not_found", "No verified broadcast");
+      return result;
+    },
   );
   app.get(
     "/api/files/:fileId",
