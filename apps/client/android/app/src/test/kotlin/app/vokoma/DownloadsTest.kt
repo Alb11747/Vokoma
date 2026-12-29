@@ -70,7 +70,9 @@ class DownloadsTest {
     }
 
     @Test fun interruptedAutomaticPreviewWaitsForItsOwnJob() {
-        val queue = DownloadQueue(JSONObject("""{"wifi":false}"""), temp.root, { null }, { true }) {}
+        var saved = """{"wifi":false}"""
+        fun restore() = DownloadQueue(JSONObject(saved), temp.root, { null }, { true }) { saved = it }
+        val queue = restore()
         val files = JSONArray().put(JSONObject().put("id", "a").put("name", "a.ts").put("size", 10))
         queue.command(JSONObject().put("action", "enqueue").put("automatic", true).put("files", files))
         val server = MockWebServer()
@@ -85,6 +87,25 @@ class DownloadsTest {
             assertTrue(queue.waitsForServer(true))
             assertFalse(queue.waitsForServer(false))
             assertSame(queue.next(automatic = true), queue.withoutPreviews(System.currentTimeMillis(), true).single())
+
+            // The ready response clears the previous retry. Android then stops
+            // the job while fetch is blocked, before the socket reports failure.
+            var running = true
+            val blocked = Previews(api) { row, _, _, _ ->
+                assertFalse(row.optBoolean("previewsWait"))
+                running = false
+                throw java.io.IOException("connection lost")
+            }
+            server.enqueue(MockResponse().setBody("""{"state":"ready","previewId":"p","images":{"sizeBytes":4}}"""))
+            assertThrows(Stopped::class.java) {
+                blocked.talk(queue, mutableSetOf(), this, true) { action ->
+                    if (!running) throw Stopped()
+                    action()
+                }
+            }
+            val restarted = restore()
+            assertTrue(restarted.waitsForServer(true))
+            assertEquals("a", restarted.withoutPreviews(System.currentTimeMillis(), true).single().getString("id"))
         } finally {
             server.shutdown()
         }

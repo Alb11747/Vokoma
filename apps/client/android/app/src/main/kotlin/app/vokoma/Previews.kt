@@ -33,23 +33,26 @@ class Previews(private val api: ServerApi, private val fetch: Fetch) {
             locked { plan = queue.previews(row, answer.body.takeIf { answer.status == 200 }, System.currentTimeMillis()) }
             val destination = plan ?: continue
             val url = api.url("previews", answer.body!!.getString("previewId"), "content")
+            // A blocked read can fail after Android stops the job. Persist the
+            // retry before checking the job lease, unless the file is gone.
+            fun interrupted(): Boolean = synchronized(lock) {
+                if (!queue.wants(row, destination)) return@synchronized false
+                queue.previewsInterrupted(row)
+                true
+            }
             try {
                 fetch(row, url, images!!.getLong("sizeBytes"), destination)
             } catch (e: Stopped) {
-                // The user can have deleted the download. Otherwise the job ends.
-                synchronized(lock) {
-                    if (queue.wants(row, destination)) {
-                        queue.previewsInterrupted(row)
-                        throw e
-                    }
-                }
+                if (interrupted()) throw e
                 continue
             } catch (e: DownloadError) {
                 // For example removed on the server in this moment. Ask tomorrow.
                 continue
             } catch (e: IOException) {
-                // This must not stop the videos behind it in the queue.
-                locked { queue.previewsInterrupted(row) }
+                val wanted = interrupted()
+                // Propagate cancellation, but let a live job continue with videos.
+                locked {}
+                if (!wanted) continue
                 return
             }
             locked { queue.previewsSaved(row) }
