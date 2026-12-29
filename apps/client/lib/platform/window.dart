@@ -27,11 +27,32 @@ class AppWindow {
 
   static final _pipExits = StreamController<({bool left, String? error})>.broadcast();
 
+  static final _numpad = StreamController<({int activation, int digit})>.broadcast();
+
+  static Stream<({int activation, int digit})> get numpad {
+    _listen();
+    return _numpad.stream;
+  }
+
+  /// Positive for each new activation, zero to suspend, -1 to detach.
+  static Future<void> setNumpad(int activation) => _channel.invokeMethod<void>('setNumpad', activation);
+
   /// The window left [WindowMode.pip] by itself, or could not when its exit
   /// button was clicked. The button is still there then. Without an error it
   /// was only the click.
   static Stream<({bool left, String? error})> get pipExits {
+    _listen();
+    return _pipExits.stream;
+  }
+
+  static void _listen() {
     _channel.setMethodCallHandler((call) async {
+      if (call.method == 'numpad') {
+        if (call.arguments case [final int activation, final int digit]) {
+          _numpad.add((activation: activation, digit: digit));
+        }
+        return;
+      }
       final left = switch (call.method) {
         'pipExited' => true,
         'pipExitFailed' => false,
@@ -39,7 +60,6 @@ class AppWindow {
       };
       _pipExits.add((left: left, error: call.arguments as String?));
     });
-    return _pipExits.stream;
   }
 
   /// Fails with a [PlatformException]; see [modeAfter]. [opacity] is for

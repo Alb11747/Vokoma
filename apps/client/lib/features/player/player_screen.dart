@@ -202,10 +202,59 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
       _watchTimer = Timer.periodic(ConnectionWatch.interval, (_) => _checkConnection());
       _retryTimer = Timer.periodic(_retryEvery, (_) => _reopenWhenBack());
     }
-    if (AppWindow.supported) _subscriptions.add(AppWindow.pipExits.listen(_onPipExited));
+    if (AppWindow.supported) {
+      _subscriptions.add(AppWindow.pipExits.listen(_onPipExited));
+      _subscriptions.add(AppWindow.numpad.listen(_onNumpad));
+      FocusManager.instance.addListener(_syncNumpad);
+    }
     _previews.addListener(_onPreviews);
     _controller.loudness = _previews.loudness;
     unawaited(_start());
+  }
+
+  // Keep activations distinct even when a queued message outlives this screen.
+  static int _nextActivation = 0;
+  int _activation = 0;
+  ModalRoute<Object?>? _route;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (AppWindow.supported) {
+      _route = ModalRoute.of(context);
+      _syncNumpad();
+    }
+  }
+
+  bool get _canUseNumpad {
+    if (!_opened || _pending != null || _blocked != null || _route?.isCurrent != true) return false;
+    final focus = FocusManager.instance.primaryFocus?.context;
+    if (focus == null) return true;
+    return focus.widget is! EditableText && focus.findAncestorWidgetOfExactType<EditableText>() == null;
+  }
+
+  void _syncNumpad() {
+    if (!AppWindow.supported || _canUseNumpad == (_activation > 0)) return;
+    _setNumpad(_activation == 0 ? ++_nextActivation : 0);
+  }
+
+  void _setNumpad(int activation) {
+    _activation = activation;
+    unawaited(
+      AppWindow.setNumpad(activation).catchError((Object error) {
+        if (mounted && activation == _activation && activation >= 0) {
+          _showError('Windows global numpad shortcuts are unavailable.');
+        } else {
+          debugPrint('Could not change numpad shortcuts: ${error.runtimeType}');
+        }
+      }),
+    );
+  }
+
+  void _onNumpad(({int activation, int digit}) event) {
+    if (!mounted || _activation <= 0 || event.activation != _activation || !_canUseNumpad) return;
+    final action = numpadAction(event.digit, widget.settings.keySteps);
+    if (action != null) unawaited(_controller.perform(action).then(_flashOsd));
   }
 
   void _onSettings() => _controller.maxSpeed = widget.settings.maxSpeed;
@@ -363,6 +412,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     final opening = ++_opening;
     bool outdated() => !mounted || opening != _opening;
     _pending = (position: position, play: play);
+    _syncNumpad();
     _uri = null;
     final previews = _previews.ask();
     try {
@@ -416,6 +466,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
       if (outdated()) return;
       final resume = _pending!.play && _visible;
       _pending = null;
+      _syncNumpad();
       _recorder.start();
       final positionFromSync = _deferredPosition;
       _deferredPosition = null;
@@ -472,6 +523,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
         subtitle: selected(_engine.tracks, TrackKind.subtitle)?.id,
       ),
     );
+    _syncNumpad();
     if (why == _Hold.lost) unawaited(_reopenWhenBack());
   }
 
@@ -580,6 +632,10 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
 
   @override
   void dispose() {
+    if (AppWindow.supported) {
+      FocusManager.instance.removeListener(_syncNumpad);
+      _setNumpad(-1);
+    }
     WidgetsBinding.instance.removeObserver(this);
     _osdTimer?.cancel();
     _watchTimer?.cancel();
@@ -613,6 +669,18 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
   KeyEventResult _onKey(FocusNode node, KeyEvent event) {
     // A dialog can already be open before focus moves to its text field.
     if (event is KeyUpEvent || ModalRoute.of(context)?.isCurrent == false) return KeyEventResult.ignored;
+    // With NumLock off a passed-through Alt code can look like Alt+arrow.
+    if (AppWindow.supported &&
+        const {
+          PhysicalKeyboardKey.numpad1,
+          PhysicalKeyboardKey.numpad2,
+          PhysicalKeyboardKey.numpad3,
+          PhysicalKeyboardKey.numpad4,
+          PhysicalKeyboardKey.numpad5,
+          PhysicalKeyboardKey.numpad6,
+        }.contains(event.physicalKey)) {
+      return KeyEventResult.ignored;
+    }
     final action = actionForKeyboard(event.logicalKey, HardwareKeyboard.instance, steps: widget.settings.keySteps);
     if (action == null) return KeyEventResult.ignored;
     final isRepeat = event is KeyRepeatEvent;
