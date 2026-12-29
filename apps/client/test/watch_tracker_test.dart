@@ -185,7 +185,7 @@ void main() {
     seek(205100, 305000, reported: false);
     expect(seen(), ['played 0-5000', 'played 105000-107100', 'played 203000-205100', 'played 305000-307100']);
 
-    tracker.scrub();
+    tracker.scrub(ms(405000));
     tracker.seeking = true;
     clock += ms(200);
     tracker.seeking = false;
@@ -203,6 +203,17 @@ void main() {
     clock += ms(1800);
     play(9000, 10000, speed: 2);
     expect(seen(), ['played 0-5000', 'skimmed 5000-9000', 'played 9000-10000']);
+  });
+
+  test('an old position after a scrub does not make the scrubbed part look played', () {
+    play(0, 5000);
+    tracker.scrub(ms(7000));
+    tracker.seeking = true;
+    tracker.seeking = false;
+    tracker.position(ms(5040), playing: true, speed: 1);
+    clock += ms(1800);
+    play(7000, 8050, speed: 1.75, every: 300);
+    expect(seen(), ['played 0-5000', 'played 7000-8050']);
   });
 
   test('a new jump after a landing is not played either', () {

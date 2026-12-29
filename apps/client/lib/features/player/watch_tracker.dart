@@ -53,6 +53,10 @@ class WatchTracker {
   /// Where the seek that has not landed yet is going.
   Duration? _target;
 
+  /// Where the last jump or scrub should land, until it surely has. Kept apart
+  /// from [_target], which decides what counts as skimmed: scrubbing has none.
+  Duration? _landing;
+
   /// The engine's own report of a running seek.
   set seeking(bool value) {
     _seeking = value;
@@ -69,7 +73,10 @@ class WatchTracker {
         : Duration.zero;
     final step = last == null ? Duration.zero : position - last;
     if (last == null || _broken || step < -_slack || step > explained + _slack) {
-      if (_isLanding(position)) _strictUntil = now;
+      if (_isLanding(position)) {
+        _strictUntil = now;
+        _landing = null;
+      }
       _land(position);
     } else if (step > Duration.zero) {
       _last = position;
@@ -78,14 +85,13 @@ class WatchTracker {
     _speed = speed;
   }
 
-  /// Whether the last jump has surely ended at [position], so playback explains
+  /// Whether the last jump or scrub has surely ended at [position], so playback explains
   /// the steps from there on. Positions from before the jump can still arrive;
   /// they are nearer to the place it started from.
   bool _isLanding(Duration position) {
-    final target = _target;
-    // Scrubbing has no target here, so only the engine's report counts.
-    if (target == null) return _reported;
-    final off = (position - target).abs();
+    final landing = _landing;
+    if (landing == null) return false;
+    final off = (position - landing).abs();
     final last = _last;
     return (_reported || off <= _slack) && (last == null || off < (position - last).abs());
   }
@@ -102,15 +108,17 @@ class WatchTracker {
       from = target;
     }
     _end();
-    _target = to;
+    _target = _landing = to;
     final skim = to > from && to - from <= maxSkim;
     if (skim) _add(from, to, RangeKind.skimmed);
     _skimEnd = skim ? to : null;
   }
 
-  /// The user looks for a place on the seek bar, which counts for nothing.
-  void scrub() {
+  /// The user looks for a place on the seek bar, now at [to]. That counts for
+  /// nothing.
+  void scrub([Duration? to]) {
     _end();
+    _landing = to;
     _broken = true;
     _target = _skimEnd = null;
   }
