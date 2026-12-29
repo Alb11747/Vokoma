@@ -1426,6 +1426,40 @@ test("broadcast refuses overlaps, different titles, empty titles and unknown mid
   assert.equal((await get(b.itemId)).statusCode, 404);
 });
 
+test("broadcast checks the cached predecessor used to prove a gap", async (t) => {
+  const { add, get, epoch } = await broadcastFixture(t);
+  const prior = await add(0, minute);
+  const a = await add(15 * minute, minute);
+  const b = await add(16 * minute, minute);
+  const initial = (await get(a.itemId)).json();
+  assert.deepEqual(
+    initial.parts.map((part: Entry) => part.itemId),
+    [a.itemId, b.itemId],
+  );
+  // The first recording grew after indexing. Its old end no longer
+  // establishes a separate broadcast even though both later probes match.
+  await truncate(stream(prior.name), 15 * 9);
+  await utimes(stream(prior.name), epoch / 1000, epoch / 1000);
+  for (const part of [a, b])
+    assert.equal((await get(part.itemId)).statusCode, 404);
+});
+
+for (const order of [
+  ["Different", "Title"],
+  ["Title", "Different"],
+]) {
+  test(`broadcast rejects simultaneous continuations inserted as ${order.join(" then ")}`, async (t) => {
+    const { add, get } = await broadcastFixture(t);
+    const a = await add(0, minute);
+    const b = await add(minute, minute);
+    const parts = [a, b];
+    for (const title of order)
+      parts.push(await add(2 * minute, minute, "mock_cast - " + title));
+    for (const part of parts)
+      assert.equal((await get(part.itemId)).statusCode, 404);
+  });
+}
+
 test("broadcast judges the middle once, clips excess credit and preserves revision across watch changes", async (t) => {
   const { d, add, get } = await broadcastFixture(t);
   const a = await add(0, 60 * minute);

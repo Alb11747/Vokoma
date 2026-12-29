@@ -71,38 +71,54 @@ function membership(db: Database, config: Config, items: Items, id: string) {
     .sort((a, b) => a.start - b.start);
   // Keep missing and unprobed items in the order. Never bridge across
   // them or offer a prefix while the next apparent part is uncertain.
-  const members: NonNullable<ReturnType<typeof evidence>>[] = [];
+  type Evidence = NonNullable<ReturnType<typeof evidence>>;
+  const members: Evidence[] = [];
+  let boundary: Evidence[] = [];
+  let previous: Evidence[] = [];
+  let titles = new Set<string>();
   let invalid = false;
   let end = -Infinity;
+  let furthest: Evidence | undefined;
   let knownEnd = false;
-  let previous: (typeof candidates)[number] | undefined;
   let containsTarget = false;
-  for (const part of candidates) {
-    const overlaps = part.start < end || previous?.start === part.start;
-    if (
-      !overlaps &&
-      (previous?.title !== part.title ||
-        (knownEnd && part.start - end >= maxGap))
-    ) {
+  // A tie may include both a continuation and a title change. Decide
+  // whether to split only after considering every title at that instant.
+  for (const [start, batch] of Map.groupBy(candidates, (part) => part.start)) {
+    const overlaps = start < end;
+    const continues = batch.some((part) => titles.has(part.title));
+    if (!overlaps && (!continues || (knownEnd && start - end >= maxGap))) {
       if (containsTarget) break;
+      // A stale predecessor could have grown into this group. Check the
+      // evidence for the cut too, without adding it to playback or revision.
+      boundary = previous;
+      // An earlier overlapping file can extend past the last start.
+      if (furthest && !boundary.includes(furthest)) boundary.push(furthest);
+      furthest = undefined;
+      end = -Infinity;
       members.length = 0;
       invalid = false;
     }
-    const file = evidence(items, part.id);
-    if (
-      overlaps ||
-      !file ||
-      part.start + file.durationMs > Date.now() - settled
-    )
-      invalid = true;
-    if (file) members.push(file);
+    if (overlaps || batch.length > 1) invalid = true;
+    titles = new Set(batch.map((part) => part.title));
+    previous = [];
+    for (const part of batch) {
+      if (part.id === id) containsTarget = true;
+      const file = evidence(items, part.id);
+      if (!file || start + file.durationMs > Date.now() - settled)
+        invalid = true;
+      if (!file) continue;
+      previous.push(file);
+      members.push(file);
+      if (start + file.durationMs > end) {
+        end = start + file.durationMs;
+        furthest = file;
+      }
+    }
     // Without a duration a same-title boundary cannot be proved.
-    knownEnd = !!file;
-    end = Math.max(end, file ? part.start + file.durationMs : part.start);
-    previous = part;
-    if (part.id === id) containsTarget = true;
+    knownEnd = previous.length === batch.length;
   }
-  if (containsTarget && !invalid && members.length >= 2) return members;
+  if (containsTarget && !invalid && members.length >= 2)
+    return { boundary, members };
 }
 
 export async function broadcast(
@@ -113,11 +129,12 @@ export async function broadcast(
   id: string,
 ) {
   const read = () => membership(db, config, items, id);
-  const members = transaction(db, read, "read");
-  if (!members) return;
+  const snapshot = transaction(db, read, "read");
+  if (!snapshot) return;
+  const { boundary, members } = snapshot;
   // Only stat selected local files. For overflow, source compares against
   // the verified inventory even when the mount is offline.
-  for (const member of members) {
+  for (const member of [...boundary, ...members]) {
     try {
       const current = await files.source(member.fileId);
       if (
@@ -141,7 +158,7 @@ export async function broadcast(
     db,
     () => {
       // A listing or archive replacement could have completed during stat.
-      if (JSON.stringify(read()) !== JSON.stringify(members)) return;
+      if (JSON.stringify(read()) !== JSON.stringify(snapshot)) return;
       let durationMs = 0;
       const parts = members.map(({ itemId, fileId, durationMs: length }) => {
         const offsetMs = durationMs;
