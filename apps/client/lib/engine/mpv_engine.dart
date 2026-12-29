@@ -219,7 +219,10 @@ class MpvEngine implements PlayerEngine {
     }
     // Without this mpv would already wait for data after the beginning, and a
     // seek has to wait for that, too. Allowed again in [_seekDirectly].
-    if (opening == _openings) jump ? await _holdReading(opening) : await _allowReading();
+    if (_disposed || opening != _openings) return;
+    jump ? await _holdReading(opening) : await _allowReading();
+    // A replacement can finish opening while mpv applies these settings.
+    if (_disposed || opening != _openings) return;
     // The lists of the previous file must not pass for those of this one.
     _emit(_tracksController, _tracks = const []);
     _emit(_chaptersController, _chapters = const []);
@@ -233,9 +236,10 @@ class MpvEngine implements PlayerEngine {
       ),
       play: play && !jump,
     );
+    if (_disposed || opening != _openings) return;
     _opened = true;
     _emitState();
-    if (jump && opening == _openings) _inTurn(() => _openAt(start)).ignore();
+    if (jump) _inTurn(() => _openAt(start)).ignore();
     // Another file can have been opened meanwhile, and the entry is then its.
     if (opening != _openings) return;
     final entry = int.tryParse(await _get('playlist/0/id'));

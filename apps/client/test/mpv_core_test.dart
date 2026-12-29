@@ -412,7 +412,9 @@ void main() {
       await tester.runAsync(() async {
         final bytes = _wav(seconds: 1200);
         final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+        final requests = <String>[];
         server.listen((request) async {
+          requests.add(request.uri.path);
           final from = int.parse(RegExp(r'bytes=(\d+)-').firstMatch(request.headers.value('range') ?? 'bytes=0-')![1]!);
           final response = request.response
             ..statusCode = HttpStatus.partialContent
@@ -476,6 +478,18 @@ void main() {
         expect((engine.playing, (await engine.currentPosition()).inMilliseconds), (false, 0));
         await engine.play();
         await engine.positionStream.firstWhere((p) => p > Duration.zero).timeout(const Duration(seconds: 5));
+
+        // Replace the file before its open has finished configuring mpv.
+        final stale = engine.open(
+          Uri.http('127.0.0.1:${server.port}', '/stale'),
+          fileName: 'stale.ts',
+          play: false,
+          start: const Duration(seconds: 200),
+        );
+        final latest = Uri.http('127.0.0.1:${server.port}', '/latest');
+        await Future.wait([stale, engine.open(latest, fileName: 'latest.wav', play: false)]);
+        expect(await engine.getProperty('path'), latest.toString());
+        expect(requests, isNot(contains('/stale')));
 
         // Files that replace each other at any moment of the steps.
         for (var i = 0; i < 12; i++) {
