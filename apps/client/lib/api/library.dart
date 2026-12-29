@@ -77,12 +77,12 @@ class FileEntry extends Entry {
   final SeriesInfo? series;
 }
 
-/// The place of a file in a series, for showing it. The server also sends a
-/// `key` that identifies the series; nothing here needs it yet.
+/// The server identifies a series independently of its display title.
 class SeriesInfo {
-  const SeriesInfo({required this.title, this.season, this.episode, this.special});
+  const SeriesInfo({required this.title, this.key, this.season, this.episode, this.special});
 
   factory SeriesInfo.fromJson(Map<String, dynamic> json) => SeriesInfo(
+    key: json['key'] as String?,
     title: json['title'] as String,
     season: (json['season'] as num?)?.toInt(),
     episode: json['episode'] as num?,
@@ -90,6 +90,15 @@ class SeriesInfo {
   );
 
   final String title;
+  final String? key;
+
+  Map<String, Object?> toJson() => {
+    'key': ?key,
+    'title': title,
+    'season': ?season,
+    'episode': ?episode,
+    'special': ?special,
+  };
 
   /// 0 holds the specials.
   final int? season;

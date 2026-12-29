@@ -55,6 +55,7 @@ class WatchItem {
     required this.name,
     this.place,
     this.file,
+    this.series,
     this.durationMs,
     this.position,
     this.watched = false,
@@ -64,6 +65,7 @@ class WatchItem {
   });
 
   factory WatchItem.fromJson(Map<String, dynamic> json) {
+    final series = json['series'] == null ? null : SeriesInfo.fromJson(json['series'] as Map<String, dynamic>);
     final file = json['file'] as Map<String, dynamic>?;
     final position = json['position'] as Map<String, dynamic>?;
     int? number(String key) => (json[key] as num?)?.round();
@@ -71,10 +73,12 @@ class WatchItem {
       itemId: json['itemId'] as String,
       name: json['name'] as String,
       place: MediaPlace(json['rootId'] as String, json['folder'] as String, kind: json['kind'] as String),
+      series: series,
       file: file == null
           ? null
           : FileEntry(
               file['name'] as String,
+              series: series,
               fileId: file['fileId'] as String,
               sizeBytes: (file['sizeBytes'] as num).round(),
               itemId: json['itemId'] as String,
@@ -98,6 +102,7 @@ class WatchItem {
 
   /// The file on the server. Null when it is deleted or its disk is away.
   final FileEntry? file;
+  final SeriesInfo? series;
   final int? durationMs;
   final ({int ms, int at})? position;
   final bool watched;
@@ -196,6 +201,7 @@ WatchItem applyChanges(WatchItem item, Iterable<Change> changes, {int clockOffse
     name: item.name,
     place: item.place,
     file: item.file,
+    series: item.series,
     durationMs: duration,
     position: position,
     watched: marked != null || (item.watched && !newReset),

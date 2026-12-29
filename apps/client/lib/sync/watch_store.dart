@@ -81,6 +81,7 @@ class WatchStore extends ChangeNotifier {
           ..userVersion = 2;
       });
     }
+    _db.execute(_seriesSchema);
   }
 
   /// [server] and [username] own the database. The name is null in sessions
@@ -116,6 +117,24 @@ class WatchStore extends ChangeNotifier {
   }
 
   static const _version = 2;
+
+  // Keep v2 readable by the previous app. In particular it inserts item
+  // rows positionally and sends every non-bookmark row in change.
+  static const _seriesSchema = '''
+CREATE TABLE IF NOT EXISTS item_series(item_id TEXT PRIMARY KEY, series TEXT NOT NULL) WITHOUT ROWID;
+CREATE TEMP VIEW described_item AS
+  SELECT i.*,s.series FROM item i LEFT JOIN item_series s ON s.item_id=i.id;
+CREATE TABLE IF NOT EXISTS series_pref(
+  series_key TEXT PRIMARY KEY, at INTEGER NOT NULL, choice TEXT NOT NULL
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS series_change(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, series_key TEXT UNIQUE NOT NULL, item_id TEXT NOT NULL,
+  at INTEGER NOT NULL, choice TEXT NOT NULL, acknowledged INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS series_change_item ON series_change(item_id);
+UPDATE series_change SET series_key='item:'||item_id||':'||series_key
+  WHERE acknowledged=2 AND series_key NOT LIKE 'item:%';
+''';
 
   // Never overwrite a confirmed value with a local edit. A losing write
   // can be acknowledged without the winner appearing after our cursor.
@@ -247,16 +266,20 @@ CREATE TABLE known_file(
     var changed = false;
     var moved = false;
     _transaction(() {
+      final evidence = {
+        for (final row in _db.select('SELECT item_id FROM series_change WHERE acknowledged<>1')) row['item_id'],
+      };
       for (final file in files) {
         if (file.itemId case final itemId?) {
           final isWanted = wanted.contains(file.fileId);
           final adopted = _adopt(file.fileId, itemId, place, wanted: isWanted);
+          if (adopted || isWanted || evidence.contains(itemId)) moved |= _rememberSeries(itemId, file.series);
           moved |= adopted;
           changed |= adopted || isWanted;
         }
       }
     });
-    if (changed) notifyListeners();
+    if (changed || moved) notifyListeners();
     return moved;
   }
 
@@ -292,7 +315,7 @@ CREATE TABLE known_file(
 
   /// The item with this device's unsent changes on top.
   WatchItem? item(String itemId) {
-    final row = _db.select('SELECT * FROM item WHERE id=?', [resolve(itemId)]).firstOrNull;
+    final row = _db.select('SELECT * FROM described_item WHERE id=?', [resolve(itemId)]).firstOrNull;
     if (row == null) return null;
     final changes = _db.select('SELECT type,at,body FROM change WHERE item_id=? AND bookmark_id IS NULL ORDER BY id', [
       row['id'],
@@ -302,7 +325,9 @@ CREATE TABLE known_file(
 
   /// The items of a folder that have any state, without their ranges.
   Map<String, WatchItem> folder(String rootId, String folder) => {
-    for (final item in _withoutRanges(_db.select('SELECT * FROM item WHERE root_id=? AND folder=?', [rootId, folder])))
+    for (final item in _withoutRanges(
+      _db.select('SELECT * FROM described_item WHERE root_id=? AND folder=?', [rootId, folder]),
+    ))
       item.itemId: item,
   };
 
@@ -324,7 +349,7 @@ CREATE TABLE known_file(
     // Unsent positions can be newer than the stored ones. The limit only
     // bounds the work: finished ones are skipped to find something to continue.
     final rows = _db.select('''
-SELECT * FROM item WHERE id IN (
+SELECT * FROM described_item WHERE id IN (
   SELECT id FROM (SELECT id FROM item WHERE position_at IS NOT NULL AND kind='stream' ORDER BY position_at DESC LIMIT 50)
   UNION SELECT id FROM (SELECT id FROM item WHERE position_at IS NOT NULL AND kind<>'stream' ORDER BY position_at DESC LIMIT 50)
   UNION SELECT item_id FROM change WHERE type='position')''');
@@ -335,7 +360,9 @@ SELECT * FROM item WHERE id IN (
   static WatchItem _item(Row row, {bool ranges = false}) {
     final fileId = row['file_id'] as String?, rootId = row['root_id'] as String?;
     final id = row['id'] as String;
+    final series = _series(row['series']);
     return WatchItem(
+      series: series,
       itemId: id,
       name: row['name'] as String,
       place: rootId == null ? null : MediaPlace(rootId, row['folder'] as String, kind: row['kind'] as String?),
@@ -344,6 +371,7 @@ SELECT * FROM item WHERE id IN (
           : FileEntry(
               row['file_name'] as String,
               fileId: fileId,
+              series: series,
               sizeBytes: row['file_size'] as int,
               itemId: _isProvisional(id) ? null : id,
             ),
@@ -378,8 +406,83 @@ SELECT * FROM item WHERE id IN (
     };
   }
 
-  /// The user's track choices for a folder.
-  TrackPreference tracks(String rootId, String folder) {
+  static SeriesInfo? _series(Object? value) =>
+      value == null ? null : SeriesInfo.fromJson(jsonDecode(value as String) as Map<String, dynamic>);
+
+  SeriesInfo? seriesOf(String itemId) =>
+      _series(_db.select('SELECT series FROM item_series WHERE item_id=?', [resolve(itemId)]).firstOrNull?['series']);
+
+  // A parser upgrade can move a pending edit to a different series. Only
+  // its evidence item can authorize that move. Allocate a fresh batch id
+  // so a reply for the old key cannot acknowledge the replacement.
+  bool _rememberSeries(String id, SeriesInfo? series) {
+    if (series == null || _isProvisional(id)) return false;
+    _db.execute('INSERT OR REPLACE INTO item_series VALUES(?,?)', [id, jsonEncode(series)]);
+    final key = series.key;
+    if (key == null || !_validKey.hasMatch(key)) return false;
+    final old = _db.select('SELECT * FROM series_change WHERE item_id=? AND series_key<>? AND acknowledged<>1', [
+      id,
+      key,
+    ]).firstOrNull;
+    // Replaying the rejected descriptor is not new evidence.
+    if (old == null || old['series_key'] == 'item:$id:$key') return false;
+    _db.execute('DELETE FROM series_change WHERE id=?', [old['id']]);
+    // Two old keys may converge. Keep the most recent user choice.
+    final existing = _db.select('SELECT id,at FROM series_change WHERE series_key=?', [key]).firstOrNull;
+    if (existing != null &&
+        ((existing['at'] as int) > (old['at'] as int) ||
+            (existing['at'] == old['at'] && (existing['id'] as int) > (old['id'] as int)))) {
+      return false;
+    }
+    _db.execute('INSERT OR REPLACE INTO series_change(series_key,item_id,at,choice) VALUES(?,?,?,?)', [
+      key,
+      id,
+      old['at'],
+      old['choice'],
+    ]);
+    return true;
+  }
+
+  static final _validKey = RegExp(r'^[A-Za-z0-9_-]{43}$');
+
+  String? _seriesKey(String? itemId) {
+    if (itemId == null) return null;
+    final id = resolve(itemId);
+    // A rejected membership belongs only to this item. Its local key is
+    // outside the server alphabet and cannot mask another edition's choice.
+    final deferred = _db.select('SELECT series_key FROM series_change WHERE item_id=? AND acknowledged=2', [id]);
+    if (deferred.isNotEmpty) return deferred.first['series_key'] as String;
+    final key = seriesOf(id)?.key;
+    return key != null && _validKey.hasMatch(key) ? key : null;
+  }
+
+  TrackPreference? _seriesTracks(String key) {
+    final row = _db
+        .select(
+          '''
+SELECT choice FROM series_change WHERE series_key=?
+UNION ALL SELECT choice FROM series_pref WHERE series_key=? LIMIT 1
+''',
+          [key, key],
+        )
+        .firstOrNull;
+    if (row != null) return TrackPreference.fromJson(jsonDecode(row['choice'] as String) as Map<String, dynamic>);
+    return null;
+  }
+
+  /// Apply a manual edit to the latest explicit choices for this scope.
+  void editTracks(MediaPlace place, String itemId, void Function(TrackPreference) edit) {
+    final key = _seriesKey(itemId);
+    final explicit = key == null ? tracks(place.rootId, place.folder) : _seriesTracks(key) ?? TrackPreference();
+    edit(explicit);
+    saveTracks(place.rootId, place.folder, explicit, itemId: itemId);
+  }
+
+  /// A folder choice is only a fallback. Reading it never creates a series preference.
+  TrackPreference tracks(String rootId, String folder, {String? itemId}) {
+    if (_seriesKey(itemId) case final key?) {
+      if (_seriesTracks(key) case final choice?) return choice;
+    }
     final stored = _db.select('SELECT at,choice FROM track_pref WHERE root_id=? AND folder=?', [
       rootId,
       folder,
@@ -409,7 +512,8 @@ SELECT * FROM item WHERE id IN (
 
   /// Makes a stand-in for an item the server has not sent, so that it can be
   /// shown and continued without a connection.
-  void remember(String itemId, FileEntry file, MediaPlace? place) {
+  void remember(String itemId, FileEntry file, MediaPlace? place) => _transaction(() {
+    _rememberSeries(resolve(itemId), file.series);
     final dot = file.name.lastIndexOf('.');
     _db.execute(
       'INSERT OR IGNORE INTO item(id,name,root_id,folder,kind,file_id,file_name,file_size,duration) VALUES(?,?,?,?,?,?,?,?,?)',
@@ -425,7 +529,7 @@ SELECT * FROM item WHERE id IN (
         file.duration?.inMilliseconds,
       ],
     );
-  }
+  });
 
   /// Saves where the user is and what was seen since the last call, together.
   /// The engine can report times just below 0, which the server refuses.
@@ -487,7 +591,17 @@ SELECT * FROM item WHERE id IN (
     notifyListeners();
   }
 
-  void saveTracks(String rootId, String folder, TrackPreference choice) => _transaction(() {
+  void saveTracks(String rootId, String folder, TrackPreference choice, {String? itemId}) => _transaction(() {
+    if (_seriesKey(itemId) case final key?) {
+      _db.execute('INSERT OR REPLACE INTO series_change(series_key,item_id,at,choice,acknowledged) VALUES(?,?,?,?,?)', [
+        key,
+        resolve(itemId!),
+        now(),
+        jsonEncode(choice),
+        key.startsWith('item:') ? 2 : 0,
+      ]);
+      return;
+    }
     if (_unsentTracks(rootId, folder) case final old?) _db.execute('DELETE FROM change WHERE id=?', [old.id]);
     _add('trackPref', null, {'rootId': rootId, 'folder': folder, 'choice': choice.toJson()});
   });
@@ -517,7 +631,7 @@ WITH visible AS (
     -- Only show it again if the server confirms a newer live version.
     AND NOT EXISTS(SELECT 1 FROM bookmark b WHERE b.bookmark_id=c.bookmark_id AND json_extract(b.body,'\$.deleted'))
 )
-SELECT v.*,i.* FROM visible v LEFT JOIN item i ON i.id=v.item_id
+SELECT v.*,i.* FROM visible v LEFT JOIN described_item i ON i.id=v.item_id
 ''',
       [...args, ...args],
     );
@@ -606,6 +720,8 @@ SELECT v.*,i.* FROM visible v LEFT JOIN item i ON i.id=v.item_id
 
   // Provisional ids mean nothing to the server.
   bool get _bookmarkSupport => _meta('bookmarkSupport') == 1;
+  // A downgraded app can advance the shared cursor without reading series.
+  bool get _seriesSupport => _meta('seriesSupport') == 1 && _meta('seriesCursor') == cursor;
   static const _knownItem = "(item_id IS NULL OR item_id NOT LIKE 'file:%')";
   String get _sendable =>
       _bookmarkSupport ? "$_knownItem AND type <> 'bookmarkAck'" : '$_knownItem AND bookmark_id IS NULL';
@@ -614,15 +730,30 @@ SELECT v.*,i.* FROM visible v LEFT JOIN item i ON i.id=v.item_id
   // acknowledgement even if there is nothing left to upload.
   bool get hasUnsent {
     final filter = _meta('bookmarkSupport') == 0 ? 'AND bookmark_id IS NULL' : '';
-    return _db.select('SELECT 1 FROM change WHERE $_knownItem $filter LIMIT 1').isNotEmpty;
+    return _db.select('SELECT 1 FROM change WHERE $_knownItem $filter LIMIT 1').isNotEmpty ||
+        (_meta('seriesSupport') != 0 &&
+            _db.select('SELECT 1 FROM series_change WHERE acknowledged<>2 LIMIT 1').isNotEmpty);
   }
 
-  /// The oldest unsent changes, within the limits of one request.
+  // Negative batch ids distinguish the independent AUTOINCREMENT sequences.
+  Iterable<Row> _outbox(int limit) sync* {
+    yield* _db.select('SELECT * FROM change WHERE $_sendable ORDER BY id LIMIT ?', [limit]);
+    if (_seriesSupport && _meta('refreshSeries') != 1) {
+      yield* _db.select(
+        '''SELECT -id AS id,'seriesTrackPref' AS type,item_id,at,
+        json_object('seriesKey',series_key,'choice',json(choice)) AS body
+        FROM series_change WHERE acknowledged=0 ORDER BY series_change.id LIMIT ?''',
+        [limit],
+      );
+    }
+  }
+
+  /// Unsent changes within the limits of one request.
   ChangeBatch unsent({int maxCount = 10000, int maxBytes = 900 * 1024}) {
     final ids = <int>[];
     final changes = <Map<String, Object?>>[];
     var bytes = 0;
-    for (final row in _db.select('SELECT * FROM change WHERE $_sendable ORDER BY id LIMIT ?', [maxCount + 1])) {
+    for (final row in _outbox(maxCount + 1)) {
       final change = {
         'type': row['type'],
         'at': row['at'],
@@ -647,9 +778,12 @@ SELECT v.*,i.* FROM visible v LEFT JOIN item i ON i.id=v.item_id
     _transaction(() {
       final bookmarks = answer['bookmarks'] as List?;
       final supported = bookmarks != null;
-      final upgraded = supported && !_bookmarkSupport;
+      final seriesPrefs = answer['seriesTrackPrefs'] as List?;
+      final seriesUpgrade = seriesPrefs != null && !_seriesSupport;
+      final upgraded = (supported && !_bookmarkSupport) || seriesUpgrade;
+      final refreshing = seriesUpgrade || _meta('refreshSeries') == 1;
       final backfill = upgraded && cursor != 0;
-      final paging = supported && answer['more'] == true;
+      final paging = backfill || answer['more'] == true;
       // A pre-bookmark server ignores unknown changes individually. If it
       // replaced a newer server mid-request, only acknowledge watch state.
       final delete = _db.prepare(
@@ -659,11 +793,26 @@ SELECT v.*,i.* FROM visible v LEFT JOIN item i ON i.id=v.item_id
       );
       // Keep the overlay through pagination. Otherwise an accepted delete
       // could briefly revive its old value before the tombstone arrives.
-      final acknowledge = paging
+      final acknowledge = supported && paging
           ? _db.prepare("UPDATE change SET type='bookmarkAck' WHERE id=? AND bookmark_id IS NOT NULL")
           : null;
       try {
-        for (final id in sent) {
+        final ignored = {for (final entry in answer['ignored'] as List? ?? const []) entry['index'] as int};
+        for (final (index, id) in sent.indexed) {
+          if (id < 0) {
+            // 0 queued, 1 accepted pending final page, 2 deferred by item.
+            if (seriesPrefs != null) {
+              if (ignored.contains(index)) {
+                _db.execute(
+                  "UPDATE series_change SET acknowledged=2,series_key='item:'||item_id||':'||series_key WHERE id=? AND acknowledged=0",
+                  [-id],
+                );
+              } else {
+                _db.execute('UPDATE series_change SET acknowledged=1 WHERE id=?', [-id]);
+              }
+            }
+            continue;
+          }
           delete.execute([id]);
           acknowledge?.execute([id]);
         }
@@ -675,14 +824,31 @@ SELECT v.*,i.* FROM visible v LEFT JOIN item i ON i.id=v.item_id
         for (final json in bookmarks) {
           _confirmBookmark(json as Map<String, dynamic>);
         }
-        if (!backfill && !paging) _db.execute("DELETE FROM change WHERE type='bookmarkAck'");
+        if (!paging) _db.execute("DELETE FROM change WHERE type='bookmarkAck'");
       }
+      if (seriesPrefs != null) {
+        for (final pref in seriesPrefs.cast<Map<String, dynamic>>()) {
+          final choice = TrackPreference.fromJson(pref['choice'] as Map<String, dynamic>);
+          _db.execute(
+            '''INSERT INTO series_pref VALUES(?,?,?)
+            ON CONFLICT(series_key) DO UPDATE SET at=excluded.at,choice=excluded.choice
+            WHERE excluded.at >= series_pref.at''',
+            [pref['seriesKey'] as String, (pref['at'] as num).round(), jsonEncode(choice)],
+          );
+        }
+        if (!paging) _db.execute('DELETE FROM series_change WHERE acknowledged=1');
+      }
+      // Wait through the whole upgrade backfill before sending edits made
+      // against older listings. Persist the hold across process restarts.
+      _setMeta('refreshSeries', refreshing && paging ? 1 : 0);
+      _setMeta('seriesSupport', seriesPrefs == null ? 0 : 1);
       // Persist the capability and cursor in the same transaction, so a
       // restart resumes the backfill instead of skipping it or starting over.
       _setMeta('bookmarkSupport', supported ? 1 : 0);
-      moved = backfill || (upgraded && hasUnsent);
+      moved = backfill || ((upgraded || (refreshing && !paging)) && hasUnsent);
       for (final json in answer['items'] as List) {
         final item = WatchItem.fromJson(json as Map<String, dynamic>);
+        moved |= _rememberSeries(item.itemId, item.series);
         final file = item.file;
         if (file != null) moved |= _adopt(file.fileId, item.itemId, item.place!);
         _db.execute('INSERT OR REPLACE INTO item VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)', [
@@ -712,6 +878,7 @@ SELECT v.*,i.* FROM visible v LEFT JOIN item i ON i.id=v.item_id
         ]);
       }
       _setMeta('cursor', backfill ? 0 : (answer['cursor'] as num).round());
+      _setMeta('seriesCursor', cursor);
       _setMeta('clockOffset', clockOffset);
     });
     notifyListeners();
