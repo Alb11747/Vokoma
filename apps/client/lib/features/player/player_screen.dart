@@ -123,6 +123,10 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
   final _subscriptions = <StreamSubscription<Object?>>[];
   bool _fullscreen = false;
 
+  /// What the window was last asked to be. The answer can still be on its way.
+  WindowMode _windowMode = WindowMode.normal;
+  int _windowChanges = 0;
+
   PlayerHost? _host;
   bool _pipAvailable = false;
   bool _inPip = false;
@@ -196,6 +200,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
       _watchTimer = Timer.periodic(ConnectionWatch.interval, (_) => _checkConnection());
       _retryTimer = Timer.periodic(_retryEvery, (_) => _reopenWhenBack());
     }
+    if (AppWindow.supported) _subscriptions.add(AppWindow.pipExits.listen(_onPipExited));
     _previews.addListener(_onPreviews);
     _controller.loudness = _previews.loudness;
     unawaited(_start());
@@ -579,7 +584,14 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     for (final s in _subscriptions) {
       unawaited(s.cancel());
     }
-    if (_fullscreen && Platform.isWindows) unawaited(AppWindow.setFullscreen(false));
+    // Also when the window is still changing: the runner takes one after the
+    // other, and the change back to normal can still fail.
+    if (AppWindow.supported && (_windowMode != WindowMode.normal || _fullscreen || _inPip)) {
+      unawaited(
+        AppWindow.setMode(WindowMode.normal)
+            .catchError((Object error) => debugPrint('Could not restore the window: $error')),
+      );
+    }
     if (Platform.isAndroid) unawaited(SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge));
     if (_host case final host?) unawaited(host.stop());
     _previews.dispose();
@@ -600,11 +612,11 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     final isRepeat = event is KeyRepeatEvent;
     switch (action) {
       case ToggleFullscreen():
-        if (!isRepeat) unawaited(_setFullscreen(!_fullscreen));
+        if (!isRepeat) _toggleFullscreen();
       case Back():
         if (isRepeat) break;
-        if (_fullscreen) {
-          unawaited(_setFullscreen(false));
+        if (_windowMode != WindowMode.normal) {
+          unawaited(_setWindowMode(WindowMode.normal));
         } else {
           Navigator.of(context).maybePop();
         }
@@ -620,10 +632,44 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     return KeyEventResult.handled;
   }
 
-  Future<void> _setFullscreen(bool value) async {
-    if (!Platform.isWindows) return;
-    await AppWindow.setFullscreen(value);
-    if (mounted) setState(() => _fullscreen = value);
+  void _toggleFullscreen() =>
+      unawaited(_setWindowMode(_windowMode == WindowMode.fullscreen ? WindowMode.normal : WindowMode.fullscreen));
+
+  Future<void> _setWindowMode(WindowMode mode) async {
+    if (!AppWindow.supported) return;
+    final change = ++_windowChanges;
+    _windowMode = mode;
+    var result = mode;
+    var failed = false;
+    try {
+      await AppWindow.setMode(mode, opacity: widget.settings.pipOpacity);
+    } catch (error) {
+      debugPrint('Could not change the window: $error');
+      failed = true;
+      result = AppWindow.modeAfter(error);
+    }
+    // A newer change decides.
+    if (!mounted || change != _windowChanges) return;
+    _showWindowMode(result);
+    if (failed) _showError('The window could not be changed.');
+  }
+
+  void _showWindowMode(WindowMode mode) => setState(() {
+    _windowMode = mode;
+    _fullscreen = mode == WindowMode.fullscreen;
+    _inPip = mode == WindowMode.pip;
+  });
+
+  void _onPipExited(({bool left, String? error}) exit) {
+    // Already asked for something else, whose answer is still to come.
+    if (_windowMode != WindowMode.pip) return;
+    if (exit.left) {
+      _windowChanges++;
+      _showWindowMode(WindowMode.normal);
+    }
+    if (exit.error == null) return;
+    debugPrint('Picture-in-picture: ${exit.error}');
+    _showError(exit.left ? 'Picture-in-picture had to be closed.' : 'The window could not be restored. Try again.');
   }
 
   /// Shows the position, plus [message] if given, for a moment.
@@ -683,12 +729,16 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
                 settings: widget.settings,
                 title: widget.file.name,
                 inPictureInPicture: _inPip,
-                onPictureInPicture: _pipAvailable ? _enterPip : null,
+                onPictureInPicture: AppWindow.supported
+                    ? () => unawaited(_setWindowMode(WindowMode.pip))
+                    : _pipAvailable
+                    ? _enterPip
+                    : null,
                 onRotate: switch (_host) {
                   final host? => (rotation) => unawaited(host.rotate(rotation)),
                   null => null,
                 },
-                onFullscreen: PlayerHost.supported ? null : () => unawaited(_setFullscreen(!_fullscreen)),
+                onFullscreen: PlayerHost.supported ? null : _toggleFullscreen,
                 fullscreen: _fullscreen,
                 bookmarks: _bookmarks,
                 onBookmarks: _opened ? _showBookmarks : null,
