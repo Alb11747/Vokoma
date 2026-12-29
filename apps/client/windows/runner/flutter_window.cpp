@@ -27,7 +27,7 @@ bool Held(int key) {
 }
 
 LRESULT CALLBACK PlaybackKey(int code, WPARAM message, LPARAM data) {
-  if (code == HC_ACTION) {
+  if (code == HC_ACTION && activation >= 0) {
     const auto& key = *reinterpret_cast<const KBDLLHOOKSTRUCT*>(data);
     const int digit = NumpadDigit(key.scanCode, (key.flags & LLKHF_EXTENDED) != 0);
     if (digit && key.vkCode != VK_PACKET) {
@@ -41,39 +41,27 @@ LRESULT CALLBACK PlaybackKey(int code, WPARAM message, LPARAM data) {
       const bool alt = (key.flags & LLKHF_ALTDOWN) != 0 || Held(VK_MENU);
       const bool other = held_before_install || Held(VK_SHIFT) || Held(VK_CONTROL) ||
                          Held(VK_LWIN) || Held(VK_RWIN);
-      const auto decision = numpad.Handle(digit, up, injected, alt, other, activation);
-      if (decision == KeyDecision::dispatch) {
-        if (!PostMessage(player_window, kNumpadMessage, digit, activation)) {
-          // A full queue must not eat a new press with no playback action.
-          if (!first) return 1;
-          press = -1;
-        } else {
-          return 1;
-        }
-      } else if (decision == KeyDecision::consume) {
-        if (activation < 0 && up && !numpad.OwnsPress()) {
-          PostMessage(player_window, kNumpadMessage, 0, 0);
-        }
-        return 1;
+      auto decision = numpad.Handle(digit, up, injected, alt, other, activation);
+      if (decision == KeyDecision::dispatch &&
+          !PostMessage(player_window, kNumpadMessage, digit, activation)) {
+        decision = numpad.PostFailed(digit, injected, first);
       }
+      if (decision != KeyDecision::pass) return 1;
     }
   }
   return CallNextHookEx(nullptr, code, message, data);
 }
 
-bool StopNumpad() {
-  activation = -1;
-  if (keyboard_hook && !UnhookWindowsHookEx(keyboard_hook)) return false;
-  keyboard_hook = nullptr;
-  player_window = nullptr;
-  numpad = {};
-  return true;
-}
-
-// Zero suspends new presses. On detach finish any swallowed pairs first.
+// Runs on the hook's own thread, outside the callback. Never wait for a
+// release or queue a cleanup message that could outlive this player.
 bool SetNumpad(HWND window, int session) {
   activation = session;
-  if (session < 0 && !numpad.OwnsPress()) return StopNumpad();
+  if (numpad.ResetIfDetached(session)) {
+    if (keyboard_hook && !UnhookWindowsHookEx(keyboard_hook)) return false;
+    player_window = nullptr;
+    keyboard_hook = nullptr;
+    return true;
+  }
   if (session > 0 && !keyboard_hook) {
     player_window = window;
     keyboard_hook = SetWindowsHookEx(WH_KEYBOARD_LL, PlaybackKey, GetModuleHandle(nullptr), 0);
@@ -521,7 +509,7 @@ bool FlutterWindow::LayoutExitButton(HWND hwnd) {
 }
 
 void FlutterWindow::OnDestroy() {
-  StopNumpad();
+  SetNumpad(nullptr, -1);
   ReleasePip();
   mode_ = WindowMode::kNormal;
   window_channel_ = nullptr;
@@ -537,10 +525,8 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
                               WPARAM const wparam,
                               LPARAM const lparam) noexcept {
   if (message == kNumpadMessage) {
-    if (activation < 0 && !numpad.OwnsPress()) {
-      StopNumpad();
-    } else if (activation > 0 && lparam == activation && wparam >= 1 && wparam <= 6 &&
-               window_channel_) {
+    if (activation > 0 && lparam == activation && wparam >= 1 && wparam <= 6 &&
+        window_channel_) {
       window_channel_->InvokeMethod("numpad", std::make_unique<flutter::EncodableValue>(
           flutter::EncodableList{flutter::EncodableValue(activation),
                                  flutter::EncodableValue(static_cast<int>(wparam))}));

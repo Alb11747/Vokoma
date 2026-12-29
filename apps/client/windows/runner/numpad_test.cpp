@@ -34,10 +34,28 @@ constexpr bool CheckOverlap() {
   Numpad keys;
   return keys.Handle(3, false, false, false, false, 1) == D::dispatch &&
          keys.Handle(3, false, true, true, false, 1) == D::consume &&
-         keys.Handle(3, true, false, false, false, -1) == D::consume &&
-         keys.OwnsPress() &&
-         keys.Handle(3, true, true, false, false, -1) == D::consume &&
-         !keys.OwnsPress();
+         !keys.ResetIfDetached(0) &&
+         keys.Handle(3, true, false, false, false, 0) == D::consume &&
+         keys.Handle(3, true, true, false, false, 0) == D::consume;
 }
 
 static_assert(CheckOverlap());
+
+constexpr bool CheckDetachWithoutRelease() {
+  using D = KeyDecision;
+  Numpad keys;
+  return keys.Handle(2, false, false, false, false, 1) == D::dispatch &&
+         keys.Handle(3, false, true, true, false, 1) == D::dispatch &&
+         keys.PostFailed(3, true, true) == D::pass &&
+         keys.Handle(3, false, true, true, false, 1) == D::pass &&
+         keys.Handle(4, false, false, false, false, 1) == D::dispatch &&
+         keys.Handle(4, false, false, false, false, 1) == D::dispatch &&
+         keys.PostFailed(4, false, false) == D::consume &&
+         keys.ResetIfDetached(-1) &&
+         !keys.ResetIfDetached(2) &&
+         keys.Handle(2, false, false, false, false, 2) == D::dispatch &&
+         keys.Handle(3, false, true, true, false, 2) == D::dispatch &&
+         keys.Handle(4, false, false, false, false, 2) == D::dispatch;
+}
+
+static_assert(CheckDetachWithoutRelease());

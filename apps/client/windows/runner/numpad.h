@@ -26,13 +26,19 @@ struct Numpad {
   static constexpr int kDuplicate = 0x7fffffff;
   int presses[2][6]{};
 
-  constexpr bool OwnsPress() const {
-    for (const auto& source : presses) {
-      for (int press : source) {
-        if (press > 0) return true;
-      }
-    }
-    return false;
+  // A suspended player keeps its pairs. A detached player must unhook
+  // immediately, even if the keyboard disappeared before sending key-up.
+  constexpr bool ResetIfDetached(int session) {
+    if (session >= 0) return false;
+    *this = {};
+    return true;
+  }
+
+  constexpr KeyDecision PostFailed(int digit, bool injected, bool first) {
+    // Preserve ownership of a repeat, but let a failed first press through.
+    if (!first) return KeyDecision::consume;
+    presses[injected][digit - 1] = -1;
+    return KeyDecision::pass;
   }
 
   constexpr KeyDecision Handle(int digit, bool up, bool injected, bool alt,
