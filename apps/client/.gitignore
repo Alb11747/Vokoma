@@ -31,6 +31,8 @@ migrate_working_dir/
 .pub-cache/
 .pub/
 /build/
+/test/engine_fixture.webm
+/test/engine_invalid.webm
 /coverage/
 
 # Symbolication related

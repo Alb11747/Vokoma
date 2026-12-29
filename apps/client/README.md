@@ -35,9 +35,25 @@ debug key; do not distribute it. Release builds use the existing CI keystore sec
 
 `lib/main.dart` selects `main_native.dart` on Windows and Android and `main_web.dart` in a browser. The web runner initializes Flutter and stops there. It makes no server requests. The separate web CI job checks compilation and shared logic in Chrome. It publishes nothing.
 
-- Implement `WebEngine` behind `PlayerEngine` and pass it to `PlayerController`. Keep the browser media element inside the engine. The native player screen opens a loopback media proxy and cannot serve as the browser entry point.
+- Import `engine/web_engine.dart` only in browser code. Pass `WebEngine()` to `PlayerController` and mount one bounded `engine.buildView()` per engine. Use `BoxFit.cover` for crop. Subscribe to `errorStream` and `failedStream` before opening a file. Dispose the engine on exit.
 - Use `api/library.dart` for roots and folder listings and `sync/watch_state.dart` for watch data and merging. The browser transport needs equivalents of `Api.roots`, `Api.entries` and `Api.sync`. Keep the native token store out of it.
 - To reuse `WatchStore`, separate its file opening and connection cache from its SQL and use sqlite3's `CommonDatabase` for the latter. Browser SQLite needs a WASM module and persistent storage before startup. `SyncClient` currently takes the concrete native `Api` and `WatchStore`.
+
+### Browser playback
+
+Pass the same-origin `/api/files/{fileId}/content` URI to `open` without headers, user information, query or fragment. The server must authorize range requests with its HttpOnly cookie. The browser sends same-origin cookies even with the media element's anonymous CORS setting. The runner restricts media to the page origin. No loopback proxy is involved.
+
+`open` settles when the first frame is available, loading fails, the source changes or the engine closes. Initial failure reports the original URI and a message. A later network failure reports only a message. A blocked autoplay request leaves playback available through a Play gesture. For resume, use `play: false` and supply `start`.
+
+Playback depends on the browser's container and codec support. There is no conversion or track picker. Chapters, audio filters and demuxer settings are unavailable. All seek modes use the browser's time seek. A step pauses and seeks by 1/30 second in either direction, so it can repeat or skip a frame.
+
+The Chrome suite runs explicitly because it imports browser bindings. Generate its two fixtures from `apps/client` in a clean checkout with FFmpeg and libvpx. Flutter's test server serves them from `test/`.
+
+```sh
+ffmpeg -nostdin -f lavfi -i testsrc2=size=160x90:rate=30 -t 2 -c:v libvpx -g 10 test/engine_fixture.webm
+printf 'invalid video' > test/engine_invalid.webm
+flutter test --platform chrome test/web_engine_chrome.dart
+```
 
 ## Layout
 
