@@ -38,6 +38,7 @@ import { Copies, smallerCopyBytes } from "./media/copies.js";
 import { Previews } from "./media/previews.js";
 import type { Encoder } from "./media/ffmpeg.js";
 import { sendContent } from "./media/content.js";
+import { indexWeb } from "./web.js";
 import { HttpError } from "./errors.js";
 import { saveBenchmarkUpload } from "./diagnostics.js";
 import {
@@ -239,11 +240,25 @@ export async function buildApp(
                 },
       });
   });
-  app.setNotFoundHandler((_req, reply) =>
-    reply
+  const web =
+    config.browserOrigin &&
+    !options.contractOnly &&
+    process.env.VOKOMA_PACKAGED_WEB === "1"
+      ? await indexWeb("/app/web")
+      : undefined;
+  app.setNotFoundHandler((req, reply) => {
+    const asset = web?.(req.method, req.url);
+    if (asset)
+      return reply
+        .code(200)
+        .header("Cache-Control", "private, no-store")
+        .header("Content-Length", asset.size)
+        .type(asset.type)
+        .send(asset.body);
+    return reply
       .code(404)
-      .send({ error: { code: "not_found", message: "Not found" } }),
-  );
+      .send({ error: { code: "not_found", message: "Not found" } });
+  });
   const errors = {
     400: errorSchema,
     401: errorSchema,

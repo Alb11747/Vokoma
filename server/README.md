@@ -111,8 +111,7 @@ writable data directory first. `docker compose -f deploy/compose.example.yaml up
 --build` starts it. Media mounts are read
 only and only the API port is published, on loopback for a reverse proxy.
 
-No scanning jobs, persistent series or broadcast model, recorder behavior, web
-player or nginx deployment are included.
+The standalone build includes no scanning jobs, persistent series or broadcast model, recorder behavior, web player or nginx deployment.
 
 ## Combined recordings
 
@@ -211,6 +210,18 @@ Settings, both optional, under `previews` in the configuration:
 | `minFreeGB`  | 20      | No previews are made with less space free on the drive of the data directory        |
 
 Images are in `previews/` in the data directory. They are made again when they are missing, so leave them out of backups.
+
+## Web image
+
+Published images include the Flutter web build. Set `browserOrigin` to enable it and proxy the entire origin to the API. The standalone build remains the default and has no web files. To reproduce the packaged image on Linux from the repository root with the Flutter version pinned in the client pubspec, run the following commands.
+
+```sh
+bash tools/release/build-web.sh
+docker build --target web -f server/Dockerfile -t vokoma:web .
+bash tools/release/smoke-web.sh vokoma:web
+```
+
+The smoke test uses Chrome, Node, npm, OpenSSL, curl and FFmpeg with libvpx. It creates an isolated account and temporary media, proxies HTTPS on loopback and checks the packaged player before CI saves the release image.
 
 ## Published images and manual updates
 

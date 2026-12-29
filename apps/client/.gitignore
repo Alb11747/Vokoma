@@ -33,6 +33,7 @@ migrate_working_dir/
 /build/
 /test/engine_fixture.webm
 /test/engine_invalid.webm
+/test/sqlite3.wasm
 /coverage/
 
 # Symbolication related

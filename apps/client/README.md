@@ -21,7 +21,8 @@ flutter analyze
 flutter test
 flutter build apk --release     # Local/PR builds are debug-signed; never distribute
 flutter build windows --release # Windows (needs Windows and Visual Studio)
-flutter build web --release     # Serve it at the root of the server's origin
+bash ../../tools/release/build-web.sh  # Linux, with curl and sha256sum
+flutter test --platform chrome test/web_watch_chrome.dart
 flutter test --platform chrome test/player_controller_test.dart test/watch_state_test.dart test/watch_tracker_test.dart test/web_app_test.dart
 ```
 
@@ -33,7 +34,7 @@ debug key; do not distribute it. Release builds use the existing CI keystore sec
 
 ## Web build
 
-`lib/main.dart` selects `main_native.dart` on Windows and Android and `main_web.dart` in a browser. The separate web CI job checks compilation and shared logic in Chrome. It publishes nothing.
+`lib/main.dart` selects `main_native.dart` on Windows and Android and `main_web.dart` in a browser. The web workflow checks the release build, storage and playback in Chrome. The build script uses local Flutter resources and verifies SQLite WASM against a pinned SHA-256 before staging it in both the build and test directories. Update that pin with the locked sqlite3 version.
 
 - Import `engine/web_engine.dart` only in browser code. Pass `WebEngine()` to `PlayerController` and mount one bounded `engine.buildView()` per engine. Use `BoxFit.cover` for crop. Subscribe to `errorStream` and `failedStream` before opening a file. Dispose the engine on exit.
 - `api/web_api.dart` is the browser transport: session, roots, folders and signing out. The HttpOnly session cookie is the only credential, so it never sends or stores one. A 401 on any request opens the sign-in page. Watch sync still needs an equivalent of `Api.sync` there.
