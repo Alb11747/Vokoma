@@ -41,7 +41,7 @@ void main() {
   /// How often the player led to the downloads.
   var shown = 0;
 
-  Json page(String kind, {int? copySize}) => {
+  Json page(String kind) => {
     'scope': kind == 'stream'
         ? {'rootId': 'r1', 'kind': 'stream', 'title': null, 'seriesKey': null, 'channel': 'Example'}
         : {'rootId': 'r1', 'kind': 'anime', 'title': 'Sky', 'seriesKey': 'sky', 'channel': null},
@@ -53,7 +53,6 @@ void main() {
           'name': 'Video $n.mkv',
           'folder': 'Folder',
           'sizeBytes': 100,
-          'copySize': ?copySize,
           'season': kind == 'stream' ? null : 1,
           'episode': kind == 'stream' ? null : n,
           'watched': false,
