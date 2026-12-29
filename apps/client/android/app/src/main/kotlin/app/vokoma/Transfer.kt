@@ -6,6 +6,7 @@ import java.io.RandomAccessFile
 import java.net.URL
 
 class Stopped : Exception()
+class ContentUnavailable : IOException("Content temporarily unavailable")
 open class DownloadError(message: String) : Exception(message)
 class Gone : DownloadError("No longer on the server")
 
@@ -55,6 +56,7 @@ class Transfer(
                             "bytes $offset-${total - 1}/$total") throw DownloadError("Invalid resume response")
                     }
                     status == 404 -> throw Gone()
+                    status == 503 -> throw ContentUnavailable()
                     status in 400..499 && status !in listOf(401, 408, 429) ->
                         throw DownloadError("Server returned HTTP $status")
                     else -> throw IOException("Temporary HTTP failure ($status)")
