@@ -271,7 +271,17 @@ export async function buildApp(
       return;
     }
     checkOrigin(request, config.browserOrigin);
-    request.deviceId = auth.authorizeBrowser(token);
+    const deviceId = auth.authorizeBrowser(token);
+    // Cookies are shared across tabs. Bind the outbox and logout to the
+    // device the tab opened, before even allowing renewal in onSend.
+    const route = request.routeOptions.url;
+    if (
+      request.method === "POST" &&
+      (route === "/api/sync" || route === "/api/auth/logout") &&
+      request.headers["x-vokoma-device"] !== deviceId
+    )
+      throw new HttpError(401, "unauthorized", "Browser session changed");
+    request.deviceId = deviceId;
   };
   app.addHook("onSend", async (request, reply, payload) => {
     if (request.deviceId && !reply.hasHeader("Set-Cookie")) {
@@ -713,7 +723,14 @@ export async function buildApp(
         response: { 200: syncResponseSchema, ...errors, 413: errorSchema },
       },
     },
-    async (req) => sync.run(req.deviceId, req.receivedAt, req.body),
+    async (req) => {
+      const token = browserToken(req);
+      if (!token) return sync.run(req.deviceId, req.receivedAt, req.body);
+      return sync.run(req.deviceId, req.receivedAt, req.body, () => {
+        if (auth.authorizeBrowser(token) !== req.deviceId)
+          throw new HttpError(401, "unauthorized", "Browser session changed");
+      });
+    },
   );
   await app.ready();
   if (!options.contractOnly)

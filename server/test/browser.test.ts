@@ -11,6 +11,7 @@ import { configSchema } from "../src/config.js";
 import { openDatabase } from "../src/db.js";
 import { Files } from "../src/library/files.js";
 import { Copies } from "../src/media/copies.js";
+import { Sync } from "../src/sync/sync.js";
 
 const origin = "https://example.invalid";
 const login = "/api/auth/login";
@@ -114,7 +115,7 @@ test("browser mode requires a configured canonical origin", async () => {
 });
 
 test("origin and credential checks precede renewal or mutation", async () => {
-  const { cookie } = await signIn();
+  const { cookie, deviceId } = await signIn();
   for (const headers of [
     {},
     { origin: "null" },
@@ -157,11 +158,12 @@ test("origin and credential checks precede renewal or mutation", async () => {
       payload: { since: 0, deviceTime: Date.now(), changes: [] },
     });
   assert.equal((await sync({ cookie })).statusCode, 403);
-  assert.equal((await sync({ cookie, origin })).statusCode, 200);
+  const bound = { cookie, origin, "x-vokoma-device": deviceId };
+  assert.equal((await sync(bound)).statusCode, 200);
   const res = await app.inject({
     method: "POST",
     url: logout,
-    headers: { cookie, origin },
+    headers: bound,
   });
   assert.equal(res.statusCode, 204);
   assert.match(
@@ -218,8 +220,90 @@ test("bad credentials and failed device creation preserve the current session", 
   }
 });
 
+test("a stale tab cannot sync or sign out the replacement device", async (t) => {
+  const old = await signIn();
+  const { cookie, deviceId } = await signIn(old.cookie);
+  const run = t.mock.method(Sync.prototype, "run");
+  // Make a mistaken renewal visible even immediately after login.
+  db.prepare("UPDATE device SET refresh_expires=? WHERE id=?").run(
+    Date.now() + 60_000,
+    deviceId,
+  );
+  for (const headers of [
+    { cookie, origin },
+    { cookie, origin, "x-vokoma-device": old.deviceId },
+  ]) {
+    for (const request of [
+      { url: logout },
+      {
+        url: "/api/sync",
+        payload: { since: 0, deviceTime: Date.now(), changes: [] },
+      },
+    ]) {
+      const response = await app.inject({ method: "POST", headers, ...request });
+      assert.equal(response.statusCode, 401);
+      assert.equal(response.headers["set-cookie"], undefined);
+    }
+  }
+  assert.equal(run.mock.callCount(), 0);
+  const current = await app.inject({ url: session, headers: { cookie } });
+  assert.deepEqual(current.json(), { deviceId });
+});
+
+for (const reason of ["replaced", "expired"]) {
+  test(`sync rejects a session ${reason} during file refresh`, async (t) => {
+    const { cookie, deviceId } = await signIn();
+    const list = await app.inject({
+      url: "/api/roots/media/entries",
+      headers: { cookie },
+    });
+    const { itemId } = list.json().entries[0];
+    const position = db.prepare(
+      "SELECT position_ms FROM item_state WHERE item_id=?",
+    );
+    const before = position.get(itemId);
+    const started = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    t.mock.method(Files.prototype, "refresh", () => {
+      started.resolve();
+      return resume.promise;
+    });
+    const at = Date.now();
+    const pending = app.inject({
+      method: "POST",
+      url: "/api/sync",
+      headers: { cookie, origin, "x-vokoma-device": deviceId },
+      payload: {
+        since: 0,
+        deviceTime: at,
+        changes: [
+          { type: "position", itemId, at, positionMs: 500, durationMs: 1000 },
+        ],
+      },
+    });
+    await Promise.race([
+      started.promise,
+      pending.then(() => assert.fail("Sync did not reach file refresh")),
+    ]);
+    try {
+      if (reason === "replaced") await signIn(cookie);
+      else
+        db.prepare("UPDATE device SET refresh_expires=? WHERE id=?").run(
+          Date.now(),
+          deviceId,
+        );
+    } finally {
+      resume.resolve();
+    }
+    const result = await pending;
+    assert.equal(result.statusCode, 401);
+    assert.equal(result.headers["set-cookie"], undefined);
+    assert.deepEqual(position.get(itemId), before);
+  });
+}
+
 test("browser logout clears the cookie before delayed copy cleanup finishes", async (t) => {
-  const { cookie } = await signIn();
+  const { cookie, deviceId } = await signIn();
   const started = Promise.withResolvers<void>();
   const resume = Promise.withResolvers<void>();
   const sweep = t.mock.method(Copies.prototype, "sweep", () => {
@@ -229,7 +313,7 @@ test("browser logout clears the cookie before delayed copy cleanup finishes", as
   const pending = app.inject({
     method: "POST",
     url: logout,
-    headers: { cookie, origin },
+    headers: { cookie, origin, "x-vokoma-device": deviceId },
   });
   try {
     // Once the sweep starts, allow injection to deliver the completed

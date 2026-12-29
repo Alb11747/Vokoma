@@ -107,6 +107,7 @@ export class Sync {
     deviceId: string,
     receivedAt: number,
     request: Request,
+    recheckSession?: () => void,
   ): Promise<Response> {
     const ignored: Response["ignored"] = [];
     const changes: { index: number; change: Change }[] = [];
@@ -143,6 +144,9 @@ export class Sync {
       ),
     ]);
     return transaction(this.db, () => {
+      // A browser session may have expired or been replaced during disk
+      // access. Keep this synchronous check under the same lock as apply.
+      recheckSession?.();
       if (changes.length)
         this.apply(deviceId, request.deviceTime, receivedAt, changes, ignored);
       ignored.sort((a, b) => a.index - b.index);
