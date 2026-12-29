@@ -5,12 +5,13 @@ import 'package:flutter/material.dart';
 import '../../../engine/player_engine.dart';
 import '../hotkeys.dart';
 import '../player_controller.dart';
+import '../player_settings.dart';
 import '../tracks.dart';
 
 enum _Page { main, speed, audio, subtitles }
 
-/// The ⋮ menu: speed, crop to fill, audio, subtitles, night mode and lock
-/// rotation.
+/// The ⋮ menu: speed, crop to fill, audio, subtitles, night mode, the
+/// opacity of picture-in-picture and lock rotation.
 class PlayerMenu extends StatefulWidget {
   const PlayerMenu({
     super.key,
@@ -20,6 +21,8 @@ class PlayerMenu extends StatefulWidget {
     required this.rotationLocked,
     required this.onLockRotation,
     required this.onNight,
+    this.pipOpacity,
+    this.onPipOpacity,
   });
 
   final PlayerController controller;
@@ -30,6 +33,10 @@ class PlayerMenu extends StatefulWidget {
   /// Null where the screen does not turn.
   final ValueChanged<bool>? onLockRotation;
   final ValueChanged<bool> onNight;
+
+  /// Null where the system decides how picture-in-picture looks.
+  final double? pipOpacity;
+  final ValueChanged<double>? onPipOpacity;
 
   @override
   State<PlayerMenu> createState() => _PlayerMenuState();
@@ -42,6 +49,7 @@ class _PlayerMenuState extends State<PlayerMenu> {
   late var _crop = widget.crop;
   late var _locked = widget.rotationLocked;
   late var _night = widget.controller.night;
+  late var _pipOpacity = widget.pipOpacity;
 
   PlayerEngine get _engine => widget.controller.engine;
 
@@ -109,6 +117,20 @@ class _PlayerMenuState extends State<PlayerMenu> {
           widget.onNight(value);
         },
       ),
+      if (_pipOpacity case final opacity?)
+        ListTile(
+          leading: const Icon(Icons.picture_in_picture_alt),
+          title: const Text('Picture-in-picture opacity'),
+          subtitle: Slider(
+            value: opacity,
+            min: PlayerSettings.minPipOpacity,
+            divisions: 14,
+            label: '${(opacity * 100).round()}%',
+            semanticFormatterCallback: (value) => '${(value * 100).round()}%',
+            onChanged: (value) => setState(() => _pipOpacity = value),
+            onChangeEnd: widget.onPipOpacity,
+          ),
+        ),
       if (widget.onLockRotation case final lock?)
         SwitchListTile(
           secondary: const Icon(Icons.screen_lock_rotation),
