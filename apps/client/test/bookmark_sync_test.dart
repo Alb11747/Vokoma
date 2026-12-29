@@ -104,6 +104,40 @@ void main() {
     expect(store.unsent().changes.single['deleted'], isTrue);
   });
 
+  test('invalid bookmark text never replaces a pending edit', () {
+    receive(page(bookmarks: [remote()]));
+    void edit(String name, String folder) => store.editBookmark(id, positionMs: 23, name: name, subfolder: folder);
+    edit('🔖', 'clips');
+    final before = store.unsent();
+    expect(Bookmark.isValidText('🔖\ufffd'), isTrue);
+    for (final invalid in ['a\u0000b', '\ud800', '\udfff', '\ud800x\udc00']) {
+      expect(Bookmark.isValidText(invalid), isFalse);
+      expect(() => edit(invalid, 'clips'), throwsArgumentError);
+      expect(() => edit('name', invalid), throwsArgumentError);
+      expect(() => store.addBookmark('i', positionMs: 0, name: invalid), throwsArgumentError);
+      expect(() => store.addBookmark('i', positionMs: 0, subfolder: invalid), throwsArgumentError);
+    }
+    expect(store.unsent().ids, before.ids);
+    expect(store.unsent().changes, before.changes);
+    expect(store.bookmarks().single.name, '🔖');
+  });
+
+  test('bookmarks show pending positions, watched marks and resets for their own item', () {
+    receive(page(bookmarks: [remote()], items: [FakeServer.newItem('i'), FakeServer.newItem('other')]));
+    store.addBookmark('i', positionMs: 42);
+    store.addBookmark('other', positionMs: 55);
+    store.saveProgress('i', position: const Duration(seconds: 10), duration: const Duration(minutes: 20));
+    store.mark('i', watched: true);
+    final items = store.bookmarks().map((b) => b.item!).toList();
+    expect(items.map((i) => i.position?.ms), [10000, 10000, null]);
+    expect(items.map((i) => i.watched), [true, true, false]);
+    store.now = () => 200;
+    store.mark('i', watched: false);
+    final reset = store.bookmarks(itemId: 'i');
+    expect(reset.map((b) => b.item!.watched), [false, false]);
+    expect(reset.map((b) => b.item!.markedUnwatchedAt), [200, 200]);
+  });
+
   test('old server cannot starve watch changes or make another page necessary', () async {
     store.addBookmark('i', positionMs: 1);
     store.addBookmark('i', positionMs: 2);

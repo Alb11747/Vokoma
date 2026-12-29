@@ -35,6 +35,10 @@ class Bookmark {
 
   String get category => item?.isStream == true ? 'Streams' : 'Anime';
 
+  /// Both fields must round-trip through server storage for conflict ties.
+  /// Runes combine valid pairs, leaving only unpaired surrogates in this range.
+  static bool isValidText(String value) => value.runes.every((rune) => rune != 0 && (rune < 0xd800 || rune > 0xdfff));
+
   Map<String, Object?> _body(bool deleted) => {
     'bookmarkId': bookmarkId,
     'positionMs': positionMs,
@@ -517,10 +521,16 @@ SELECT v.*,i.* FROM visible v LEFT JOIN item i ON i.id=v.item_id
 ''',
       [...args, ...args],
     );
+    // Apply pending watch changes once per item, even with many markers.
+    final itemRows = {
+      for (final row in rows)
+        if (row['id'] != null) row['id']: row,
+    };
+    final items = {for (final item in _withoutRanges(itemRows.values)) item.itemId: item};
     for (final row in rows) {
       final body = jsonDecode(row['body'] as String) as Map<String, dynamic>;
       if (body['deleted'] as bool) continue;
-      visible.add(Bookmark._read(row['item_id'] as String, body, row['id'] == null ? null : _item(row)));
+      visible.add(Bookmark._read(row['item_id'] as String, body, items[row['item_id']]));
     }
     return visible..sort((a, b) {
       final byTime = a.positionMs.compareTo(b.positionMs);
@@ -549,7 +559,9 @@ SELECT v.*,i.* FROM visible v LEFT JOIN item i ON i.id=v.item_id
   void _queueBookmark(Bookmark bookmark, {bool deleted = false}) {
     RangeError.checkValueInInterval(bookmark.positionMs, 0, 9007199254740991, 'positionMs');
     RangeError.checkValueInInterval(bookmark.name.length, 0, 256, 'name.length');
+    if (!Bookmark.isValidText(bookmark.name)) throw ArgumentError('Invalid bookmark name');
     if (bookmark.subfolder case final folder?) {
+      if (!Bookmark.isValidText(folder)) throw ArgumentError('Invalid bookmark subfolder');
       RangeError.checkValueInInterval(folder.length, 1, 128, 'subfolder.length');
     }
     // REPLACE allocates a fresh outbox number even during an in-flight sync.
