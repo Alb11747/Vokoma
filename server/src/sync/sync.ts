@@ -19,6 +19,29 @@ import {
 type Request = z.infer<typeof syncRequestSchema>;
 type Response = z.infer<typeof syncResponseSchema>;
 type PrefChange = Extract<Change, { type: "trackPref" }>;
+type BookmarkChange = Extract<Change, { type: "bookmark" }>;
+type Bookmark = Response["bookmarks"][number];
+type BookmarkRow = Omit<Bookmark, "deleted"> & { deleted: number; seq: number };
+const selectBookmark = `SELECT id AS bookmarkId,item_id AS itemId,position_ms AS positionMs,
+  name,subfolder,deleted,at,device_id AS deviceId,seq FROM bookmark`;
+function unpack({ seq, deleted, ...fields }: BookmarkRow) {
+  return { seq, bookmark: { ...fields, deleted: Boolean(deleted) } };
+}
+function rank({
+  at,
+  deviceId,
+  deleted,
+  positionMs,
+  name,
+  subfolder,
+}: Bookmark) {
+  // true sorts after false, so a delete wins a full clock and device tie.
+  return {
+    at,
+    deviceId,
+    value: JSON.stringify([deleted, positionMs, name, subfolder]),
+  };
+}
 type PrefRow = {
   root_id: string;
   folder: string;
@@ -32,6 +55,7 @@ const RECENT = 10;
 
 export class Sync {
   private statements;
+  private lastCheckedBookmarkItem = "";
   constructor(
     private db: Database,
     private items: Items,
@@ -45,6 +69,18 @@ export class Sync {
       ),
       prefsAfter: db.prepare(
         "SELECT * FROM track_pref WHERE seq>? ORDER BY seq LIMIT ?",
+      ),
+      bookmarksAfter: db.prepare(
+        `${selectBookmark} WHERE seq>? ORDER BY seq LIMIT ?`,
+      ),
+      bookmark: db.prepare(`${selectBookmark} WHERE id=?`),
+      saveBookmark:
+        db.prepare(`INSERT INTO bookmark(id,item_id,position_ms,name,subfolder,deleted,at,device_id,seq)
+        VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET
+        position_ms=excluded.position_ms,name=excluded.name,subfolder=excluded.subfolder,
+        deleted=excluded.deleted,at=excluded.at,device_id=excluded.device_id,seq=excluded.seq`),
+      bookmarked: db.prepare(
+        "SELECT DISTINCT item_id FROM bookmark WHERE deleted=0 AND item_id>? ORDER BY item_id LIMIT ?",
       ),
       recent: db.prepare(
         "SELECT item_id FROM (SELECT item_id, row_number() OVER (PARTITION BY root_id ORDER BY position_at DESC) AS place FROM item_state JOIN item ON item.id=item_id WHERE position_at IS NOT NULL) WHERE place<=?",
@@ -76,7 +112,16 @@ export class Sync {
     // Before the transaction, because this reads the disk. An item that turns
     // out to have another file gets a new change number and is in this answer
     // or a later page.
+    // Rotate through live bookmarks so offline imports cannot turn every
+    // incremental sync into a scan of the entire library.
+    const bookmarked = this.statements.bookmarked.all(
+      this.lastCheckedBookmarkItem,
+      RECENT,
+    ) as { item_id: string }[];
+    this.lastCheckedBookmarkItem =
+      bookmarked.length < RECENT ? "" : bookmarked.at(-1)!.item_id;
     await this.files.refresh([
+      ...bookmarked.map((row) => row.item_id),
       ...(
         this.statements.itemsAfter.all(start, this.pageSize) as { id: string }[]
       ).map((row) => row.id),
@@ -109,6 +154,13 @@ export class Sync {
           ignored.push({ index, reason: "unknown_folder" });
         continue;
       }
+      if (change.type === "bookmark") {
+        if (!this.items.get(change.itemId))
+          ignored.push({ index, reason: "unknown_item" });
+        else if (!this.applyBookmark(deviceId, at, change))
+          ignored.push({ index, reason: "invalid" });
+        continue;
+      }
       let states = byItem.get(change.itemId);
       if (!states) {
         if (!this.items.get(change.itemId)) {
@@ -133,6 +185,31 @@ export class Sync {
         }),
       );
     }
+  }
+  private applyBookmark(deviceId: string, at: number, change: BookmarkChange) {
+    const { bookmarkId, itemId, positionMs, name, subfolder, deleted } = change;
+    const row = this.statements.bookmark.get(bookmarkId) as
+      BookmarkRow | undefined;
+    if (row) {
+      if (row.itemId !== itemId) return false;
+      if (
+        !isNewer(rank({ ...change, at, deviceId }), rank(unpack(row).bookmark))
+      )
+        return true;
+    }
+    this.statements.saveBookmark.run(
+      bookmarkId,
+      itemId,
+      positionMs,
+      name,
+      subfolder,
+      Number(deleted),
+      at,
+      deviceId,
+      this.items.nextSeq(),
+    );
+    this.items.publish(itemId);
+    return true;
   }
   private applyPref(deviceId: string, at: number, change: PrefChange) {
     const { rootId, folder, choice } = change;
@@ -180,7 +257,7 @@ export class Sync {
    */
   private page(
     start: number,
-  ): Pick<Response, "cursor" | "more" | "items" | "trackPrefs"> {
+  ): Pick<Response, "cursor" | "more" | "items" | "trackPrefs" | "bookmarks"> {
     const limit = this.pageSize + 1;
     const rows = [
       ...(
@@ -192,6 +269,9 @@ export class Sync {
       ...(this.statements.prefsAfter.all(start, limit) as PrefRow[]).map(
         (row) => ({ seq: row.seq, pref: row }),
       ),
+      ...(
+        this.statements.bookmarksAfter.all(start, limit) as BookmarkRow[]
+      ).map(unpack),
     ].sort((a, b) => a.seq - b.seq);
     const page = rows.slice(0, this.pageSize);
     return {
@@ -199,6 +279,9 @@ export class Sync {
       more: rows.length > page.length,
       items: page.flatMap((row) =>
         "item" in row ? [JSON.parse(row.item.published) as SyncItem] : [],
+      ),
+      bookmarks: page.flatMap((row) =>
+        "bookmark" in row ? [row.bookmark] : [],
       ),
       trackPrefs: page.flatMap((row) =>
         "pref" in row
@@ -218,7 +301,7 @@ export class Sync {
 
 /** One change as a state of its own, so that applying it is a merge. */
 function asState(
-  change: Exclude<Change, PrefChange>,
+  change: Exclude<Change, PrefChange | BookmarkChange>,
   at: number,
   deviceId: string,
 ): WatchState {

@@ -154,7 +154,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
 
   static const _retryEvery = Duration(seconds: 5);
   Timer? _retryTimer;
-  bool _retrying = false;
+  Completer<void>? _probe;
 
   /// Where a stuck video was last opened again by itself. If it gets stuck at
   /// that place again, that does not help, and the user decides.
@@ -201,11 +201,23 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
 
   int _latestPositionAt = -1;
   Duration? _continueAt;
+  SyncedPosition? _deferredPosition;
 
   void _onPosition(SyncedPosition position) {
     final store = widget.sync.store;
     if (position.itemId != store.resolve(widget.itemId) || position.at <= _latestPositionAt) return;
     _latestPositionAt = position.at;
+    // Wait for the actual resume position before comparing distances. A
+    // subsequent sync replaces this candidate, even if it is our own write.
+    if (!_opened || _pending != null) {
+      _deferredPosition = position;
+      return;
+    }
+    _considerPosition(position);
+  }
+
+  void _considerPosition(SyncedPosition position) {
+    final store = widget.sync.store;
     final target = Duration(milliseconds: position.ms);
     // A newer unsent seek on this device still wins over the sync page.
     final offer =
@@ -213,7 +225,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
         position.deviceId != widget.api.deviceId &&
         !_engine.playing &&
         _blocked == null &&
-        _pending == null &&
+        position.itemId == store.resolve(widget.itemId) &&
         _controller.seekTarget.value == null &&
         (target - _controller.position).abs() >= const Duration(seconds: 10) &&
         store.item(position.itemId)?.position?.at == position.at;
@@ -221,6 +233,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
   }
 
   void _dismissContinue() {
+    _deferredPosition = null;
     if (_continueAt != null) setState(() => _continueAt = null);
   }
 
@@ -293,20 +306,21 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     final opening = _opening;
     bool mayReopen() =>
         mounted && opening == _opening && _blocked?.why == _Hold.lost && !_offline && _gate.allowed && _visible;
-    if (_retrying || !mayReopen()) return;
+    if (_probe != null || !mayReopen()) return;
     final position = _blocked!.position;
     final last = _reopenedAt;
     if (last != null && (position - last).abs() < const Duration(seconds: 10)) return;
-    _retrying = true;
+    final probe = _probe = Completer<void>();
     try {
-      await widget.api.readMetadata(widget.file.fileId).timeout(const Duration(seconds: 10));
-    } on ApiException catch (error) {
-      // Any other answer also shows that the server is there.
-      if (error.statusCode >= 500) return;
+      final ready = await widget.api
+          .contentAvailable(widget.file.fileId, probe.future)
+          .timeout(const Duration(seconds: 10));
+      if (!ready || probe.isCompleted) return;
     } catch (_) {
       return;
     } finally {
-      _retrying = false;
+      if (!probe.isCompleted) probe.complete();
+      _probe = null;
     }
     if (!mayReopen()) return;
     _reopenedAt = position;
@@ -373,7 +387,13 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
       final resume = _pending!.play && _visible;
       _pending = null;
       _recorder.start();
-      if (resume) await _engine.play();
+      final positionFromSync = _deferredPosition;
+      _deferredPosition = null;
+      if (resume) {
+        await _engine.play();
+      } else if (positionFromSync != null) {
+        _considerPosition(positionFromSync);
+      }
     } catch (error) {
       debugPrint('Could not open the file: $error');
       if (!outdated()) _showError('Could not open this video.');
@@ -424,10 +444,16 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     if (why == _Hold.lost) unawaited(_reopenWhenBack());
   }
 
+  void _cancelProbe() {
+    final probe = _probe;
+    if (probe != null && !probe.isCompleted) probe.complete();
+  }
+
   void _unblock({bool play = true}) {
     final from = _blocked;
     // The network can have changed since the button was shown.
     if (from == null || !_gate.allowed) return;
+    _cancelProbe();
     setState(() => _blocked = null);
     _watch.reset();
     unawaited(_open(from.position, play: from.play && play, audio: from.audio, subtitle: from.subtitle));
@@ -477,6 +503,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     _offline = unmetered == null;
     setState(() => _gate.network(unmetered)); // It decides which panel is shown.
     _previews.networkChanged();
+    if (_offline || !_gate.allowed) _cancelProbe();
     if (!_gate.allowed) {
       _block(_Hold.metered);
     } else if (back && _visible && _blocked?.why != _Hold.failed) {
@@ -523,6 +550,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     _osdTimer?.cancel();
     _watchTimer?.cancel();
     _retryTimer?.cancel();
+    _cancelProbe();
     for (final s in _subscriptions) {
       unawaited(s.cancel());
     }

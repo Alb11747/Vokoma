@@ -156,7 +156,7 @@ class _BrowserScreenState extends State<BrowserScreen> {
 
   Json? _copyOf(WatchItem item) {
     final copies = _downloads?.index();
-    return copies?[item.file?.fileId] ?? copies?[item.itemId];
+    return copies == null ? null : preferredDownload(copies, item.file?.fileId, item.itemId);
   }
 
   bool _isSaved(WatchItem item) => _copyOf(item)?['status'] == 'completed';
@@ -509,7 +509,7 @@ class _BrowserScreenState extends State<BrowserScreen> {
                       file,
                       place,
                       watch: watch[file.itemId ?? WatchStore.provisionalId(file.fileId)],
-                      copy: copies[file.fileId] ?? copies[file.itemId],
+                      copy: preferredDownload(copies, file.fileId, file.itemId),
                       files: files,
                     ),
                   ),

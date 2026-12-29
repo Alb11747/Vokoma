@@ -157,6 +157,7 @@ test("a paused video is found by another device with all it needs to open it", a
     serverTime: empty.serverTime,
     items: [],
     trackPrefs: [],
+    bookmarks: [],
     ignored: [],
     cursor: 0,
     more: false,
@@ -1027,4 +1028,290 @@ test("a missing overflow root preserves local-only siblings during listing and s
     ["other.ts"],
   );
   assert.deepEqual(only(await d.sync()), saved);
+});
+
+function bookmark(itemId: string, at = 100) {
+  return {
+    type: "bookmark",
+    bookmarkId: "e481644b-310b-4bcb-887d-849e0971d230",
+    itemId,
+    at,
+    positionMs: 42,
+    name: "Opening",
+    subfolder: "Favourites",
+    deleted: false,
+  };
+}
+
+test("bookmark changes are validated individually and cannot move between items", async () => {
+  const device = await login();
+  const { itemId } = await addStream(device);
+  const other = await addStream(device, "Other");
+  const good = bookmark(itemId, device.now());
+  const result = await device.sync([
+    { ...good, bookmarkId: "bad" },
+    { ...good, itemId: "missing" },
+    { ...good, positionMs: -1 },
+    {
+      ...good,
+      bookmarkId: good.bookmarkId.toUpperCase(),
+      deviceId: "fake",
+      folder: "Anime",
+    },
+    { ...good, itemId: other.itemId, at: good.at + 1 },
+    { ...good, name: "a".repeat(257) },
+    { ...good, subfolder: "a".repeat(129) },
+    { ...good, subfolder: "" },
+    { ...good, deleted: 1 },
+    device.position(other.itemId, 15),
+  ]);
+  assert.deepEqual(
+    result.ignored,
+    [0, 1, 2, 4, 5, 6, 7, 8].map((index) => ({
+      index,
+      reason: index === 1 ? "unknown_item" : "invalid",
+    })),
+  );
+  assert.equal(
+    result.items.find((i) => i.itemId === other.itemId)!.position!.positionMs,
+    15,
+  );
+  assert.deepEqual(result.bookmarks, [
+    {
+      bookmarkId: good.bookmarkId,
+      itemId,
+      positionMs: 42,
+      name: "Opening",
+      subfolder: "Favourites",
+      deleted: false,
+      deviceId: device.id,
+      at: result.bookmarks[0]!.at,
+    },
+  ]);
+  assert.equal(result.items.find((i) => i.itemId === itemId)!.kind, "stream");
+  // An older device sends only watch changes and can advance past bookmarks.
+  const legacy = await device.sync(
+    [device.mark("markWatched", itemId)],
+    result.cursor,
+  );
+  assert.deepEqual(legacy.bookmarks, []);
+  assert.equal(only(legacy).watched, true);
+  assert.deepEqual((await device.sync()).bookmarks, result.bookmarks);
+});
+
+test("bookmark-only items survive absence, return, archive replacement and startup without watch history", async () => {
+  const device = await login();
+  const { itemId } = await addStream(device);
+  const first = await device.sync([bookmark(itemId, device.now())]);
+  assert.equal(only(first).file!.name, "Part 1.ts");
+  await rename(stream("Part 1.ts"), path.join(scratch, "away"));
+  const missing = await device.sync([], first.cursor);
+  assert.equal(only(missing).file, null);
+  assert.deepEqual((await device.sync()).bookmarks, first.bookmarks);
+  await rename(path.join(scratch, "away"), stream("Part 1.ts"));
+  const back = await device.sync([], missing.cursor);
+  assert.equal(only(back).file!.name, "Part 1.ts");
+  await rename(stream("Part 1.ts"), stream("Part 1.mkv"));
+  const archive = await device.sync([], back.cursor);
+  assert.equal(only(archive).file!.name, "Part 1.mkv");
+  await restart({
+    roots: config.roots.map((root) => ({ ...root, kind: "movie" })),
+  });
+  const after = await device.sync([], archive.cursor);
+  const item = only(after);
+  assert.equal(item.itemId, itemId);
+  assert.equal(item.kind, "movie");
+  assert.deepEqual(
+    [
+      item.position,
+      item.watched,
+      item.markedWatchedAt,
+      item.markedUnwatchedAt,
+      item.ranges,
+    ],
+    [null, false, null, null, []],
+  );
+  assert.deepEqual((await device.sync()).bookmarks, first.bookmarks);
+  const db = new DatabaseSync(
+    path.join(config.dataDirectory, "vokoma.sqlite"),
+    { readOnly: true },
+  );
+  try {
+    assert.deepEqual(db.prepare("SELECT * FROM item_state").all(), []);
+  } finally {
+    db.close();
+  }
+});
+
+test("bookmark ties, reordered deletes and retries converge without consuming extra numbers", async (t) => {
+  const db = openDatabase(":memory:");
+  t.after(() => db.close());
+  const items = new Items(db, config);
+  const files = new Files(config, db, items, { warn: assert.fail } as never);
+  await writeFile(stream("Clip.ts"), "fixture");
+  const { itemId } = (await files.list("streams", "channel"))
+    .entries[0] as Entry;
+  const sync = new Sync(db, items, files);
+  const send = (deviceId: string, changes: object[], since = 0, delay = 0) =>
+    sync.run(deviceId, 500 + delay, {
+      deviceTime: 200 + delay,
+      since,
+      changes,
+    });
+  const change = bookmark(itemId);
+  const tombstone = {
+    ...change,
+    deleted: true,
+    positionMs: 0,
+    name: "",
+    subfolder: null,
+  };
+  const removed = await send("a", [tombstone]);
+  assert.equal(removed.bookmarks[0]!.at, 400);
+  assert.equal(removed.bookmarks[0]!.deleted, true);
+  const counter = () =>
+    db.prepare("SELECT value FROM sync_counter").get()!.value;
+  const before = counter();
+  const retry = await send(
+    "a",
+    [change, tombstone, { ...change, at: 99 }],
+    removed.cursor,
+    50,
+  );
+  assert.deepEqual(retry.bookmarks, []);
+  assert.equal(retry.cursor, removed.cursor);
+  assert.equal(counter(), before);
+  const newerDevice = await send("b", [change]);
+  assert.equal(newerDevice.bookmarks[0]!.deviceId, "b");
+  const other = {
+    ...change,
+    bookmarkId: "931e8621-71bb-489e-be7a-4e09782c2d9c",
+  };
+  const both = await send("b", [
+    { ...change, name: "Z" },
+    change,
+    other,
+    { ...other, name: "Z" },
+  ]);
+  assert.deepEqual(
+    both.bookmarks.map((b) => b.name),
+    ["Z", "Z"],
+  );
+  const deleted = await send("b", [tombstone]);
+  const stale = await send("z", [{ ...change, at: 99 }], deleted.cursor);
+  assert.deepEqual(stale.bookmarks, []);
+  const latest = await send("a", [{ ...change, at: 101 }], deleted.cursor);
+  assert.equal(latest.bookmarks[0]!.deleted, false);
+});
+
+test("one-row pages share a cursor across bookmarks, items and preferences", async (t) => {
+  const db = openDatabase(":memory:");
+  t.after(() => db.close());
+  const items = new Items(db, config);
+  const files = new Files(config, db, items, { warn: assert.fail } as never);
+  await writeFile(path.join(anime, "Show", "01.mkv"), "fixture");
+  const { itemId } = (await files.list("anime", "Show")).entries[0] as Entry;
+  const sync = new Sync(db, items, files, 1);
+  const page = (since: number, changes: object[] = []) =>
+    sync.run("a", 200, { since, deviceTime: 200, changes });
+  const pref = {
+    type: "trackPref",
+    rootId: "anime",
+    folder: "Show",
+    at: 1,
+    choice: { audioLanguage: null, subtitles: {} },
+  };
+  const first = await page(0, [pref, bookmark(itemId)]);
+  const second = await page(first.cursor);
+  const third = await page(second.cursor);
+  assert.ok(first.cursor < second.cursor && second.cursor < third.cursor);
+  assert.deepEqual([first.more, second.more, third.more], [true, true, false]);
+  const pages = [first, second, third];
+  for (const p of pages)
+    assert.equal(p.items.length + p.trackPrefs.length + p.bookmarks.length, 1);
+  assert.equal(pages.flatMap((p) => p.items)[0]!.kind, "anime");
+  assert.equal(pages.flatMap((p) => p.bookmarks)[0]!.itemId, itemId);
+  assert.equal(pages.flatMap((p) => p.trackPrefs)[0]!.folder, "Show");
+  assert.equal((await page(third.cursor)).cursor, third.cursor);
+});
+
+test("last bookmark deletion leaves only tombstones in either write order", async (t) => {
+  const db = openDatabase(":memory:");
+  t.after(() => db.close());
+  const items = new Items(db, config);
+  const files = new Files(config, db, items, { warn: assert.fail } as never);
+  await writeFile(stream("Clip.ts"), "fixture");
+  const { itemId } = (await files.list("streams", "channel"))
+    .entries[0] as Entry;
+  const sync = new Sync(db, items, files);
+  const send = (...changes: object[]) =>
+    sync.run("a", 200, { since: 0, deviceTime: 200, changes });
+  const first = bookmark(itemId);
+  const second = {
+    ...first,
+    bookmarkId: "931e8621-71bb-489e-be7a-4e09782c2d9c",
+  };
+  const deleted = { ...first, deleted: true, at: 101 };
+  await send(deleted, first);
+  const early = await send();
+  assert.deepEqual(early.items, []);
+  assert.equal(early.bookmarks[0]!.deleted, true);
+  await send(second);
+  const removed = await send({ ...second, deleted: true, at: 101 });
+  const late = await send();
+  assert.deepEqual(late.items, early.items);
+  assert.deepEqual(late.bookmarks, [
+    early.bookmarks[0],
+    { ...early.bookmarks[0], bookmarkId: second.bookmarkId },
+  ]);
+  assert.equal(late.cursor, removed.cursor);
+  assert.equal(items.get(itemId)!.seq, null);
+  assert.equal(items.get(itemId)!.published, null);
+});
+
+test("another live bookmark or existing watch state keeps the item published", async () => {
+  const device = await login();
+  const { itemId } = await addStream(device);
+  const first = bookmark(itemId, device.now() - 60000);
+  const second = {
+    ...first,
+    bookmarkId: "931e8621-71bb-489e-be7a-4e09782c2d9c",
+  };
+  const original = only(await device.sync([first, second]));
+  const remaining = await device.sync([
+    { ...first, deleted: true, at: device.now() },
+  ]);
+  assert.deepEqual(only(remaining), original);
+  assert.equal(remaining.bookmarks.filter((b) => !b.deleted).length, 1);
+  const played = only(
+    await device.sync([
+      device.position(itemId, 22),
+      device.range(itemId, 0, 22),
+    ]),
+  );
+  await device.sync([{ ...second, deleted: true, at: device.now() }]);
+  await restart();
+  const restored = await device.sync();
+  assert.deepEqual(only(restored), played);
+  assert.equal(restored.bookmarks.filter((b) => b.deleted).length, 2);
+});
+
+test("bookmark file checks rotate past the first ten items", async () => {
+  const device = await login();
+  for (let i = 0; i < 11; i++)
+    await writeFile(stream(`Clip ${i}.ts`), "fixture");
+  const entries = await device.list("streams", "channel");
+  const initial = await device.sync(
+    entries.map(({ itemId }) => ({
+      ...bookmark(itemId, device.now()),
+      bookmarkId: itemId,
+    })),
+  );
+  const last = entries.sort((a, b) => (a.itemId < b.itemId ? -1 : 1)).at(-1)!;
+  await rename(stream(last.name), path.join(scratch, "away"));
+  const first = await device.sync([], initial.cursor);
+  assert.deepEqual(first.items, []);
+  const changed = only(await device.sync([], first.cursor));
+  assert.equal(changed.itemId, last.itemId);
+  assert.equal(changed.file, null);
 });

@@ -429,6 +429,82 @@ void main() {
     expect(api.ranges, hasLength(1));
   });
 
+  testWidgets('stalled page and automatic retry abort and ignore late responses', (t) async {
+    final first = api.pending = Completer<List<RowData>>();
+    await show(t);
+    await t.pump(const Duration(seconds: 15));
+    await t.pump();
+    expect(api.aborted, isTrue);
+    expect(find.text('Try again'), findsOneWidget);
+
+    api.aborted = false;
+    final retry = api.pending = Completer<List<RowData>>();
+    await t.pump(const Duration(seconds: 10));
+    expect(api.ranges, hasLength(2));
+    first.complete([message(300000)]);
+    await t.pump();
+    expect(find.text('Try again'), findsOneWidget);
+    await t.pump(const Duration(seconds: 15));
+    expect(api.aborted, isTrue);
+
+    await t.pump(const Duration(seconds: 10));
+    await t.pumpAndSettle();
+    expect(newest(t), 350000);
+    retry.complete([message(310000)]);
+    await t.pump();
+    expect(newest(t), 350000);
+    expect(api.ranges, hasLength(3));
+  });
+
+  testWidgets('first page and far seek recover without a tap at the current position', (t) async {
+    api.failPage = true;
+    await show(t);
+    expect(find.text('Try again'), findsOneWidget);
+    move(365);
+    api.failPage = false;
+    await t.pump(const Duration(seconds: 10));
+    await t.pumpAndSettle();
+    expect(newest(t), 365000);
+    api.failPage = true;
+    controller.touchSeek(const Duration(seconds: 700));
+    await t.pumpAndSettle();
+    expect(find.text('Try again'), findsOneWidget);
+    api.failPage = false;
+    await t.pump(const Duration(seconds: 10));
+    await t.pumpAndSettle();
+    expect(newest(t), 700000);
+  });
+
+  testWidgets('page retries stop after three attempts and manual retry still works', (t) async {
+    api.failPage = true;
+    await show(t);
+    for (var i = 0; i < 5; i++) {
+      await t.pump(const Duration(seconds: 10));
+    }
+    expect(api.ranges, hasLength(4));
+    api.failPage = false;
+    await t.tap(find.text('Try again'));
+    await t.pumpAndSettle();
+    expect(newest(t), 350000);
+  });
+
+  testWidgets('a seek replaces the retry and hiding cancels it until shown', (t) async {
+    api.failPage = true;
+    await show(t);
+    await t.pump(const Duration(seconds: 5));
+    controller.touchSeek(const Duration(seconds: 700));
+    await t.pumpAndSettle();
+    await t.pump(const Duration(seconds: 6));
+    expect(api.ranges, [(320000, 380000), (670000, 730000)]);
+    await show(t, pip: true);
+    await t.pump(const Duration(seconds: 15));
+    expect(api.ranges, hasLength(2));
+    api.failPage = false;
+    await show(t);
+    await t.pumpAndSettle();
+    expect(newest(t), 700000);
+  });
+
   testWidgets('prefetch retries without removing chat, first page failure offers retry', (t) async {
     api.failPage = true;
     await show(t);
