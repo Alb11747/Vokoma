@@ -21,13 +21,23 @@ flutter analyze
 flutter test
 flutter build apk --release     # Local/PR builds are debug-signed; never distribute
 flutter build windows --release # Windows (needs Windows and Visual Studio)
+flutter build web --release     # Compile only, no application screen yet
+flutter test --platform chrome test/player_controller_test.dart test/watch_state_test.dart test/watch_tracker_test.dart
 ```
 
 `test/mpv_core_test.dart` runs `MpvEngine` with a real libmpv (`apt install libmpv2`, or its path in `LIBMPV_LIBRARY_PATH`). It is skipped on Windows, and on a Linux machine without libmpv. CI always runs it.
 
 CI (`.github/workflows/client.yml`) runs the same checks on pull requests and
-builds both platforms as workflow artifacts. The APK is signed with the Android
+uploads only the two native builds as workflow artifacts. The APK is signed with the Android
 debug key; do not distribute it. Release builds use the existing CI keystore secrets.
+
+## Web build
+
+`lib/main.dart` selects `main_native.dart` on Windows and Android and `main_web.dart` in a browser. The web runner initializes Flutter and stops there. It makes no server requests. The separate web CI job checks compilation and shared logic in Chrome. It publishes nothing.
+
+- Implement `WebEngine` behind `PlayerEngine` and pass it to `PlayerController`. Keep the browser media element inside the engine. The native player screen opens a loopback media proxy and cannot serve as the browser entry point.
+- Use `api/library.dart` for roots and folder listings and `sync/watch_state.dart` for watch data and merging. The browser transport needs equivalents of `Api.roots`, `Api.entries` and `Api.sync`. Keep the native token store out of it.
+- To reuse `WatchStore`, separate its file opening and connection cache from its SQL and use sqlite3's `CommonDatabase` for the latter. Browser SQLite needs a WASM module and persistent storage before startup. `SyncClient` currently takes the concrete native `Api` and `WatchStore`.
 
 ## Layout
 

@@ -8,7 +8,7 @@ import 'package:flutter/foundation.dart';
 import 'package:sqlite3/sqlite3.dart';
 import 'package:uuid/uuid.dart';
 
-import '../api/api.dart';
+import '../api/library.dart';
 import '../features/player/tracks.dart';
 import 'watch_state.dart';
 
