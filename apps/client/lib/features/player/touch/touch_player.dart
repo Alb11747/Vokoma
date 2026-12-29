@@ -265,6 +265,7 @@ class _TouchPlayerState extends State<TouchPlayer> implements TouchActions {
     constraints: const BoxConstraints(maxWidth: 480),
     builder: (_) => PlayerMenu(
       controller: _controller,
+      speedStep: widget.settings.speedStep,
       crop: _crop,
       onCrop: (crop) => setState(() {
         _crop = crop;
