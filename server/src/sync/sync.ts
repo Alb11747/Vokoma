@@ -208,7 +208,7 @@ export class Sync {
       deviceId,
       this.items.nextSeq(),
     );
-    if (!deleted) this.items.publish(itemId);
+    this.items.publish(itemId);
     return true;
   }
   private applyPref(deviceId: string, at: number, change: PrefChange) {

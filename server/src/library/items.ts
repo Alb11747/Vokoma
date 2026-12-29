@@ -163,11 +163,14 @@ export class Items {
   }
   publish(id: string) {
     const item = this.get(id);
-    if (
-      !item ||
-      (!this.statements.state.get(id) && !this.statements.bookmarked.get(id))
-    )
+    if (!item) return;
+    if (!this.statements.state.get(id) && !this.statements.bookmarked.get(id)) {
+      // The last bookmark's tombstone already carries the change. A fresh
+      // sync must no longer include the unwatched item's old descriptor.
+      if (item.published !== null || item.seq !== null)
+        this.statements.publish.run(null, null, id);
       return;
+    }
     const { position, markedAt, resetAt, ranges: stored } = this.state(id);
     const file = this.offered(id);
     const servable = this.config.roots.some((r) => r.id === item.root_id);
