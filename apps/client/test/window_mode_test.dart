@@ -174,6 +174,20 @@ void main() {
     expect(modes(), ['pip', 'pip'], reason: 'the runner has already restored the window');
   });
 
+  testWidgets('failed entry reports the error even when rollback leaves the window in PiP', (tester) async {
+    await show(tester);
+    answer = Completer()..future.ignore();
+    await enterPip(tester);
+    answer!.completeError(PlatformException(code: 'window_failed', details: 'pip'));
+    await tester.pump();
+    await tester.pump();
+    expect(find.text('The window could not be changed.'), findsOneWidget);
+    expect(controls, findsNothing);
+    answer = null;
+    await close(tester);
+    expect(modes(), ['pip', 'normal']);
+  });
+
   testWidgets('if the window cannot be restored, the player stays in the mode and tries again', (tester) async {
     await show(tester);
     await enterPip(tester);

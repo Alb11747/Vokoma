@@ -609,16 +609,18 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     final change = ++_windowChanges;
     _windowMode = mode;
     var result = mode;
+    var failed = false;
     try {
       await AppWindow.setMode(mode, opacity: widget.settings.pipOpacity);
     } catch (error) {
       debugPrint('Could not change the window: $error');
+      failed = true;
       result = AppWindow.modeAfter(error);
     }
     // A newer change decides.
     if (!mounted || change != _windowChanges) return;
     _showWindowMode(result);
-    if (result != mode) _showError('The window could not be changed.');
+    if (failed) _showError('The window could not be changed.');
   }
 
   void _showWindowMode(WindowMode mode) => setState(() {
