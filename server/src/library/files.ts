@@ -203,7 +203,7 @@ export class Files {
     const files: Recording[] = [];
     // Files that could not be checked: neither listed nor known to be gone.
     const unknown = new Set<string>();
-    let nonempty = false;
+    let nonempty: boolean;
     try {
       const listing = dir
         ? await readdir(`/proc/self/fd/${dir.fd}`, {
@@ -449,28 +449,32 @@ export class Files {
       !this.config.roots.find((r) => r.id === row.root_id)?.overflow
     )
       return;
-    const { source, remote } = await this.source(id);
-    if (remote && source === `${row.size}:${row.mtime}`)
-      return {
-        row,
-        remote,
-        metadata: metadataSchema.parse(JSON.parse(row.probe)),
-      };
+    const current = await this.source(id);
+    if (current.remote && current.metadata)
+      return { row, remote: true as const, metadata: current.metadata };
   }
   // Cached derivatives remain useful even while the mount is offline.
   async source(id: string) {
     const file = await this.resolve(id);
-    if (file.remote)
+    if (file.remote) {
+      const { row, entry } = file;
+      const cached =
+        row.probe && row.size === entry.size && row.mtime === entry.mtime
+          ? metadataSchema.parse(JSON.parse(row.probe))
+          : null;
       return {
-        remote: true,
-        source: `${file.entry.size}:${file.entry.mtime}`,
-        changedAt: Number(BigInt(file.entry.mtime) / 1_000_000n),
+        remote: true as const,
+        metadata: cached,
+        name: path.basename(row.path),
+        source: `${entry.size}:${entry.mtime}`,
+        changedAt: Number(BigInt(entry.mtime) / 1_000_000n),
       };
+    }
     const { size, mtimeNs } = await file.handle
       .stat({ bigint: true })
       .finally(() => file.handle.close());
     return {
-      remote: false,
+      remote: false as const,
       source: `${size}:${mtimeNs}`,
       changedAt: Number(mtimeNs / 1_000_000n),
     };

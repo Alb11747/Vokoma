@@ -673,3 +673,62 @@ test("overflow uses the original clock for preparation and reuses chat across mo
   assert.deepEqual((await f.get(query)).json(), messages);
   assert.equal(f.requests.length, count);
 });
+
+test("overflow archive inherits ready TS messages without a mount", async (t) => {
+  const f = await fixture(t);
+  const ts = await f.clip("ts");
+  f.respond((url, res) =>
+    res.end(
+      JSON.stringify({
+        messages: [
+          { timestamp: instant(11000), raw: ":mock PRIVMSG #mock_cast :hello" },
+        ],
+      }),
+    ),
+  );
+  const ready = await f.until(ts, "ready");
+  const query = "/messages?fromMs=0&toMs=12000";
+  const messages = (await f.get(ts + query)).json();
+  assert.equal(messages[0].positionMs, 1000);
+  // Restart also refreshes badge and emote sets. Only transcript requests
+  // would mean the inherited cache was missed.
+  const transcripts = () =>
+    f.requests.filter((url) => url.pathname.startsWith("/channel/")).length;
+  const count = transcripts();
+  const name = stem + ".mkv";
+  const archive = await f.clip("mkv");
+  const file = path.join(f.root, name);
+  const { size, mtimeNs } = await stat(file, { bigint: true });
+  const inventoryFile = path.join(f.dataDirectory, "inventory");
+  f.config.roots[0]!.overflow = {
+    mountPath: path.join(f.dataDirectory, "absent"),
+    inventoryFile,
+  };
+  await writeFile(
+    inventoryFile,
+    JSON.stringify({
+      version: 1,
+      recordings: [
+        {
+          original_path: file,
+          drive_path: name,
+          relative_path: name,
+          size_bytes: Number(size),
+          sha256: "c".repeat(64),
+          mtime_ns: String(mtimeNs),
+        },
+      ],
+    }),
+  );
+  await rename(file, path.join(f.dataDirectory, "away.mkv"));
+  await rename(
+    path.join(f.root, stem + ".ts"),
+    path.join(f.dataDirectory, "away.ts"),
+  );
+  await f.restart();
+  const listing = await f.get("/api/roots/s/entries");
+  assert.equal(listing.json().entries.length, 1);
+  assert.deepEqual((await f.get(archive)).json(), ready);
+  assert.deepEqual((await f.get(archive + query)).json(), messages);
+  assert.equal(transcripts(), count);
+});

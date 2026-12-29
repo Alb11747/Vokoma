@@ -52,6 +52,10 @@ const select =
   "SELECT job.*,chat.item_id,chat.result FROM chat JOIN job ON job.id=chat.job_id";
 const minute = 60000;
 const retry = 5 * minute;
+const expiredEmpty = (job: Job) =>
+  job.state === "ready" &&
+  !job.size &&
+  Date.now() - job.finished_at! >= 7 * 86400000;
 
 export class Chat {
   private folder: string;
@@ -168,9 +172,7 @@ export class Chat {
     if (
       job &&
       job.state !== "running" &&
-      ((job.state === "ready" &&
-        !job.size &&
-        Date.now() - job.finished_at! >= 7 * 86400000) ||
+      (expiredEmpty(job) ||
         (job.file_id === file && job.source && job.source !== source) ||
         (job.file_id !== file &&
           (metadata.container === "mpegts" || job.state !== "ready")))
@@ -198,7 +200,15 @@ export class Chat {
     if (!this.config.chat?.rustlogUrl || row.kind !== "stream" || !info) return;
     if (!this.enabled) return { state: "failed" as const };
     const itemId = String(row.id);
-    const { changedAt, source } = await this.files.source(file);
+    const current = await this.files.source(file);
+    const { changedAt, source } = current;
+    // Archives inherit the item's chat without opening the mount. Prefer
+    // a matching probe, otherwise only assume MKV is an archive.
+    const archive =
+      current.remote &&
+      (current.metadata
+        ? current.metadata.container !== "mpegts"
+        : /\.mkv$/i.test(current.name));
     const growing = Date.now() - changedAt < settled;
     let job = this.lookup(itemId);
     if (growing) {
@@ -207,9 +217,8 @@ export class Chat {
       if (job?.state !== "ready") return { state: "preparing" as const };
     } else if (
       job?.state !== "ready" ||
-      !job.size ||
-      job.file_id !== file ||
-      job.source !== source
+      expiredEmpty(job) ||
+      (job.file_id === file ? job.source !== source : !archive)
     )
       job = await this.refresh(file, itemId);
     if (!job) {
