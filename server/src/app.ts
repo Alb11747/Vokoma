@@ -128,18 +128,24 @@ export async function buildApp(
     files = new Files(config, db, items, app.log),
     sync = new Sync(db, items, files);
   /** Metadata of a file and the open file it was read from. */
-  const readFile = async (fileId: string) => {
-    const { row, handle } = await files.get(fileId);
+  const readFile = async (fileId: string, localOnly = false) => {
+    const { row, handle, remote, stat } = await files.get(fileId, localOnly);
     try {
       // A new duration can change what counts as watched.
-      const metadata = await probe(db, row, handle, () =>
-        items.publish(row.item_id),
+      const metadata = await probe(
+        db,
+        row,
+        handle,
+        () => items.publish(row.item_id),
+        await stat(),
       );
-      const { size, mtimeNs } = await handle.stat({ bigint: true });
+      const { size, mtimeNs } = await stat();
       return {
         metadata,
         row,
         handle,
+        remote,
+        stat,
         source: `${size}:${mtimeNs}`,
         changedAt: Number(mtimeNs / 1_000_000n),
       };
@@ -148,11 +154,13 @@ export async function buildApp(
       throw error;
     }
   };
+  // Even a job queued before a move must never scan a mounted recording.
+  const readLocal = (id: string) => readFile(id, true);
   const copies = new Copies(
     config,
     db,
     files,
-    readFile,
+    readLocal,
     app.log,
     options.encoder,
   );
@@ -164,7 +172,7 @@ export async function buildApp(
     app.log,
     options.chatFetch ?? fetch,
   );
-  const previews = new Previews(config, db, files, readFile, app.log);
+  const previews = new Previews(config, db, files, readLocal, app.log);
   app.addHook("onClose", async () => {
     await Promise.all([copies.close(), previews.close(), chat.close()]);
     db.close();
@@ -301,17 +309,21 @@ export async function buildApp(
       },
     },
     async (req) => {
-      const { metadata, handle, row } = await readFile(req.params.fileId);
-      await handle.close();
+      const file =
+        (await files.cachedOverflow(req.params.fileId)) ??
+        (await readFile(req.params.fileId));
+      if ("handle" in file) await file.handle.close();
+      const { metadata, row, remote } = file;
       const item = items.get(row.item_id)!;
       return {
         ...metadata,
         itemId: item.id,
         rootId: item.root_id,
         folder: item.folder,
-        smallerCopyBytes: files.offersCopies
-          ? smallerCopyBytes(item.kind, metadata.sizeBytes, metadata)
-          : null,
+        smallerCopyBytes:
+          files.offersCopies && !remote
+            ? smallerCopyBytes(item.kind, metadata.sizeBytes, metadata)
+            : null,
       };
     },
   );
@@ -324,8 +336,8 @@ export async function buildApp(
       response: { ...errors, 416: errorSchema },
     },
     handler: async (req, reply) => {
-      const { handle } = await files.get(req.params.fileId);
-      await sendContent(req, reply, handle);
+      const { handle, remote } = await files.get(req.params.fileId);
+      await sendContent(req, reply, handle, remote);
       return reply;
     },
   });

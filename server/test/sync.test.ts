@@ -3,6 +3,9 @@ import assert from "node:assert/strict";
 import {
   mkdir,
   mkdtemp,
+  readdir,
+  readlink,
+  truncate,
   readFile,
   rename,
   rm,
@@ -10,6 +13,8 @@ import {
   unlink,
   writeFile,
 } from "node:fs/promises";
+import { get } from "node:http";
+import { setTimeout as sleep } from "node:timers/promises";
 import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -17,6 +22,7 @@ import argon2 from "argon2";
 import { buildApp } from "../src/app.js";
 import { configSchema, type Config } from "../src/config.js";
 import { migrations, openDatabase } from "../src/db.js";
+import { inventory } from "../src/library/overflow.js";
 import { Files } from "../src/library/files.js";
 import { Items } from "../src/library/items.js";
 import { Sync } from "../src/sync/sync.js";
@@ -737,6 +743,291 @@ test("a request full of changes for one item is quick", async () => {
   assert.equal(half.statusCode, 200);
   assert.deepEqual(only(half.json()).ranges.length, 1);
   assert.ok(performance.now() - started < 3000);
+});
+
+test("verified overflow survives missing folders, mount outages and a local return", async () => {
+  const mountPath = path.join(scratch, "mount");
+  const inventoryFile = path.join(scratch, "inventory");
+  config.roots[0]!.overflow = { mountPath, inventoryFile };
+  const relative_path = "channel/year/part.ts";
+  const local = path.join(streams, relative_path);
+  const mounted = path.join(mountPath, relative_path);
+  const row = {
+    original_path: local,
+    drive_path: "stored/" + relative_path,
+    relative_path,
+    size_bytes: 9,
+    sha256: "a".repeat(64),
+    mtime_ns: "1700000000123456789",
+  };
+  const publish = (...recordings: (typeof row)[]) =>
+    writeFile(inventoryFile, JSON.stringify({ version: 1, recordings }));
+  await publish();
+  await restart();
+  const d = await login();
+  const roots = await app.inject({ url: "/api/roots", headers: d.headers() });
+  assert.deepEqual(roots.json().roots[0], {
+    id: "streams",
+    name: "Streams",
+    kind: "stream",
+  });
+  await mkdir(path.dirname(local));
+  await writeFile(local, "recording");
+  const [entry] = await d.list("streams", "channel/year");
+  const { fileId, itemId } = entry!;
+  const saved = only(
+    await d.sync([d.position(itemId, 321), d.range(itemId, 0, 321)]),
+  );
+  const url = "/api/files/" + fileId + "/content";
+  const read = (
+    range?: string,
+    validator?: string,
+    method: "GET" | "HEAD" = "GET",
+  ) =>
+    app.inject({
+      url,
+      method,
+      headers: {
+        ...d.headers(),
+        ...(range && { range }),
+        ...(validator && { "if-range": validator }),
+      },
+    });
+  const original = await read();
+  assert.equal(original.body, "recording");
+  await rename(path.join(streams, "channel"), path.join(scratch, "away"));
+  await writeFile(path.join(streams, "marker"), "mounted");
+  assert.equal(only(await d.sync()).file, null);
+  await unlink(path.join(streams, "marker"));
+  await publish(row);
+  assert.equal((await d.list("streams", ""))[0]?.name, "channel");
+  await rename(streams, streams + ".offline");
+  // A sync can rediscover a missing item without browsing or a mounted drive.
+  assert.deepEqual(only(await d.sync()), saved);
+  assert.deepEqual(await d.list("streams", ""), [
+    { name: "channel", type: "folder" },
+  ]);
+  assert.deepEqual(await d.list("streams", "channel"), [
+    { name: "year", type: "folder" },
+  ]);
+  assert.deepEqual(await d.list("streams", "channel/year"), [entry]);
+  assert.equal((await app.inject({ url })).statusCode, 401);
+  const down = await read("bytes=1-2");
+  assert.equal(down.statusCode, 503);
+  assert.equal(down.headers["content-range"], undefined);
+  assert.ok(!down.body.includes(scratch));
+  await mkdir(path.dirname(mounted), { recursive: true });
+  await writeFile(mounted, "short");
+  assert.equal((await read()).statusCode, 503);
+  await rename(mounted, mounted + ".other");
+  await writeFile(mounted + ".other", "recording");
+  await symlink(mounted + ".other", mounted);
+  assert.equal((await read()).statusCode, 503);
+  await unlink(mounted);
+  await rename(mounted + ".other", mounted);
+  const head = await read("bytes=1-2", undefined, "HEAD");
+  assert.equal(head.statusCode, 200);
+  assert.equal(head.headers["content-length"], "9");
+  assert.equal(head.body, "");
+  assert.notEqual(head.headers.etag, original.headers.etag);
+  const part = await read("bytes=1-3", String(head.headers.etag));
+  assert.equal(part.statusCode, 206);
+  assert.equal(part.headers["content-range"], "bytes 1-3/9");
+  assert.equal(part.body, "eco");
+  assert.equal(
+    (await read("bytes=1-3", String(original.headers.etag))).statusCode,
+    200,
+  );
+  assert.equal((await read("bytes=9-")).statusCode, 416);
+  assert.equal((await read("bytes=-2")).body, "ng");
+  await rename(mountPath, mountPath + ".offline");
+  assert.equal((await read()).statusCode, 503);
+  assert.deepEqual(only(await d.sync()), saved);
+  await rename(mountPath + ".offline", mountPath);
+  assert.equal((await read()).body, "recording");
+  await rename(streams + ".offline", streams);
+  await rename(path.join(scratch, "away"), path.join(streams, "channel"));
+  await writeFile(mounted, "different");
+  assert.equal((await read()).body, "recording");
+  assert.deepEqual(await d.list("streams", "channel/year"), [entry]);
+  assert.deepEqual(only(await d.sync()), saved);
+  await unlink(local);
+  // A single malformed entry invalidates the entire snapshot.
+  for (const bad of [
+    row,
+    { ...row, relative_path: "../other.ts" },
+    { ...row, relative_path: "/absolute.ts" },
+    { ...row, relative_path: "other\\part.ts" },
+    { ...row, relative_path: "new.ts", sha256: "oops" },
+    { ...row, relative_path: "new.ts", mtime_ns: "1.2" },
+  ]) {
+    await publish(row, bad);
+    assert.equal((await read()).statusCode, 503);
+  }
+  await writeFile(inventoryFile, Buffer.from([0xff]));
+  await writeFile(path.join(path.dirname(local), "fresh.ts"), "new");
+  const [fresh] = await d.list("streams", "channel/year");
+  assert.equal(fresh!.name, "fresh.ts");
+  await d.sync([d.position(fresh!.itemId, 111)]);
+  await writeFile(path.join(path.dirname(local), "fresh.ts"), "changed");
+  await d.list("streams", "channel/year");
+  const items = (await d.sync()).items;
+  assert.deepEqual(
+    items.find((item) => item.itemId === itemId),
+    saved,
+  );
+  assert.equal(
+    items.find((item) => item.itemId === fresh!.itemId)?.file?.sizeBytes,
+    7,
+  );
+  await publish();
+  assert.equal((await read()).statusCode, 404);
+});
+
+test(
+  "cancelling overflow playback releases the mounted descriptor",
+  { timeout: 10000 },
+  async () => {
+    const mountPath = path.join(scratch, "mount");
+    const inventoryFile = path.join(scratch, "inventory");
+    config.roots[0]!.overflow = { mountPath, inventoryFile };
+    await mkdir(mountPath);
+    const file = path.join(mountPath, "clip.ts");
+    await writeFile(file, "");
+    const size = 32 * 1024 * 1024;
+    await truncate(file, size);
+    await writeFile(
+      inventoryFile,
+      JSON.stringify({
+        version: 1,
+        recordings: [
+          {
+            relative_path: "clip.ts",
+            original_path: "clip.ts",
+            drive_path: "clip.ts",
+            size_bytes: size,
+            sha256: "d".repeat(64),
+            mtime_ns: "1700000000000000000",
+          },
+        ],
+      }),
+    );
+    await restart();
+    const d = await login();
+    const entry = (await d.list("streams", "")).find(
+      (item) => item.name === "clip.ts",
+    )!;
+    const address = await app.listen({ host: "127.0.0.1", port: 0 });
+    await new Promise<void>((resolve, reject) => {
+      const req = get(
+        address + "/api/files/" + entry.fileId + "/content",
+        { headers: d.headers() },
+        (response) => {
+          if (response.statusCode !== 200)
+            return reject(new Error("Expected playback"));
+          response.once("data", () => {
+            response.destroy();
+            resolve();
+          });
+          response.on("error", reject);
+        },
+      );
+      req.on("error", reject);
+    });
+    const inUse = async () => {
+      const descriptors = await readdir("/proc/self/fd");
+      const targets = await Promise.all(
+        descriptors.map((fd) =>
+          readlink("/proc/self/fd/" + fd).catch((error) => {
+            if (error.code !== "ENOENT") throw error;
+          }),
+        ),
+      );
+      return targets.includes(file);
+    };
+    for (let i = 0; i < 100 && (await inUse()); i++) await sleep(10);
+    assert.equal(await inUse(), false);
+  },
+);
+
+test("overflow publication during a scan cannot publish a missing file", async () => {
+  const inventoryFile = path.join(scratch, "inventory");
+  config.roots[0]!.overflow = {
+    inventoryFile,
+    mountPath: path.join(scratch, "mount"),
+  };
+  await writeFile(
+    inventoryFile,
+    JSON.stringify({ version: 1, recordings: [] }),
+  );
+  const d = await login();
+  const entry = await addStream(d);
+  const saved = only(await d.sync([d.position(entry.itemId, 44)]));
+  const before = await inventory(inventoryFile);
+  const file = stream(entry.name);
+  await writeFile(
+    inventoryFile + ".next",
+    JSON.stringify({
+      version: 1,
+      recordings: [
+        {
+          original_path: file,
+          relative_path: "channel/" + entry.name,
+          drive_path: entry.name,
+          size_bytes: 9,
+          sha256: "e".repeat(64),
+          mtime_ns: "1700000000000000000",
+        },
+      ],
+    }),
+  );
+  await rename(inventoryFile + ".next", inventoryFile);
+  await rename(file, path.join(scratch, "moved"));
+  const db = openDatabase(path.join(config.dataDirectory, "vokoma.sqlite"));
+  try {
+    const items = new Items(db, config);
+    const files = new Files(config, db, items, app.log);
+    // Supply precisely the view a sync had before the verifier renamed the inventory.
+    await files["listFolder"]("streams", "channel", before);
+    assert.equal(items.offered(entry.itemId)?.id, entry.fileId);
+  } finally {
+    db.close();
+  }
+  assert.deepEqual(only(await d.sync()), saved);
+});
+
+test("a missing overflow root preserves local-only siblings during listing and sync", async () => {
+  const inventoryFile = path.join(scratch, "inventory");
+  config.roots[0]!.overflow = {
+    inventoryFile,
+    mountPath: path.join(scratch, "mount"),
+  };
+  await writeFile(
+    inventoryFile,
+    JSON.stringify({
+      version: 1,
+      recordings: [
+        {
+          original_path: "other.ts",
+          drive_path: "other.ts",
+          relative_path: "channel/other.ts",
+          size_bytes: 9,
+          sha256: "a".repeat(64),
+          mtime_ns: "1700000000000000000",
+        },
+      ],
+    }),
+  );
+  await restart();
+  const d = await login();
+  const local = await addStream(d);
+  const saved = only(await d.sync([d.position(local.itemId, 42)]));
+  await rename(streams, streams + ".offline");
+  assert.deepEqual(
+    (await d.list("streams", "channel")).map((entry) => entry.name),
+    ["other.ts"],
+  );
+  assert.deepEqual(only(await d.sync()), saved);
 });
 
 function bookmark(itemId: string, at = 100) {

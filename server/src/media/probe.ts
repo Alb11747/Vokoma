@@ -1,5 +1,4 @@
 import { spawn } from "node:child_process";
-import type { BigIntStats } from "node:fs";
 import type { FileHandle } from "node:fs/promises";
 import path from "node:path";
 import { z } from "zod";
@@ -55,20 +54,22 @@ export async function probe(
   handle: FileHandle,
   /** Called in the same transaction after a new result was stored. */
   onStored: () => void,
+  effective?: { size: bigint; mtimeNs: bigint },
 ): Promise<Metadata> {
-  const stat = await handle.stat({ bigint: true });
+  const stat = effective ?? (await handle.stat({ bigint: true }));
   if (
     row.probe &&
     row.size === Number(stat.size) &&
     row.mtime === stat.mtimeNs.toString()
   )
     return metadataSchema.parse(JSON.parse(row.probe));
-  let pending = inFlight.get(row.id);
+  const key = `${row.id}:${stat.size}:${stat.mtimeNs}`;
+  let pending = inFlight.get(key);
   if (!pending) {
     pending = limit(() => run(db, row, handle, stat, onStored)).finally(() =>
-      inFlight.delete(row.id),
+      inFlight.delete(key),
     );
-    inFlight.set(row.id, pending);
+    inFlight.set(key, pending);
   }
   return pending;
 }
@@ -76,7 +77,7 @@ async function run(
   db: Database,
   row: FileRow,
   handle: FileHandle,
-  stat: BigIntStats,
+  stat: { size: bigint; mtimeNs: bigint },
   onStored: () => void,
 ) {
   const output = await new Promise<string>((resolve, reject) => {

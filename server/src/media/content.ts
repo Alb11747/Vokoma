@@ -1,3 +1,4 @@
+import { once } from "node:events";
 import { createHash } from "node:crypto";
 import type { FastifyReply, FastifyRequest } from "fastify";
 import type { FileHandle } from "node:fs/promises";
@@ -11,6 +12,7 @@ export async function sendContent(
   request: FastifyRequest,
   reply: FastifyReply,
   handle: FileHandle,
+  remote = false,
 ) {
   let transferred = false;
   try {
@@ -66,6 +68,29 @@ export async function sendContent(
       return;
     }
     const stream = handle.createReadStream({ start, end, autoClose: true });
+    if (remote) {
+      // A FUSE mount may accept open and fail on its first actual read.
+      // Leave the bytes buffered for Fastify and avoid committing a 206.
+      try {
+        await once(stream, "readable");
+        if (!stream.readableLength) throw new Error("Empty response");
+      } catch {
+        stream.destroy();
+        reply
+          .removeHeader("Content-Range")
+          .removeHeader("ETag")
+          .removeHeader("Accept-Ranges");
+        throw new HttpError(
+          503,
+          "recording_unavailable",
+          "Recording temporarily unavailable",
+        );
+      }
+      if (reply.raw.destroyed) {
+        stream.destroy();
+        return;
+      }
+    }
     // If the file shrinks after stat, the stream ends early. Ending the response
     // normally would leave the client waiting for the promised bytes on a
     // kept-alive socket, so drop the connection instead.

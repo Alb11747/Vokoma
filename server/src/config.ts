@@ -7,6 +7,10 @@ export const rootSchema = z.object({
   kind: z.enum(["anime", "stream", "movie", "tv"]),
   path: z.string().min(1),
 });
+const absolutePath = z
+  .string()
+  .startsWith("/")
+  .refine((value) => !value.includes("\0"));
 export const configSchema = z.object({
   listen: z
     .object({
@@ -70,7 +74,21 @@ export const configSchema = z.object({
     })
     .prefault({}),
   roots: z
-    .array(rootSchema)
+    .array(
+      rootSchema
+        .extend({
+          overflow: z
+            .strictObject({
+              mountPath: absolutePath,
+              inventoryFile: absolutePath,
+            })
+            .optional(),
+        })
+        .refine(
+          (root) => !root.overflow || root.kind === "stream",
+          "Overflow requires a stream root",
+        ),
+    )
     .refine(
       (roots) => new Set(roots.map((r) => r.id)).size === roots.length,
       "Root IDs must be unique",

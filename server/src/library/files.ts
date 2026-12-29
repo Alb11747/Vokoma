@@ -9,8 +9,22 @@ import { transaction, type Database } from "../db.js";
 import { concurrencyLimit } from "../concurrency.js";
 import { HttpError } from "../errors.js";
 import { isMedia, type Items } from "./items.js";
-import type { Metadata } from "../schemas.js";
+import { metadataSchema, type Metadata } from "../schemas.js";
 import { smallerCopyBytes } from "../media/copies.js";
+import { inventory, type Inventory, type Recording } from "./overflow.js";
+
+function missing(error: unknown) {
+  const code = (error as NodeJS.ErrnoException).code;
+  return code === "ENOENT" || code === "ENOTDIR";
+}
+
+const unavailable = () =>
+  new HttpError(
+    503,
+    "recording_unavailable",
+    "Recording temporarily unavailable",
+  );
+
 const collator = new Intl.Collator("en", {
   numeric: true,
   sensitivity: "base",
@@ -70,10 +84,11 @@ export class Files {
    * and anything that resolves outside it is refused, including rename races.
    * `kind` "any" accepts a folder or a regular file.
    */
-  async safeOpen(
+  private async safeOpen(
     rootId: string,
     relative: string,
     kind: "folder" | "file" | "any",
+    mount?: string,
   ): Promise<FileHandle> {
     const root = this.config.roots.find((r) => r.id === rootId);
     if (!root) throw new HttpError(404, "not_found", "Root not found");
@@ -84,8 +99,13 @@ export class Files {
       relative.split("/").includes("..")
     )
       throw new HttpError(403, "unsafe_path", "Path refused");
-    // Outside the try: a missing or unreadable root is a configuration error (500).
-    const base = await realpath(root.path);
+    // A local disk can disappear after startup. Only an overflow root
+    // has another source to consult, and access failures still propagate.
+    const base = await realpath(mount ?? root.path).catch((error) => {
+      if (!mount && root.overflow && missing(error))
+        throw new HttpError(404, "not_found", "Local root unavailable");
+      throw error;
+    });
     let handle: FileHandle | undefined;
     try {
       // O_NONBLOCK keeps a FIFO from blocking the open; it is rejected below.
@@ -97,7 +117,10 @@ export class Files {
       );
       // Linux /proc is required, including inside the container.
       const actual = await realpath(`/proc/self/fd/${handle.fd}`);
-      if (actual !== base && !actual.startsWith(base + path.sep))
+      if (
+        (actual !== base && !actual.startsWith(base + path.sep)) ||
+        (mount && actual !== path.resolve(base, relative))
+      )
         throw new HttpError(403, "unsafe_path", "Path escaped root");
       const stat = await handle.stat();
       const ok =
@@ -106,57 +129,95 @@ export class Files {
           : kind === "file"
             ? stat.isFile()
             : stat.isDirectory() || stat.isFile();
+      if (kind === "file" && root.overflow && !stat.size)
+        throw new HttpError(404, "not_found", "Empty recording");
       if (!ok) throw new HttpError(404, "not_found", "Entry not found");
       return handle;
     } catch (error) {
       await handle?.close();
       const code = (error as NodeJS.ErrnoException).code;
-      if (code === "ENOENT" || code === "ENOTDIR")
+      if (missing(error))
         throw new HttpError(404, "not_found", "Entry not found");
       if (code === "EACCES" || code === "EPERM" || code === "ELOOP")
         throw new HttpError(403, "forbidden", "Access refused");
       throw error;
     }
   }
+  // null means the inventory failed. Local discoveries still count, but
+  // absence from this partial view must never retire a published file.
+  private async snapshot(rootId: string) {
+    const overflow = this.config.roots.find((r) => r.id === rootId)?.overflow;
+    if (!overflow) return undefined;
+    try {
+      return await inventory(overflow.inventoryFile);
+    } catch {
+      this.log.warn({ rootId }, "Overflow inventory unavailable");
+      return null;
+    }
+  }
+  private async current(
+    rootId: string,
+    snapshot: Inventory | null | undefined,
+  ) {
+    if (!snapshot) return snapshot !== null;
+    try {
+      return await snapshot.current();
+    } catch {
+      this.log.warn({ rootId }, "Could not recheck overflow inventory");
+      return false;
+    }
+  }
   async list(rootId: string, relative: string) {
+    return this.listFolder(rootId, relative, await this.snapshot(rootId));
+  }
+  private async listFolder(
+    rootId: string,
+    relative: string,
+    snapshot: Inventory | null | undefined,
+  ) {
     const folder = path.posix
       .normalize(relative)
       .replace(/\/$/, "")
       .replace(/^\.$/, "");
-    let dir: FileHandle;
+    const remote = snapshot?.tree.get(folder);
+    let dir: FileHandle | undefined;
     try {
       // safeOpen sees the raw path so ".." is refused before any normalisation.
       dir = await this.safeOpen(rootId, relative, "folder");
     } catch (error) {
-      if (
-        error instanceof HttpError &&
-        error.statusCode === 404 &&
-        (await this.available(rootId))
-      )
-        transaction(this.db, () =>
-          this.publishMissing(rootId, folder, new Set(), new Set()),
-        );
-      throw error;
+      if (!(error instanceof HttpError && error.statusCode === 404))
+        throw error;
+      if (!remote) {
+        if (
+          (await this.available(rootId)) &&
+          (await this.current(rootId, snapshot))
+        )
+          transaction(this.db, () =>
+            this.publishMissing(rootId, folder, new Set(), new Set()),
+          );
+        throw error;
+      }
     }
     const { kind } = this.config.roots.find((r) => r.id === rootId)!;
     const entries: Entry[] = [];
-    const files: { name: string; path: string; size: number; mtime: string }[] =
-      [];
+    const files: Recording[] = [];
     // Files that could not be checked: neither listed nor known to be gone.
     const unknown = new Set<string>();
-    let available = true;
+    let nonempty: boolean;
     try {
-      const listing = await readdir(`/proc/self/fd/${dir.fd}`, {
-        encoding: "buffer",
-        withFileTypes: true,
-      });
-      if (!listing.length) available = await this.available(rootId);
+      const listing = dir
+        ? await readdir(`/proc/self/fd/${dir.fd}`, {
+            encoding: "buffer",
+            withFileTypes: true,
+          })
+        : [];
+      nonempty = listing.length > 0;
       for (const dirent of listing) {
         const raw = dirent.name;
         const name = raw.toString("utf8");
         // Names that are not valid UTF-8 cannot be sent to or requested by clients.
         if (!Buffer.from(name, "utf8").equals(raw)) {
-          this.log.warn({ rootId, folder }, "Skipping a non-UTF-8 file name");
+          this.log.warn({ rootId }, "Skipping a non-UTF-8 file name");
           continue;
         }
         if (name.startsWith(".")) continue;
@@ -180,15 +241,25 @@ export class Files {
           if (!(error instanceof HttpError && error.statusCode === 404))
             unknown.add(rel);
           // One unreadable, vanished or escaping entry must not break the folder.
-          this.log.warn({ err: error, rootId, path: rel }, "Skipping entry");
+          this.log.warn({ rootId }, "Skipping entry");
         } finally {
           await handle?.close();
         }
       }
     } finally {
-      await dir.close();
+      await dir?.close();
     }
-    if (!available) return { path: folder, entries };
+    const local = new Set([...entries, ...files].map((entry) => entry.name));
+    for (const [name, entry] of remote ?? []) {
+      if (local.has(name)) continue;
+      if (entry === "folder") entries.push({ name, type: "folder" });
+      else files.push(entry);
+    }
+    // The local root can disappear while checking the listed entries.
+    const available =
+      ((snapshot === undefined && nonempty) ||
+        (await this.available(rootId))) &&
+      (await this.current(rootId, snapshot));
     // Synchronous from here: one transaction, and only new or changed rows are written.
     transaction(this.db, () => {
       const changed = new Set<string>();
@@ -208,7 +279,7 @@ export class Files {
         // An unread `.mkv` in a stream library is most likely an archive.
         const likely = cached || !/\.mkv$/i.test(file.name);
         const copy =
-          this.offersCopies && likely
+          this.offersCopies && likely && local.has(file.name)
             ? smallerCopyBytes(kind, file.size, cached)
             : null;
         entries.push({
@@ -221,12 +292,14 @@ export class Files {
           ...(copy !== null && { smallerCopyBytes: copy }),
         });
       }
-      this.publishMissing(
-        rootId,
-        folder,
-        new Set([...unknown, ...files.map((f) => f.path)]),
-        changed,
-      );
+      if (available)
+        this.publishMissing(
+          rootId,
+          folder,
+          new Set([...unknown, ...files.map((f) => f.path)]),
+          changed,
+        );
+      else for (const id of changed) this.items.publish(id);
     });
     entries.sort(
       (a, b) =>
@@ -260,7 +333,12 @@ export class Files {
   private async available(rootId: string): Promise<boolean> {
     const root = this.config.roots.find((r) => r.id === rootId);
     if (!root) return false;
-    if ((await readdir(root.path)).length) return true;
+    try {
+      if ((await readdir(root.path)).length) return true;
+    } catch (error) {
+      if (root.overflow && missing(error)) return false;
+      throw error;
+    }
     this.log.warn({ rootId }, "Library folder is empty; is its disk mounted?");
     return false;
   }
@@ -286,6 +364,9 @@ export class Files {
    * notice that an archive replaced a recording until someone opens the folder.
    */
   async refresh(itemIds: Iterable<string>) {
+    const snapshots = new Map<string, Inventory | null | undefined>();
+    for (const root of this.config.roots)
+      if (root.overflow) snapshots.set(root.id, await this.snapshot(root.id));
     const stale = new Map<string, { rootId: string; folder: string }>();
     await Promise.all(
       [...new Set(itemIds)].map((id) =>
@@ -304,27 +385,30 @@ export class Files {
               return;
             }
             for (const candidate of this.items.possiblePaths(item))
-              if ((await this.check(rootId, candidate)) === "present") {
+              if (
+                snapshots
+                  .get(rootId)
+                  ?.tree.get(folder)
+                  ?.has(path.basename(candidate)) ||
+                (await this.check(rootId, candidate)) === "present"
+              ) {
                 stale.set(key, { rootId, folder });
                 return;
               }
-          } catch (err) {
-            this.log.warn({ err, itemId: id }, "Could not check a file");
+          } catch {
+            this.log.warn({ itemId: id }, "Could not check a file");
           }
         }),
       ),
     );
-    const available = new Map<string, boolean>();
+
     for (const { rootId, folder } of stale.values())
       try {
-        if (!available.has(rootId))
-          available.set(rootId, await this.available(rootId));
-        if (!available.get(rootId)) continue;
-        await this.list(rootId, folder);
+        await this.listFolder(rootId, folder, snapshots.get(rootId));
       } catch (err) {
         // A folder that is gone is an answer, and list() has recorded it.
         if (!(err instanceof HttpError))
-          this.log.warn({ err, rootId }, "Could not read a folder again");
+          this.log.warn({ rootId }, "Could not read a folder again");
       }
   }
   /** The kind of library that a known file is in. */
@@ -332,9 +416,97 @@ export class Files {
     const row = this.find.get(id) as FileRow | undefined;
     return this.config.roots.find((r) => r.id === row?.root_id)?.kind;
   }
-  async get(id: string) {
+  private async resolve(id: string, localOnly = false) {
     const row = this.find.get(id) as FileRow | undefined;
     if (!row) throw new HttpError(404, "not_found", "File not found");
-    return { row, handle: await this.safeOpen(row.root_id, row.path, "file") };
+    const overflow = this.config.roots.find(
+      (r) => r.id === row.root_id,
+    )?.overflow;
+    try {
+      const handle = await this.safeOpen(row.root_id, row.path, "file");
+      return { row, handle, remote: false as const };
+    } catch (error) {
+      if (
+        localOnly ||
+        !overflow ||
+        !(error instanceof HttpError && error.statusCode === 404)
+      )
+        throw error;
+      const snapshot = await this.snapshot(row.root_id);
+      if (!snapshot) throw unavailable();
+      const folder = path.dirname(row.path);
+      const entry = snapshot.tree
+        .get(folder === "." ? "" : folder)
+        ?.get(path.basename(row.path));
+      if (!entry || entry === "folder" || entry.path !== row.path) throw error;
+      return { row, entry, mount: overflow.mountPath, remote: true as const };
+    }
+  }
+  async cachedOverflow(id: string) {
+    const row = this.find.get(id) as FileRow | undefined;
+    if (
+      !row?.probe ||
+      !this.config.roots.find((r) => r.id === row.root_id)?.overflow
+    )
+      return;
+    const current = await this.source(id);
+    if (current.remote && current.metadata)
+      return { row, remote: true as const, metadata: current.metadata };
+  }
+  // Cached derivatives remain useful even while the mount is offline.
+  async source(id: string) {
+    const file = await this.resolve(id);
+    if (file.remote) {
+      const { row, entry } = file;
+      const cached =
+        row.probe && row.size === entry.size && row.mtime === entry.mtime
+          ? metadataSchema.parse(JSON.parse(row.probe))
+          : null;
+      return {
+        remote: true as const,
+        metadata: cached,
+        name: path.basename(row.path),
+        source: `${entry.size}:${entry.mtime}`,
+        changedAt: Number(BigInt(entry.mtime) / 1_000_000n),
+      };
+    }
+    const { size, mtimeNs } = await file.handle
+      .stat({ bigint: true })
+      .finally(() => file.handle.close());
+    return {
+      remote: false as const,
+      source: `${size}:${mtimeNs}`,
+      changedAt: Number(mtimeNs / 1_000_000n),
+    };
+  }
+  async get(id: string, localOnly = false) {
+    const file = await this.resolve(id, localOnly);
+    if (!file.remote)
+      return { ...file, stat: () => file.handle.stat({ bigint: true }) };
+    const { row, entry, mount } = file;
+    const handle = await this.safeOpen(
+      row.root_id,
+      row.path,
+      "file",
+      mount,
+    ).catch(() => {
+      throw unavailable();
+    });
+    // Mounts can round timestamps. Cache against the verified source, while
+    // each stat still checks the size of the actual descriptor.
+    const stat = async () => {
+      const current = await handle.stat({ bigint: true }).catch(() => {
+        throw unavailable();
+      });
+      if (current.size !== BigInt(entry.size)) throw unavailable();
+      return { size: current.size, mtimeNs: BigInt(entry.mtime) };
+    };
+    try {
+      await stat();
+      return { row, handle, remote: true as const, stat };
+    } catch (error) {
+      await handle.close();
+      throw error;
+    }
   }
 }

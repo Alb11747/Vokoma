@@ -81,6 +81,16 @@ and at most three probes run at once. Probe failures return a sanitized 422; API
 responses never reveal paths. Unexpected failures return 500 `internal_error` and
 are logged in full in the server log.
 
+### Verified overflow for stream roots
+
+A stream root can set `overflow` to an object with two absolute paths, `mountPath` (a separate read-only tree) and `inventoryFile` (a local file outside the library). Keep the data directory separate from both. Mount the directory containing the inventory so atomic replacements become visible. Only the verifier should have write access. Publish the inventory before moving a verified recording off local storage.
+
+The verifier atomically replaces a UTF-8 JSON document with `version` equal to 1 and a `recordings` array. Each recording has nonempty provenance strings `original_path` and `drive_path`, a slash-separated `relative_path` identical under both roots, a positive integer `size_bytes`, a 64-digit hexadecimal `sha256` and the original nanosecond modification time `mtime_ns` as a decimal string. Only `relative_path` locates a file. Duplicate paths, hidden or traversal components, backslashes, unsupported extensions, conflicting ancestors or invalid fields invalidate the whole inventory. The verifier checks the digest before publication. The server checks the exact opened descriptor path, regular file type and size on access. It trusts the verifier and read-only storage for same-size content integrity.
+
+Listing and sync read the inventory without visiting the mount. Local files take precedence. An unreadable inventory preserves known rows while local changes still publish. A missing or wrong-sized mounted recording returns 503 on the usual authenticated content endpoint. Retries pick up recovery automatically. HTTP validators describe the physical file so a resume can restart after a move.
+
+The logical path preserves IDs, progress and chat. The original size and timestamp identify cached metadata, previews, copies and chat even when the mount rounds timestamps. No new preview, loudness or smaller-copy pass runs against overflow. A request for uncached metadata or chat may still probe the file. For transport streams, preparing chat without a matching clock samples ID3 windows across the recording, which can cost many remote seeks.
+
 Build from the repository root with
 `docker build -f server/Dockerfile -t vokoma:local .`.
 The runtime image includes Jellyfin's ffmpeg and ffprobe with Intel's driver, pinned
