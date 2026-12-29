@@ -46,12 +46,15 @@ class SyncedWebWatch extends WebWatch {
   Future<void>? _closing;
   bool _closed = false;
   bool _storageFailed = false;
+  bool _flushFailed = false;
   WatchRecorder? _recorder;
 
   void _storageError(Object error) {
     debugPrint('Browser watch storage failed: ${error.runtimeType}');
     _storageFailed = true;
-    warning.value = 'Watch history may not be saved on this device.';
+    warning.value = _flushFailed
+        ? 'Watch history stopped saving. Retry to reopen the last saved copy.'
+        : 'Watch history may not be saved on this device.';
   }
 
   void _status() {
@@ -61,7 +64,18 @@ class SyncedWebWatch extends WebWatch {
 
   // SQLite writes are synchronous. IndexedDB persists them asynchronously.
   // Queue a fresh flush even when another transaction is in flight.
-  Future<void> _persist() => _pending = _pending.then((_) => _flush()).catchError(_storageError);
+  Future<void> _persist() => _pending = _pending.then((_) async {
+    // Check inside the queue: writes, hide and close may already be waiting.
+    if (_flushFailed) return;
+    try {
+      await _flush();
+    } catch (error) {
+      _flushFailed = true;
+      _storageError(error);
+      // IndexedDB discarded a batch. Only a fresh open can safely resume.
+      unawaited(close());
+    }
+  });
 
   void _changed() {
     if (!_closed) unawaited(_persist());
@@ -109,7 +123,7 @@ class SyncedWebWatch extends WebWatch {
         onError: _storageError,
         // Failure resets the element before the screen hears about it.
         // An intentional seek to zero while paused must still be saved.
-        canRecord: () => engine.state != EngineState.idle && engine.failure == null,
+        canRecord: () => !_flushFailed && engine.state != EngineState.idle && engine.failure == null,
       );
       recorder.start();
       return () {
