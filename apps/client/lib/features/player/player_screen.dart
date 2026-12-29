@@ -13,6 +13,9 @@ import '../../platform/player_host.dart';
 import '../../platform/window.dart';
 import '../../sync/sync_client.dart';
 import '../../sync/watch_state.dart';
+import '../downloads/downloads.dart';
+import '../downloads/scope_consent.dart';
+import 'auto_speed.dart';
 import 'bookmarks.dart';
 import 'broadcast.dart';
 import 'broadcast_session.dart';
@@ -57,6 +60,8 @@ class PlayerScreen extends StatefulWidget {
     this.savedPreviews,
     this.previewFile,
     this.onDownloads,
+    this.downloads,
+    this.listing,
   });
 
   @visibleForTesting
@@ -72,6 +77,12 @@ class PlayerScreen extends StatefulWidget {
 
   /// Shows the downloads, after the player has closed.
   final VoidCallback? onDownloads;
+
+  /// Offers to download the next videos; null where that is not offered.
+  final Downloads? downloads;
+
+  /// The folder listing that the video was opened from, if any.
+  final List<Json>? listing;
   final Api api;
   final FileEntry file;
   final VoidCallback releasePlayback;
@@ -115,6 +126,8 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
       null => null,
     },
     onTracksChosen: _saveTracks,
+    maxSpeed: widget.settings.maxSpeed,
+    auto: widget.place?.kind == 'stream' ? AutoSpeed(enabled: widget.settings.autoSpeed) : null,
   );
   late final _recorder = WatchRecorder(
     _controller,
@@ -173,6 +186,10 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
   /// Whether playback was wanted before the engine reported the end.
   bool _wasPlaying = false;
 
+  /// Set when a held back video goes on by itself, until the user pauses it.
+  /// What plays then was not started on purpose.
+  bool _recovering = false;
+
   final _watch = ConnectionWatch();
   Timer? _watchTimer;
 
@@ -193,6 +210,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    widget.settings.addListener(_onSettings);
     _latestPositionAt = _latestStoredAt;
     _subscriptions.add(widget.sync.positions.listen(_onPosition));
     _controller.seekTarget.addListener(_dismissContinue);
@@ -208,6 +226,9 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
         final part = _controller.activePart;
         final nearEnd = part != null && _engine.position.inMilliseconds >= part.durationMs - 500;
         if (playing || (!nearEnd && _engine.state != EngineState.ended)) _wasPlaying = playing;
+        if (!playing && _recovering && _blocked == null && _pending == null && !_controller.scrubbing) {
+          setState(() => _recovering = false);
+        }
       }),
     );
     _subscriptions.add(
@@ -227,8 +248,11 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     if (AppWindow.supported) _subscriptions.add(AppWindow.pipExits.listen(_onPipExited));
     _previews.addListener(_onPreviews);
     _controller.loudness = _previews.loudness;
+    _updateSpeedSignals();
     unawaited(_start());
   }
+
+  void _onSettings() => _controller.maxSpeed = widget.settings.maxSpeed;
 
   int _latestPositionAt = -1;
   Duration? _continueAt;
@@ -277,12 +301,23 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     if (_continueAt != null) setState(() => _continueAt = null);
   }
 
+  /// From the chat itself, which can be ready long after the previews.
+  List<SpeedWindow>? _chatSpikes;
+
+  /// A broadcast has to forget [_chatSpikes] and call this when [_previews]
+  /// becomes that of another part, before `PlayerController.opened`.
+  void _updateSpeedSignals() => _controller.setSpeedSignals(
+    silenceByTrack: _previews.silenceByTrack,
+    chatSpikes: _chatSpikes ?? _previews.chatSpikes,
+  );
+
   bool _heard = false;
 
   /// The loudness can arrive minutes after a video was opened for the first
   /// time. Once anything was played, it is not even kept: choosing another
   /// track or opening the file again after a lost connection would apply it.
   void _onPreviews() {
+    _updateSpeedSignals();
     if (_heard || _controller.loudness != null || _previews.loudness == null) return;
     _controller.loudness = _previews.loudness;
     final audio = selected(_engine.tracks, TrackKind.audio)?.id;
@@ -460,7 +495,9 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
         _place = source.place;
         _local = source.local;
         _gate.streaming = _local == null;
+        _chatSpikes = null;
         _previews = _makePreviews(source.previews, source.image)..addListener(_onPreviews);
+        _updateSpeedSignals();
         _controller.loudness = _previews.loudness;
       });
       if (!_gate.allowed || _broken) {
@@ -570,6 +607,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
       }
       final positionFromSync = _deferredPosition;
       _deferredPosition = null;
+      if ((!resume || !_visible) && _recovering) setState(() => _recovering = false);
       if (resume && _visible) {
         await _engine.play();
       } else if (positionFromSync != null) {
@@ -638,7 +676,10 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
   void _unblock({bool play = true}) {
     if (_blocked == null || !_gate.allowed) return;
     _cancelProbe();
-    setState(() => _blocked = null);
+    setState(() {
+      _blocked = null;
+      _recovering = true;
+    });
     _watch.reset();
     if (_controller.switching) {
       _controller.retrySwitch(play: play);
@@ -720,6 +761,33 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     }
   }
 
+  /// Whether the next downloads may be looked up and offered now. Also with a
+  /// saved copy that uses the network, so the gate decides.
+  bool _mayOffer() =>
+      !_controller.switching &&
+      _opened &&
+      _blocked == null &&
+      _pending == null &&
+      !_recovering &&
+      !_offline &&
+      !_inPip &&
+      _continueAt == null &&
+      _gate.mayLoadExtras;
+
+  /// From a message, which can still be there when the player has closed. Then
+  /// there is no [widget] any more, and the routes on screen are not ours.
+  void _openDownloads(VoidCallback show) {
+    if (mounted) {
+      final route = ModalRoute.of(context);
+      if (route != null && route.isActive) {
+        Navigator.of(context)
+          ..popUntil((r) => r == route)
+          ..pop();
+      }
+    }
+    show();
+  }
+
   Future<void> _enterPip() async {
     if (!await _host!.enterPictureInPicture()) {
       _showError('Picture-in-picture is turned off for Vokoma in the Android settings.');
@@ -764,6 +832,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     }
     if (Platform.isAndroid) unawaited(SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge));
     if (_host case final host?) unawaited(host.stop());
+    widget.settings.removeListener(_onSettings);
     _previews.dispose();
     _recorder.dispose();
     _bookmarks.dispose();
@@ -778,7 +847,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
   KeyEventResult _onKey(FocusNode node, KeyEvent event) {
     // A dialog can already be open before focus moves to its text field.
     if (event is KeyUpEvent || ModalRoute.of(context)?.isCurrent == false) return KeyEventResult.ignored;
-    final action = actionForKeyboard(event.logicalKey, HardwareKeyboard.instance);
+    final action = actionForKeyboard(event.logicalKey, HardwareKeyboard.instance, steps: widget.settings.keySteps);
     if (action == null) return KeyEventResult.ignored;
     final isRepeat = event is KeyRepeatEvent;
     switch (action) {
@@ -870,6 +939,8 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
   @override
   Widget build(BuildContext context) {
     _updateBars(context);
+    final owner = _itemId;
+    final fileId = _file.fileId;
     final target = _continueAt;
     final offer = target == null || _inPip
         ? null
@@ -898,6 +969,11 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
               pip: _inPip,
               desktop: !PlayerHost.supported,
               overlay: offer,
+              onSpikes: (spikes) {
+                if (_controller.switching || fileId != _file.fileId) return;
+                _chatSpikes = spikes;
+                _updateSpeedSignals();
+              },
               video: (button, heatmap) => TouchPlayer(
                 chatButton: button,
                 heatmap: heatmap,
@@ -922,6 +998,22 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
                 previews: _previews,
                 // On a computer nothing else would tell that there are controls.
                 showControls: !widget.play || !PlayerHost.supported,
+                offer: switch (widget.downloads) {
+                  final downloads? when !_controller.switching => ScopeOffer(
+                    key: ValueKey(owner),
+                    api: widget.api,
+                    downloads: downloads,
+                    itemId: owner,
+                    controller: _controller,
+                    listing: widget.listing,
+                    eligible: () => owner == _itemId && _mayOffer(),
+                    onDownloads: switch (widget.onDownloads) {
+                      final show? => () => _openDownloads(show),
+                      null => null,
+                    },
+                  ),
+                  _ => null,
+                },
               ),
             ),
             if (_osd != null)

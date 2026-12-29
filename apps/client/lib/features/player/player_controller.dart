@@ -4,6 +4,7 @@ import 'dart:collection';
 import 'package:flutter/foundation.dart';
 
 import '../../engine/player_engine.dart';
+import 'auto_speed.dart';
 import 'broadcast.dart';
 import 'hotkeys.dart';
 import 'loudness.dart';
@@ -31,6 +32,8 @@ class PlayerController {
     this.engine, {
     TrackPreference? tracks,
     this.onTracksChosen,
+    this._maxSpeed = topSpeed,
+    this.auto,
     this.timeline,
     this.activePart,
     this.switchPart,
@@ -42,11 +45,14 @@ class PlayerController {
       if (switching) return;
       // A 0 can also be left from before the engine went to the start position.
       if (position > Duration.zero || _openedAt == Duration.zero) _openedAt = null;
+      _followAuto(position);
     });
   }
 
   static const minSpeed = 0.25;
-  static const maxSpeed = 4.0;
+
+  /// The highest [maxSpeed] there is, and the default.
+  static const topSpeed = 4.0;
 
   final PlayerEngine engine;
   final BroadcastTimeline? timeline;
@@ -119,11 +125,93 @@ class PlayerController {
 
   ({double speed, bool playing})? _held;
 
+  /// Whether a finger holds the video, which plays it even if it was paused.
+  bool get holding => _held != null;
+
   /// Whether to play on after scrubbing; null when not scrubbing.
   bool? _scrubResumes;
 
   /// The speed `/` returns to after switching to normal speed.
   double? previousSpeed;
+
+  /// No speed of the player is above this, whatever asks for it.
+  double get maxSpeed => _maxSpeed;
+  double _maxSpeed;
+  set maxSpeed(double speed) {
+    _maxSpeed = speed;
+    // [previousSpeed] and the speed after a hold are limited when they return.
+    if (this.speed > speed) unawaited(_applySpeed(speed));
+  }
+
+  /// Plays at the [speed] that the user chose, as far as it is allowed, and
+  /// returns the speed used. The choice ends auto speed.
+  Future<double> setSpeed(double speed) {
+    auto?.enabled = false;
+    return _applySpeed(speed);
+  }
+
+  /// The speed asked for last. The engine reports an older one until it has
+  /// carried out the command, so decisions must not use its value.
+  double get speed => _pendingSpeed ?? engine.speed;
+  double? _pendingSpeed;
+  int _speedChanges = 0;
+
+  /// Every change of the speed goes through here.
+  Future<double> _applySpeed(double speed) async {
+    final change = ++_speedChanges;
+    final allowed = _pendingSpeed = _clampSpeed(speed);
+    try {
+      await engine.setSpeed(allowed);
+    } finally {
+      // A newer change is still on its way.
+      if (change == _speedChanges) _pendingSpeed = null;
+    }
+    return allowed;
+  }
+
+  /// Decides the speed while the user has turned it on. Null where it is not
+  /// offered: only streams have it.
+  final AutoSpeed? auto;
+
+  /// Whether auto speed is turned on. It can still have nothing to go by; then
+  /// the speed stays as it is.
+  bool get autoSpeed => auto?.enabled ?? false;
+  set autoSpeed(bool on) => _changeAuto((auto) => auto.enabled = on);
+
+  /// Tells [auto] what is known about the open file, also when that is nothing
+  /// (any more). The times are those of the engine, so for a broadcast they
+  /// are inside the active part. When another part is opened, call this with
+  /// what is known of that part; [opened] then starts anew.
+  void setSpeedSignals({List<List<SpeedWindow>>? silenceByTrack, List<SpeedWindow>? chatSpikes}) {
+    // Told repeatedly. The same again must not slow down a silence.
+    if (auto case final auto?) {
+      final drove = auto.driving;
+      if (auto.use(silenceByTrack: silenceByTrack, chatSpikes: chatSpikes)) _restartAuto(drove);
+    }
+  }
+
+  void _changeAuto(void Function(AutoSpeed auto) change) {
+    if (auto case final auto?) {
+      final drove = auto.driving;
+      change(auto);
+      _restartAuto(drove);
+    }
+  }
+
+  /// Ends a speed that no longer fits the place, track or file. [drove] is
+  /// whether auto speed had set it; what the user chose stays.
+  void _restartAuto(bool drove) {
+    auto?.restart();
+    if (drove && _held == null && speed != 1) unawaited(_applySpeed(1));
+  }
+
+  /// Takes the engine's own position: the target of a seek, which the
+  /// controller's says at once, is not a place that plays yet.
+  void _followAuto(Duration position) {
+    if (_held != null || scrubbing || _seeking != null || _openedAt != null || _suspendedAt != null) return;
+    final wanted = auto?.speedAt(position, maxSpeed: maxSpeed);
+    if (wanted != null && wanted != speed) unawaited(_applySpeed(wanted));
+  }
 
   final _steps = Queue<bool>();
   Future<void>? _stepping;
@@ -163,20 +251,23 @@ class PlayerController {
         step(forward: forward, isRepeat: isRepeat);
         return null;
       case ChangeSpeed(:final delta):
-        final speed = clampSpeed(engine.speed + delta);
-        await engine.setSpeed(speed);
-        return speedLabel(speed);
+        final current = speed;
+        final next = current + delta;
+        // Large steps, and those after a stop at the limits, could skip it.
+        final passesNormal = current < 1 && next > 1 || current > 1 && next < 1;
+        return speedLabel(await setSpeed(passesNormal ? 1 : next));
       case ToggleNormalSpeed():
-        final current = engine.speed;
+        final current = speed;
+        final automatic = auto?.driving ?? false;
+        auto?.enabled = false;
         if (current != 1.0) {
-          previousSpeed = current;
-          await engine.setSpeed(1.0);
-          return speedLabel(1.0);
+          // Only a speed that the user chose is worth returning to.
+          if (!automatic) previousSpeed = current;
+          return speedLabel(await setSpeed(1));
         }
         final previous = previousSpeed;
         if (previous == null) return speedLabel(1.0);
-        await engine.setSpeed(previous);
-        return speedLabel(previous);
+        return speedLabel(await setSpeed(previous));
       case ToggleMute():
         final muted = !engine.muted;
         await engine.setMuted(muted);
@@ -236,6 +327,7 @@ class PlayerController {
   void opened(Duration start) {
     _suspendedAt = null;
     _openedAt = start;
+    _restartAuto(auto?.driving ?? false);
   }
 
   bool get scrubbing => _scrubResumes != null;
@@ -311,6 +403,7 @@ class PlayerController {
   void _queue(Duration target, SeekMode mode, {bool scrub = false}) {
     _nextSeek = (position: target, mode: mode, request: _switch, scrub: scrub);
     seekTarget.value = target;
+    _restartAuto(auto?.driving ?? false);
     _seeking ??= _drainSeeks();
   }
 
@@ -421,8 +514,9 @@ class PlayerController {
 
   void holdStart(double speed) {
     if (switching || _held != null || engine.state == EngineState.ended) return;
-    _held = (speed: engine.speed, playing: engine.playing);
-    unawaited(engine.setSpeed(speed));
+    // Auto speed goes on from normal speed after the hold.
+    _held = (speed: (auto?.driving ?? false) ? 1.0 : this.speed, playing: engine.playing);
+    unawaited(_applySpeed(speed));
     if (!engine.playing) unawaited(engine.play());
   }
 
@@ -430,7 +524,8 @@ class PlayerController {
     final held = _held;
     if (held == null) return;
     _held = null;
-    unawaited(engine.setSpeed(held.speed));
+    auto?.restart();
+    unawaited(_applySpeed(held.speed));
     if (!held.playing) unawaited(engine.pause());
   }
 
@@ -501,6 +596,7 @@ class PlayerController {
   /// both applies, so neither is heard with the gain of a quieter one.
   Future<void> selectAudio(String id) async {
     final index = engine.tracks.where((t) => t.kind == TrackKind.audio).toList().indexWhere((t) => t.id == id);
+    _changeAuto((auto) => auto.track = index);
     final known = loudness;
     final gain = gainFor(known != null && index >= 0 && index < known.length ? known[index] : null);
     if (gain < _gain) await _setGain(gain);
@@ -547,9 +643,10 @@ class PlayerController {
     await engine.selectTrack(TrackKind.subtitle, track?.id);
   }
 
-  /// Clamps to [minSpeed]–[maxSpeed] and rounds to 0.05 so repeated ±0.1
-  /// steps do not drift (0.1 is not exact in binary).
-  static double clampSpeed(double speed) {
+  /// Clamps to [minSpeed]–[maxSpeed] and rounds to 0.05 so repeated steps do
+  /// not drift (0.1 is not exact in binary). Every step and speed that the
+  /// settings and the menu offer must therefore be a multiple of 0.05.
+  double _clampSpeed(double speed) {
     final rounded = (speed * 20).round() / 20;
     return rounded.clamp(minSpeed, maxSpeed);
   }

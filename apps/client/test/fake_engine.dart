@@ -19,6 +19,9 @@ class FakeEngine implements PlayerEngine {
 
   @override
   double speed = 1.0;
+  final speeds = StreamController<double>.broadcast(sync: true);
+  @override
+  Stream<double> get speedStream => speeds.stream;
   @override
   bool muted = false;
   final mutes = StreamController<bool>.broadcast(sync: true);
@@ -57,10 +60,15 @@ class FakeEngine implements PlayerEngine {
     return c.future;
   }
 
+  /// An earlier command that [setSpeed] waits for.
+  Future<void>? speedAfter;
+
   @override
   Future<void> setSpeed(double value) async {
     calls.add('speed $value');
+    if (speedAfter case final earlier?) await earlier;
     speed = value;
+    speeds.add(value);
   }
 
   @override

@@ -11,6 +11,7 @@ import 'package:vokoma/features/browser/browser_screen.dart';
 import 'package:vokoma/api/token_store.dart';
 import 'package:vokoma/features/downloads/downloads.dart';
 import 'package:vokoma/sync/sync_client.dart';
+import 'package:vokoma/sync/watch_state.dart';
 import 'package:vokoma/sync/watch_store.dart';
 import 'package:vokoma/updates/update_service.dart';
 
@@ -26,6 +27,148 @@ void main() {
     expect(nextFiles(folder, '1', 2, {'2', '10'}), isEmpty);
     expect(nextFiles(folder, 'gone', 2, {}), isEmpty);
     expect(nextFiles(folder, '12', 2, {}), isEmpty);
+  });
+
+  Json episode(String id, num? number, {int? season, String? key = 'show', String? special}) => {
+    'id': id,
+    'itemId': 'item-$id',
+    'series': SeriesInfo(title: 'Same title', key: key, season: season, episode: number, special: special).toJson(),
+  };
+
+  test('only later regular episodes of the anchored series qualify, even across seasons', () {
+    final folder = [
+      episode('next season', 1, season: 2),
+      episode('ten', 10),
+      episode('two', 2),
+      episode('another edit', 2, season: 1),
+      episode('one', 1),
+      episode('recap', 2.5),
+      episode('bonus', 3, special: 'ova'),
+      episode('special', 4, season: 0),
+      episode('movie', null),
+      episode('unknown', 5, key: null),
+      episode('different', 6, key: 'other'),
+      <String, dynamic>{'id': 'unparsed'},
+    ];
+    expect(nextFiles(folder, 'two', 5, {}), [folder[5], folder[1], folder[0]]);
+    for (final anchor in [null, 'gone', 'next season', 'bonus', 'special', 'movie', 'unknown', 'unparsed']) {
+      expect(nextFiles(folder, anchor, 3, {}), isEmpty, reason: 'anchor $anchor');
+    }
+    expect(nextFiles([...folder, episode('two', 3)], 'two', 3, {}), isEmpty);
+    expect(nextFiles([folder[2], folder[10]], null, 3, {}), isEmpty);
+  });
+
+  test('watched variants free slots, downloaded variants occupy them and server order breaks ties', () {
+    final folder = [
+      episode('end', 4),
+      episode('first', 1),
+      episode('second', 2),
+      episode('alternate', 2),
+      episode('third', 3),
+    ];
+    expect(nextFiles(folder, null, 3, {}), [folder[1], folder[2], folder[4]]);
+    expect(nextFiles(folder, 'first', 2, {'item-alternate'}), [folder[4]]);
+    expect(nextFiles(folder, 'first', 2, {'third'}, watched: {'item-alternate'}), [folder[0]]);
+  });
+
+  test('streams and legacy files keep natural order and skip watched items before counting', () {
+    for (final kind in ['stream', 'anime']) {
+      final folder = <Json>[
+        for (final id in ['1', '2', '10', '11', '12']) {'id': id, 'kind': kind, 'itemId': 'item-$id'},
+      ];
+      expect(nextFiles(folder, '1', 2, {'item-11'}, watched: {'2'}), [folder[2]]);
+    }
+  });
+
+  testWidgets('only opted-in folders prefetch and pending marks and resets change the window', (tester) async {
+    const place = MediaPlace('root', 'folder', kind: 'anime');
+    final key = folderKey(place);
+    final store = WatchStore.inMemory();
+    final downloads = Downloads(Uri.https('media.example'), store);
+    addTearDown(downloads.dispose);
+    final files = [episode('one', 1), episode('two', 2), episode('three', 3)];
+    store.remember('item-two', const FileEntry('Two', fileId: 'two', sizeBytes: 1, itemId: 'item-two'), place);
+    store.mark('item-two', watched: true);
+    final queued = <String>[];
+    final messenger = tester.binding.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(SecureTokenStore.channel, (call) async {
+      expect(call.method, 'enqueue');
+      final args = jsonDecode(call.arguments as String) as Json;
+      queued.add((args['files'] as List).single['id'] as String);
+      return jsonEncode(downloads.state);
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(SecureTokenStore.channel, null));
+    await downloads.prefetch(key, after: 'one', listing: files);
+    expect(queued, isEmpty);
+    downloads.state = {
+      'folders': {key: files},
+      'count': 1,
+      'skipped': 0,
+    };
+    await downloads.prefetch(key, after: 'one');
+    store.mark('item-two', watched: false);
+    await downloads.prefetch(key, after: 'one');
+    expect(queued, ['three', 'two']);
+  });
+
+  testWidgets('replaced variants count by episode only in the opted-in folder', (tester) async {
+    const place = MediaPlace('root', 'folder', kind: 'anime');
+    const old = FileEntry(
+      'Sky - 02.mkv',
+      fileId: 'old',
+      itemId: 'old-item',
+      sizeBytes: 10,
+      series: SeriesInfo(title: 'Sky', key: 'show', season: 1, episode: 2),
+    );
+    final key = folderKey(place);
+    final store = WatchStore.inMemory();
+    final downloads = Downloads(Uri.https('media.example'), store);
+    addTearDown(downloads.dispose);
+    final files = [episode('one', 1), episode('two-v2', 2), episode('three', 3), episode('four', 4)];
+    final saved = {...describeFile(old, place), 'status': 'completed'};
+    downloads.state = {
+      'folders': {key: files},
+      'items': [saved],
+      'count': 2,
+      'skipped': 0,
+    };
+    final queued = <List<String>>[];
+    final messenger = tester.binding.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(SecureTokenStore.channel, (call) async {
+      final args = jsonDecode(call.arguments as String) as Json;
+      queued.add([for (final row in args['files'] as List) row['id'] as String]);
+      return jsonEncode(downloads.state);
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(SecureTokenStore.channel, null));
+
+    await downloads.prefetch(key, after: 'one');
+    expect(queued.single, ['three']);
+    downloads.state['items'] = [
+      {...saved, 'folder': 'elsewhere'},
+      {...saved, 'rootId': 'other'},
+      episode('different', 2, key: 'other')..addAll({'rootId': 'root', 'folder': 'folder'}),
+      episode('later', 2, season: 2)..addAll({'rootId': 'root', 'folder': 'folder'}),
+    ];
+    await downloads.prefetch(key, after: 'one');
+    expect(queued.last, ['two-v2', 'three']);
+
+    // Older downloads can have only a file id and a previously learned listing.
+    store.learn(place, [old], wanted: {'old'});
+    downloads.state['items'] = [
+      {'id': 'old', 'status': 'completed'},
+    ];
+    await downloads.prefetch(key, after: 'one');
+    expect(queued.last, ['three']);
+
+    downloads.state['items'] = [];
+    store.remember('old-item', old, place);
+    store.mark('old-item', watched: true);
+    await downloads.prefetch(key, after: 'one');
+    expect(queued.last, ['three', 'four']);
+    store.mark('old-item', watched: false);
+    await downloads.prefetch(key, after: 'one');
+    expect(queued.last, ['two-v2', 'three']);
+    expect(queued, hasLength(5));
   });
 
   test('completed exact downloads win, then completed item copies, then the exact queue row', () {

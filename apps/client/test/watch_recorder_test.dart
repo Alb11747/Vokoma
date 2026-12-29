@@ -172,6 +172,28 @@ void main() {
     });
   });
 
+  test('the recorder forwards the scrub target so the first second after landing counts', () {
+    withVideo((async, video) {
+      const target = Duration(seconds: 130);
+      video.engine.positions.add(video.engine.position);
+      video.controller
+        ..scrubStart()
+        ..scrubEnd(target);
+      video.engine.finishSeek();
+      async.flushMicrotasks();
+      video.engine.position = target;
+      video.engine.positions.add(target);
+      video.engine.play();
+      // A one-second step exceeds rounding slack and is inside the two-second
+      // seek window. Only a recognised landing lets elapsed playback explain it.
+      async.elapse(const Duration(seconds: 1));
+      video.engine.position += const Duration(seconds: 1);
+      video.engine.positions.add(video.engine.position);
+      video.recorder.save();
+      expect(video.item!.ranges, const [WatchRange(130000, 131000, RangeKind.played, 5)]);
+    });
+  });
+
   test('positions while the file is closed are not saved', () {
     withVideo((async, video) {
       video.play(seconds: 7);

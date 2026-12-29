@@ -112,7 +112,7 @@ class WatchRecorder {
   void _onSeek(Duration from, Duration to, {required bool scrubbing}) {
     if (!_recording) return;
     _touched = true;
-    scrubbing ? _tracker.scrub() : _tracker.jump(from, to, absolute: _controller.timeline != null);
+    scrubbing ? _tracker.scrub(to) : _tracker.jump(from, to, absolute: _controller.timeline != null);
     // While the finger moves nothing is saved: the user may still go back.
     if (!scrubbing) save(at: to);
     _saveSoon();

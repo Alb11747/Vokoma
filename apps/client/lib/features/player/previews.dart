@@ -5,6 +5,7 @@ import 'dart:ui' as ui;
 import 'package:flutter/foundation.dart';
 
 import '../../api/api.dart';
+import 'auto_speed.dart';
 import 'broadcast.dart';
 
 /// Preview images of a video, as the server describes them: JPEG sheets of
@@ -47,8 +48,9 @@ class PreviewImages {
 /// One picture for the seek bar. [image] is null while it is being loaded.
 typedef PreviewFrame = ({ui.Image? image, ui.Rect place});
 
-/// The preview images and the loudness of the open file: from [saved], the
-/// answer that a download was stored with, or else from the server.
+/// The preview images, the loudness and the signals for auto speed of the open
+/// file: from [saved], the answer that a download was stored with, or else
+/// from the server.
 ///
 /// Nothing here may disturb playback. Whatever goes wrong, the seek bar just
 /// has no images.
@@ -82,6 +84,18 @@ class Previews extends ChangeNotifier {
 
   /// In LUFS for each audio track, in the order of the file. Null when unknown.
   List<double?>? get loudness => _loudness;
+
+  List<List<SpeedWindow>>? _silenceByTrack;
+
+  /// The silence of each audio track, in the order of [loudness]. Null when
+  /// unknown, also with an older server or download.
+  List<List<SpeedWindow>>? get silenceByTrack => _silenceByTrack;
+
+  List<SpeedWindow>? _chatSpikes;
+
+  /// Bursts of chat with some time before them. The server can know them
+  /// before the rest. Null when unknown.
+  List<SpeedWindow>? get chatSpikes => _chatSpikes;
 
   String? _id;
   PreviewImages? _images;
@@ -128,11 +142,15 @@ class Previews extends ChangeNotifier {
     _dropSheets();
     _id = json['previewId'] as String?;
     _loudness = (json['loudness'] as List?)?.map((e) => (e as num?)?.toDouble()).toList();
+    _silenceByTrack = (json['silenceByTrack'] as List?)?.map((e) => speedWindows(e)!).toList();
+    _useSpikes(json);
     _images = switch (json['images']) {
       final Map<String, dynamic> images => PreviewImages.fromJson(images),
       _ => null,
     };
   }
+
+  void _useSpikes(Map<String, dynamic> json) => _chatSpikes = speedWindows(json['chatSpikes']) ?? _chatSpikes;
 
   void _dropSheets() {
     for (final image in _sheets.values) {
@@ -156,7 +174,11 @@ class Previews extends ChangeNotifier {
         final json = await _request(_askTimeout, (abort) => _api.previews(_fileId, abort: abort));
         if (_disposed) return;
         final state = json['state'];
-        if (state == 'ready') _use(json);
+        if (state == 'ready') {
+          _use(json);
+        } else {
+          _useSpikes(json);
+        }
         _finished = state == 'ready' || state == 'failed';
         notifyListeners();
       } on ApiException catch (error) {

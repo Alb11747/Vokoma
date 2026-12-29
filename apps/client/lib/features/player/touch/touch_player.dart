@@ -41,6 +41,7 @@ class TouchPlayer extends StatefulWidget {
     this.onBookmarks,
     this.previews,
     this.showControls = false,
+    this.offer,
   });
 
   final PlayerController controller;
@@ -77,6 +78,10 @@ class TouchPlayer extends StatefulWidget {
 
   /// Start with the controls on screen, for a video that opens paused.
   final bool showControls;
+
+  /// A question at the top of the video. It is out of sight while controls or
+  /// labels need the room, which a video beside the chat has only once.
+  final Widget? offer;
 
   static const hideAfter = Duration(seconds: 4);
 
@@ -265,6 +270,7 @@ class _TouchPlayerState extends State<TouchPlayer> implements TouchActions {
     constraints: const BoxConstraints(maxWidth: 480),
     builder: (_) => PlayerMenu(
       controller: _controller,
+      speedStep: widget.settings.speedStep,
       crop: _crop,
       onCrop: (crop) => setState(() {
         _crop = crop;
@@ -282,6 +288,12 @@ class _TouchPlayerState extends State<TouchPlayer> implements TouchActions {
         unawaited(_controller.setNight(night));
         unawaited(widget.settings.setNightMode(night));
       },
+      onAutoSpeed: _controller.auto == null
+          ? null
+          : (on) {
+              _controller.autoSpeed = on;
+              unawaited(widget.settings.setAutoSpeed(on));
+            },
       pipOpacity: _desktop && widget.onPictureInPicture != null ? widget.settings.pipOpacity : null,
       onPipOpacity: (opacity) => unawaited(widget.settings.setPipOpacity(opacity)),
     ),
@@ -368,6 +380,12 @@ class _TouchPlayerState extends State<TouchPlayer> implements TouchActions {
                 ),
               ),
           ],
+          if (widget.offer case final offer?)
+            Visibility(
+              visible: !bare && !_controls && !_holding && _jump == null && (section == null || !_sectionIsNew),
+              maintainState: true,
+              child: offer,
+            ),
         ],
       );
       if (!_desktop) return layers;

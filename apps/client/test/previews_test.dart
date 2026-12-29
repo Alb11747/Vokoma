@@ -119,6 +119,35 @@ void main() {
 
   Duration at(int seconds) => Duration(seconds: seconds);
 
+  testWidgets('chat bursts count before the previews are ready, silence with them', (tester) async {
+    await make(tester);
+    final chat = [
+      {'startMs': 5000, 'endMs': 25000},
+    ];
+    answer = (_) => json({'previewId': 'p', 'state': 'queued', 'images': null, 'loudness': null, 'chatSpikes': chat});
+    final previews = Previews(api, 'f1', mayLoad: () => true);
+    addTearDown(previews.dispose);
+    await tester.runAsync(previews.ask);
+    expect(previews.chatSpikes, [(startMs: 5000, endMs: 25000)]);
+    expect(previews.silenceByTrack, isNull);
+    answer = (_) => json({
+      ...ready(),
+      'silenceByTrack': [
+        [
+          {'startMs': 1000, 'endMs': 9000},
+        ],
+        <Object>[],
+      ],
+    });
+    await tester.runAsync(previews.ask);
+    expect(previews.silenceByTrack, [
+      [(startMs: 1000, endMs: 9000)],
+      isEmpty,
+    ]);
+    expect(previews.chatSpikes, hasLength(1), reason: 'the later answer did not have them');
+    expect(requests, hasLength(2), reason: 'only the usual questions');
+  });
+
   testWidgets('finds the image of a time', (tester) async {
     await make(tester);
     final images = PreviewImages.fromJson((jsonDecode(jsonEncode(ready())) as Map<String, dynamic>)['images']);

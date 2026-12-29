@@ -168,6 +168,80 @@ void main() {
     expect(seen(), ['played 0-5000', 'played 11800-13000']);
   });
 
+  test('fast playback counts at once after a seek has landed', () {
+    void seek(int from, int to, {bool reported = true, int? lands}) {
+      tracker.jump(ms(from), ms(to));
+      if (reported) {
+        tracker.seeking = true;
+        clock += ms(200);
+        tracker.seeking = false;
+      }
+      play(lands ?? to, (lands ?? to) + 2100, speed: 1.75, every: 300);
+    }
+
+    play(0, 5000);
+    seek(5000, 105000);
+    seek(107100, 205000, lands: 203000);
+    seek(205100, 305000, reported: false);
+    expect(seen(), ['played 0-5000', 'played 105000-107100', 'played 203000-205100', 'played 305000-307100']);
+
+    tracker.scrub(ms(405000));
+    tracker.seeking = true;
+    clock += ms(200);
+    tracker.seeking = false;
+    play(405000, 407100, speed: 1.75, every: 300);
+    expect(seen(), ['played 405000-407100']);
+  });
+
+  test('an old position after a seek does not make the jump look played', () {
+    play(0, 5000);
+    tracker.jump(ms(5000), ms(9000));
+    tracker.seeking = true;
+    tracker.seeking = false;
+    tracker.position(ms(5040), playing: true, speed: 2);
+    // Long enough to explain the jump, if this had been the landing.
+    clock += ms(1800);
+    play(9000, 10000, speed: 2);
+    expect(seen(), ['played 0-5000', 'skimmed 5000-9000', 'played 9000-10000']);
+  });
+
+  test('an old position after a scrub does not make the scrubbed part look played', () {
+    play(0, 5000);
+    tracker.scrub(ms(7000));
+    tracker.seeking = true;
+    tracker.seeking = false;
+    tracker.position(ms(5040), playing: true, speed: 1);
+    clock += ms(1800);
+    play(7000, 8050, speed: 1.75, every: 300);
+    expect(seen(), ['played 0-5000', 'played 7000-8050']);
+  });
+
+  test('a new jump after a landing is not played either', () {
+    play(0, 5000);
+    tracker.jump(ms(5000), ms(105000));
+    tracker.seeking = true;
+    tracker.seeking = false;
+    play(105000, 106000);
+    clock += ms(1500);
+    tracker.jump(ms(106000), ms(107000));
+    play(107000, 108000);
+    expect(seen(), [
+      'played 0-5000', 'played 105000-106000', 'skimmed 106000-107000', 'played 107000-108000', //
+    ]);
+  });
+
+  test('a position that moves while paused after a landing is not played', () {
+    play(0, 5000);
+    tracker.playingChanged();
+    tracker.jump(ms(5000), ms(105000));
+    tracker.seeking = true;
+    tracker.seeking = false;
+    tracker.position(ms(105000), playing: false, speed: 1.75);
+    clock += ms(1000);
+    tracker.position(ms(106000), playing: false, speed: 1.75);
+    expect(seen(), ['played 0-5000']);
+  });
+
   test('frame steps count as shown', () {
     for (var p = 1000; p <= 1400; p += 40) {
       tracker.position(ms(p), playing: false, speed: 1);
