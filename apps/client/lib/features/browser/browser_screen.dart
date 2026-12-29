@@ -255,7 +255,8 @@ class _BrowserScreenState extends State<BrowserScreen> {
     final moved = _store.learn(
       MediaPlace(root.id, listing.path, kind: root.kind),
       listing.entries.whereType<FileEntry>(),
-      wanted: _downloads?.unidentified ?? const {},
+      // Existing copies can have an item id but predate series descriptors.
+      wanted: {for (final row in _downloads?.rows ?? const <Json>[]) row['id'] as String},
     );
     if (moved) unawaited(widget.sync.sync());
     return listing;
