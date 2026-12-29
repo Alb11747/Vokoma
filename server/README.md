@@ -71,7 +71,7 @@ changed rows in one transaction. Stable opaque file IDs persist in SQLite. Renam
 create new IDs. Entries whose name starts with a dot or is not valid UTF-8 are not
 listed; an entry that cannot be opened is skipped with a warning in the log.
 
-Anime, TV and movie listing files may include a best-effort `series` hint from their relative path. Its key groups titles within a root and release path across recognized season and special folders. Leading filename release tags distinguish editions in a shared folder. A tag repeated from the release folder keeps the same key. Use `fileId` and `itemId` for playback and saved state.
+Anime, TV and movie listing files may include a best-effort `series` hint from their relative path. Its key groups titles within a root and release path across recognized season and special folders. Bracketed release tags anywhere in the filename distinguish editions in a shared folder. A tag repeated from the release folder keeps the same key. Use `fileId` and `itemId` for playback and saved state.
 
 Symlinks are followed when the file they resolve to is inside the root; anything that
 resolves outside is refused (and omitted from listings). Containment is checked on

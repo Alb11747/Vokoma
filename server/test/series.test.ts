@@ -145,3 +145,17 @@ test("filename releases separate mixed editions without changing the title", () 
   );
   assert.equal(anime("Mixed/[1080p].mkv"), undefined);
 });
+
+test("release tags before and after episode markers survive metadata cleanup", () => {
+  const one = anime("Mixed/Sky [One] - 01.mkv")!;
+  assert.notEqual(one.key, anime("Mixed/Sky [Two] - 02.mkv")!.key);
+  assert.notEqual(one.key, anime("Mixed/Sky - 02 [Two].mkv")!.key);
+  for (const name of [
+    "[One] Sky [02v2] [BEEFC0DE]",
+    "Sky - 03 [One] [BD 1080p HEVC 10bit FLAC]",
+    "Sky [One] [S02E04] [WEB-DL] [1920x1080] [H.264] [Dual Audio]",
+    "Sky [OVA1] [One] [720p] [12345678]",
+  ]) {
+    assert.equal(anime(`Mixed/${name}.mkv`)!.key, one.key, name);
+  }
+});

@@ -1393,7 +1393,7 @@ test("bookmark file checks rotate past the first ten items", async () => {
 test("series choices validate indexed evidence independently and coexist with legacy folder writes", async () => {
   const device = await login();
   const stream = await addStream(device);
-  for (const name of ["[One] Sky - 01.ts", "[Two] Sky - 02.mkv"])
+  for (const name of ["Sky [One] - 01.ts", "Sky [Two] - 02.mkv"])
     await writeFile(path.join(anime, "Show", name), "fixture");
   const files = await device.list("anime", "Show");
   const one = files.find((entry) => entry.name.endsWith(".ts"))!;

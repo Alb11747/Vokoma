@@ -65,16 +65,31 @@ function titleBefore(name: string, index?: number) {
   return name.slice(0, index).replace(/[ –—-]+$/, "");
 }
 
-// Keep leading release tags separate from display cleanup. A repeated
-// parent tag identifies the same release as a bare episode in that folder.
+// Tags anywhere in the stem may identify an edition. Ignore a metadata
+// block only when all its tokens are technical, so "[One 1080p]" still
+// distinguishes a release from "[Two 1080p]".
+const technicalToken =
+  /^(?:\d{3,4}[pi]|\d{3,4}x\d{3,4}|[a-f\d]{8}|BD(?:Rip)?|Blu-?ray|WEB(?:-?(?:DL|Rip))?|DVD|(?:Dual|Multi)-Audio|[xh]\.?26[45]|HEVC|AV[1C]|Hi10P|(?:8|10|12)-?bit|HDR(?:10)?\+?|SDR|AAC|FLAC|Opus|DTS|AC3|EAC3|[257]\.1)$/i;
+
 function releaseTags(name: string) {
-  const prefix = name.match(/^(?:\s*\[[^\]]+\])+/)?.[0] ?? "";
-  return Array.from(prefix.matchAll(/\[([^\]]+)\]/g), (m) => m[1]!).filter(
-    (tag) =>
-      !/^(?:S\d{1,2}E\d+|E\d+|(?:OVA|ONA|SP|NCOP|NCED)\d*|\d{3,4}p|[a-f\d]{8})$/i.test(
-        tag,
-      ),
-  );
+  const tags: string[] = [];
+  for (const match of name.matchAll(/\[([^\]]+)\]/g)) {
+    const tag = match[1]!.trim();
+    if (
+      !tag ||
+      seasonOnly.test(tag) ||
+      numbered.exec(tag)?.[0] === tag ||
+      specialPattern.exec(tag)?.[0] === tag ||
+      /^\d{1,4}(?:\.\d+)?(?:v\d+)?$/i.test(tag) ||
+      tag
+        .replace(/\b(Dual|Multi) Audio\b/gi, "$1-Audio")
+        .split(/[\s_+,/]+/)
+        .every((part) => technicalToken.test(part))
+    )
+      continue;
+    tags.push(tag);
+  }
+  return tags;
 }
 
 export function parseSeries(
