@@ -154,7 +154,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
 
   static const _retryEvery = Duration(seconds: 5);
   Timer? _retryTimer;
-  bool _retrying = false;
+  Completer<void>? _probe;
 
   /// Where a stuck video was last opened again by itself. If it gets stuck at
   /// that place again, that does not help, and the user decides.
@@ -293,20 +293,21 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     final opening = _opening;
     bool mayReopen() =>
         mounted && opening == _opening && _blocked?.why == _Hold.lost && !_offline && _gate.allowed && _visible;
-    if (_retrying || !mayReopen()) return;
+    if (_probe != null || !mayReopen()) return;
     final position = _blocked!.position;
     final last = _reopenedAt;
     if (last != null && (position - last).abs() < const Duration(seconds: 10)) return;
-    _retrying = true;
+    final probe = _probe = Completer<void>();
     try {
-      await widget.api.readMetadata(widget.file.fileId).timeout(const Duration(seconds: 10));
-    } on ApiException catch (error) {
-      // Any other answer also shows that the server is there.
-      if (error.statusCode >= 500) return;
+      final ready = await widget.api
+          .contentAvailable(widget.file.fileId, probe.future)
+          .timeout(const Duration(seconds: 10));
+      if (!ready || probe.isCompleted) return;
     } catch (_) {
       return;
     } finally {
-      _retrying = false;
+      if (!probe.isCompleted) probe.complete();
+      _probe = null;
     }
     if (!mayReopen()) return;
     _reopenedAt = position;
@@ -424,10 +425,16 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     if (why == _Hold.lost) unawaited(_reopenWhenBack());
   }
 
+  void _cancelProbe() {
+    final probe = _probe;
+    if (probe != null && !probe.isCompleted) probe.complete();
+  }
+
   void _unblock({bool play = true}) {
     final from = _blocked;
     // The network can have changed since the button was shown.
     if (from == null || !_gate.allowed) return;
+    _cancelProbe();
     setState(() => _blocked = null);
     _watch.reset();
     unawaited(_open(from.position, play: from.play && play, audio: from.audio, subtitle: from.subtitle));
@@ -477,6 +484,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     _offline = unmetered == null;
     setState(() => _gate.network(unmetered)); // It decides which panel is shown.
     _previews.networkChanged();
+    if (_offline || !_gate.allowed) _cancelProbe();
     if (!_gate.allowed) {
       _block(_Hold.metered);
     } else if (back && _visible && _blocked?.why != _Hold.failed) {
@@ -523,6 +531,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     _osdTimer?.cancel();
     _watchTimer?.cancel();
     _retryTimer?.cancel();
+    _cancelProbe();
     for (final s in _subscriptions) {
       unawaited(s.cancel());
     }

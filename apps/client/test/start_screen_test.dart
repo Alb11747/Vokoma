@@ -41,6 +41,7 @@ void main() {
   /// The server's answers by path; a missing one is a lost connection.
   final answers = <String, FutureOr<Object?> Function()>{};
   final requested = <String>[];
+  final probes = <http.Request>[];
 
   setUp(() {
     SharedPreferences.setMockInitialValues({});
@@ -50,6 +51,7 @@ void main() {
     reportsStart = true;
     answers.clear();
     requested.clear();
+    probes.clear();
     engines.clear();
     store = WatchStore.inMemory();
     PlayerScreen.createEngine = () {
@@ -86,9 +88,11 @@ void main() {
           );
         }
         requested.add(path);
+        if (path.endsWith('/content')) probes.add(request);
         final answer = answers[path];
         if (answer == null) throw http.ClientException('offline');
         final body = await answer();
+        if (body is http.Response) return body;
         return body == null ? http.Response('', 404) : http.Response(jsonEncode(body), 200);
       }),
     );
@@ -718,7 +722,7 @@ void main() {
     });
 
     testWidgets('says that a file cannot be played, and does not try by itself', (tester) async {
-      answers['/api/files/f-i1'] = () => <String, Object?>{};
+      answers['/api/files/f-i1/content'] = () => http.Response('', 200);
       PlayerScreen.createEngine = () {
         final engine = FakeEngine()..opens = false;
         engines.add(engine);
@@ -769,8 +773,40 @@ void main() {
       await io(tester);
     });
 
+    for (final playing in [true, false]) {
+      testWidgets('waits for content after a far seek, playing: $playing', (tester) async {
+        answers['/api/files/f-i1'] = () => <String, Object?>{};
+        var status = 503;
+        answers['/api/files/f-i1/content'] = () => http.Response('', status);
+        final engine = await stream(tester);
+        if (!playing) await engine.pause();
+        for (var i = 0; i < 12; i++) {
+          phone(tester).onSeekRequested(forward: true);
+        }
+        engine.failures.add(engine.uri!);
+        await tester.pump();
+        await tester.pump(const Duration(seconds: 5));
+        expect(opened(), 1);
+        expect(probes.length, greaterThanOrEqualTo(2));
+        for (final request in probes) {
+          expect(request.method, 'HEAD');
+          expect(request.url, Uri.https('media.example', '/api/files/f-i1/content'));
+          expect(request.headers['Authorization'], 'Bearer a');
+        }
+        status = 200;
+        await tester.pump(const Duration(seconds: 5));
+        await io(tester);
+        expect(opened(), 2);
+        expect(engine.calls.lastWhere((c) => c.startsWith('open')), 'open Episode i1.mkv 420');
+        expect(engine.playing, playing);
+        engine.finishSeek();
+        await leave(tester);
+        await io(tester);
+      });
+    }
+
     testWidgets('and silent, is opened again once and not in a loop', (tester) async {
-      answers['/api/files/f-i1'] = () => <String, Object?>{};
+      answers['/api/files/f-i1/content'] = () => http.Response('', 200);
       await stream(tester);
       await tester.pump(const Duration(seconds: 1));
       for (var i = 0; i < 15; i++) {
