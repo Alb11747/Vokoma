@@ -559,8 +559,9 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     for (final s in _subscriptions) {
       unawaited(s.cancel());
     }
-    // Also when the window is still changing: the runner takes one after the other.
-    if (_windowMode != WindowMode.normal) {
+    // Also when the window is still changing: the runner takes one after the
+    // other, and the change back to normal can still fail.
+    if (AppWindow.supported && (_windowMode != WindowMode.normal || _fullscreen || _inPip)) {
       unawaited(
         AppWindow.setMode(WindowMode.normal)
             .catchError((Object error) => debugPrint('Could not restore the window: $error')),
@@ -612,7 +613,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
       await AppWindow.setMode(mode, opacity: widget.settings.pipOpacity);
     } catch (error) {
       debugPrint('Could not change the window: $error');
-      result = WindowMode.normal;
+      result = AppWindow.modeAfter(error);
     }
     // A newer change decides.
     if (!mounted || change != _windowChanges) return;
@@ -626,14 +627,16 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     _inPip = mode == WindowMode.pip;
   });
 
-  void _onPipExited(String? error) {
+  void _onPipExited(({bool left, String? error}) exit) {
     // Already asked for something else, whose answer is still to come.
     if (_windowMode != WindowMode.pip) return;
-    _windowChanges++;
-    _showWindowMode(WindowMode.normal);
-    if (error == null) return;
-    debugPrint('Picture-in-picture ended: $error');
-    _showError('Picture-in-picture had to be closed.');
+    if (exit.left) {
+      _windowChanges++;
+      _showWindowMode(WindowMode.normal);
+    }
+    if (exit.error == null) return;
+    debugPrint('Picture-in-picture: ${exit.error}');
+    _showError(exit.left ? 'Picture-in-picture had to be closed.' : 'The window could not be restored. Try again.');
   }
 
   /// Shows the position, plus [message] if given, for a moment.

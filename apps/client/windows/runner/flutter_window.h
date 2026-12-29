@@ -40,14 +40,17 @@ class FlutterWindow : public Win32Window {
 
   // Every change goes through the normal window, so there is only one state to
   // save and restore. Returns what failed, or an empty string. After a failure
-  // the window is normal, as far as Windows allows.
+  // |mode_| says what the window is: normal, or still the mode that could not be
+  // undone. Asking for another mode then tries again.
   std::string SetMode(WindowMode mode, double opacity);
   bool EnterFullscreen(HWND hwnd);
   bool EnterPip(HWND hwnd);
-  // Undoes everything the other modes change. Goes on after a failed step.
+  // Undoes everything the other modes change. Until all of it has worked, the
+  // mode, the saved window and the exit button stay, so it can be repeated.
   bool RestoreNormal(HWND hwnd);
 
-  // Leaves picture-in-picture without being asked by the player, and tells it.
+  // Leaves picture-in-picture without being asked by the player, and tells it
+  // whether that worked.
   void LeavePip(const std::string& error);
   // Stops the timer and removes the exit button and the subclass.
   void ReleasePip();
@@ -56,10 +59,12 @@ class FlutterWindow : public Win32Window {
   void PollPipModifier(HWND hwnd);
   LRESULT PipHitTest(HWND hwnd, LPARAM lparam);
   bool CreateExitButton(HWND hwnd);
-  void LayoutExitButton(HWND hwnd);
+  bool LayoutExitButton(HWND hwnd);
 
   WindowMode mode_ = WindowMode::kNormal;
   bool changing_mode_ = false;
+  // The window may be partly normal. It must not let clicks through again.
+  bool restore_failed_ = false;
 
   // The normal window, saved when leaving it.
   LONG_PTR saved_style_ = 0;

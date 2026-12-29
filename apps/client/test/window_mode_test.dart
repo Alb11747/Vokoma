@@ -80,10 +80,10 @@ void main() {
   }
 
   /// The runner left picture-in-picture by itself.
-  Future<void> exited(WidgetTester tester, [String? error]) async {
+  Future<void> exited(WidgetTester tester, [String? error, String method = 'pipExited']) async {
     await tester.binding.defaultBinaryMessenger.handlePlatformMessage(
       channel.name,
-      channel.codec.encodeMethodCall(MethodCall('pipExited', error)),
+      channel.codec.encodeMethodCall(MethodCall(method, error)),
       (_) {},
     );
     await tester.pump();
@@ -172,6 +172,43 @@ void main() {
     expect(controls, findsOneWidget);
     await close(tester);
     expect(modes(), ['pip', 'pip'], reason: 'the runner has already restored the window');
+  });
+
+  testWidgets('if the window cannot be restored, the player stays in the mode and tries again', (tester) async {
+    await show(tester);
+    await enterPip(tester);
+    await exited(tester, 'failed', 'pipExitFailed');
+    expect(find.text('The window could not be restored. Try again.'), findsOneWidget);
+    expect(controls, findsNothing);
+    // Fullscreen goes through the normal window, so it fails, too.
+    for (final next in [LogicalKeyboardKey.escape, LogicalKeyboardKey.keyF]) {
+      answer = Completer()..future.ignore();
+      await key(tester, next);
+      answer!.completeError(PlatformException(code: 'window_failed', details: 'pip'));
+      await tester.pump();
+      await tester.tapAt(const Offset(700, 300));
+      await tester.pump(const Duration(milliseconds: 400));
+      expect(controls, findsNothing, reason: 'still picture-in-picture');
+    }
+    answer = null;
+    await key(tester, LogicalKeyboardKey.escape);
+    expect(modes(), ['pip', 'normal', 'fullscreen', 'normal']);
+    await tester.tapAt(const Offset(700, 300));
+    await tester.pump(const Duration(milliseconds: 400));
+    expect(controls, findsOneWidget);
+    await close(tester);
+    expect(asked, hasLength(4));
+  });
+
+  testWidgets('closing the player before the window is back asks again', (tester) async {
+    await show(tester);
+    await enterPip(tester);
+    answer = Completer();
+    await key(tester, LogicalKeyboardKey.escape);
+    await close(tester);
+    expect(modes(), ['pip', 'normal', 'normal']);
+    answer!.complete();
+    await tester.pump();
   });
 
   testWidgets('of two quick changes the last one counts', (tester) async {

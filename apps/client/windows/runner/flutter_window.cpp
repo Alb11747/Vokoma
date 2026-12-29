@@ -126,7 +126,10 @@ bool FlutterWindow::OnCreate() {
           if (error.empty()) {
             result->Success();
           } else {
-            result->Error("window_failed", error);
+            const char* now = mode_ == WindowMode::kPip          ? "pip"
+                              : mode_ == WindowMode::kFullscreen ? "fullscreen"
+                                                                 : "normal";
+            result->Error("window_failed", error, flutter::EncodableValue(now));
           }
         } else {
           result->NotImplemented();
@@ -151,13 +154,13 @@ std::string FlutterWindow::SetMode(WindowMode mode, double opacity) {
   if (!hwnd) {
     return "The window is closed";
   }
-  if (mode == mode_) {
+  if (mode == mode_ && !restore_failed_) {
     return "";
   }
   changing_mode_ = true;
   std::string error;
   if (mode_ != WindowMode::kNormal && !RestoreNormal(hwnd)) {
-    error = "Could not restore the window";
+    error = "Could not restore the window (error " + std::to_string(GetLastError()) + ")";
   }
   if (error.empty() && mode != WindowMode::kNormal) {
     saved_style_ = GetWindowLongPtr(hwnd, GWL_STYLE);
@@ -175,6 +178,10 @@ std::string FlutterWindow::SetMode(WindowMode mode, double opacity) {
         error = "Could not change the window (error " + std::to_string(GetLastError()) + ")";
         if (!RestoreNormal(hwnd)) {
           error += ", nor restore it";
+          // It may have failed before there was a button to try again with.
+          if (mode == WindowMode::kPip && !IsWindowVisible(exit_window_)) {
+            CreateExitButton(hwnd);
+          }
         }
       }
     }
@@ -210,7 +217,7 @@ bool FlutterWindow::EnterPip(HWND hwnd) {
   // the screen does not snap.
   const LONG_PTR style =
       (saved_style_ & ~(WS_OVERLAPPEDWINDOW | WS_MAXIMIZE)) | WS_POPUP | WS_THICKFRAME;
-  if (!SetLong(hwnd, GWL_STYLE, style) || !SetPipAdjusting(hwnd, false) ||
+  if (!SetLong(hwnd, GWL_STYLE, style) ||
       !SetWindowPos(hwnd, HWND_TOPMOST, work.right - margin - width,
                     work.bottom - margin - height, width, height, SWP_FRAMECHANGED)) {
     return false;
@@ -221,30 +228,40 @@ bool FlutterWindow::EnterPip(HWND hwnd) {
   }
   // A window that lets clicks through gets no input, so the modifier has to be
   // asked for. This reads the state of two keys and needs no keyboard hook.
-  return CreateExitButton(hwnd) && SetTimer(hwnd, kPipTimerId, kPipPollMs, nullptr) != 0;
+  // Clicks pass through only once there is a way back.
+  return CreateExitButton(hwnd) && SetTimer(hwnd, kPipTimerId, kPipPollMs, nullptr) != 0 &&
+         SetPipAdjusting(hwnd, false);
 }
 
 bool FlutterWindow::RestoreNormal(HWND hwnd) {
+  if (pip_moving_) {
+    // Ends Windows' loop, which would move the restored window.
+    ReleaseCapture();
+    pip_moving_ = false;
+  }
+  // The order matters when a step fails. The window takes clicks again first,
+  // and it stays on top, together with the exit button, until the end.
+  // SetWindowPlacement maximizes the window again. It might do nothing if the
+  // style already said so. Only SetWindowPos may change WS_EX_TOPMOST.
+  constexpr LONG_PTR kTopmost = WS_EX_TOPMOST;
+  const LONG_PTR ex_style =
+      (saved_ex_style_ & ~kTopmost) | (GetWindowLongPtr(hwnd, GWL_EXSTYLE) & kTopmost);
+  const HWND order = (saved_ex_style_ & kTopmost) ? HWND_TOPMOST : HWND_NOTOPMOST;
+  if (!SetLong(hwnd, GWL_EXSTYLE, ex_style) ||
+      !SetLong(hwnd, GWL_STYLE, saved_style_ & ~static_cast<LONG_PTR>(WS_MAXIMIZE)) ||
+      !SetWindowPlacement(hwnd, &saved_placement_) ||
+      !SetWindowPos(hwnd, order, 0, 0, 0, 0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER |
+                        SWP_FRAMECHANGED)) {
+    restore_failed_ = true;
+    pip_adjusting_ = (GetWindowLongPtr(hwnd, GWL_EXSTYLE) & WS_EX_TRANSPARENT) == 0;
+    return false;
+  }
+  restore_failed_ = false;
   const bool was_pip = mode_ == WindowMode::kPip;
+  mode_ = WindowMode::kNormal;
   if (was_pip) {
     ReleasePip();
-  }
-  mode_ = WindowMode::kNormal;
-  // SetWindowPlacement maximizes the window again. It might do nothing if the
-  // style already said so.
-  bool ok = SetLong(hwnd, GWL_STYLE, saved_style_ & ~static_cast<LONG_PTR>(WS_MAXIMIZE));
-  // Only SetWindowPos may change whether a window is topmost.
-  constexpr LONG_PTR kTopmost = WS_EX_TOPMOST;
-  ok = SetLong(hwnd, GWL_EXSTYLE,
-               (saved_ex_style_ & ~kTopmost) | (GetWindowLongPtr(hwnd, GWL_EXSTYLE) & kTopmost)) &&
-       ok;
-  const HWND order = (saved_ex_style_ & kTopmost) ? HWND_TOPMOST : HWND_NOTOPMOST;
-  ok = SetWindowPos(hwnd, order, 0, 0, 0, 0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER |
-                        SWP_FRAMECHANGED) &&
-       ok;
-  ok = SetWindowPlacement(hwnd, &saved_placement_) && ok;
-  if (was_pip) {
     // A window that is no longer layered has to be drawn anew.
     RedrawWindow(hwnd, nullptr, nullptr,
                  RDW_ERASE | RDW_INVALIDATE | RDW_FRAME | RDW_ALLCHILDREN);
@@ -252,7 +269,7 @@ bool FlutterWindow::RestoreNormal(HWND hwnd) {
       flutter_controller_->ForceRedraw();
     }
   }
-  return ok;
+  return true;
 }
 
 void FlutterWindow::LeavePip(const std::string& error) {
@@ -265,9 +282,10 @@ void FlutterWindow::LeavePip(const std::string& error) {
   }
   if (window_channel_) {
     window_channel_->InvokeMethod(
-        "pipExited", std::make_unique<flutter::EncodableValue>(
-                         message.empty() ? flutter::EncodableValue()
-                                         : flutter::EncodableValue(message)));
+        mode_ == WindowMode::kNormal ? "pipExited" : "pipExitFailed",
+        std::make_unique<flutter::EncodableValue>(message.empty()
+                                                      ? flutter::EncodableValue()
+                                                      : flutter::EncodableValue(message)));
   }
 }
 
@@ -275,11 +293,7 @@ void FlutterWindow::ReleasePip() {
   if (HWND hwnd = GetHandle()) {
     KillTimer(hwnd, kPipTimerId);
   }
-  if (pip_moving_) {
-    // Ends Windows' loop, which would move the restored window.
-    ReleaseCapture();
-    pip_moving_ = false;
-  }
+  pip_moving_ = false;
   if (pip_child_) {
     RemoveWindowSubclass(pip_child_, PassHitTestToParent, kPipSubclassId);
     pip_child_ = nullptr;
@@ -325,7 +339,11 @@ void FlutterWindow::PollPipModifier(HWND hwnd) {
   // typing "@" on some keyboards would otherwise make the window solid.
   const bool held = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0 &&
                     (GetAsyncKeyState(VK_LMENU) & 0x8000) != 0;
-  if (held != pip_adjusting_ && !SetPipAdjusting(hwnd, held)) {
+  if (held == pip_adjusting_ || (restore_failed_ && !held)) {
+    return;
+  }
+  // After a failed restore the user tries again, not this timer.
+  if (!SetPipAdjusting(hwnd, held) && !restore_failed_) {
     LeavePip("Could not change the window (error " + std::to_string(GetLastError()) + ")");
   }
 }
@@ -361,6 +379,11 @@ bool FlutterWindow::CreateExitButton(HWND hwnd) {
   if (!RegisterClass(&window_class) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
     return false;
   }
+  if (exit_window_) {
+    DestroyWindow(exit_window_);  // From an attempt that failed halfway.
+    exit_window_ = nullptr;
+    exit_button_ = nullptr;
+  }
   // Owned by the main window, so it stays above it and is hidden with it.
   exit_window_ = CreateWindowEx(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
                                 kExitWindowClass, L"Vokoma picture-in-picture", WS_POPUP, 0, 0,
@@ -375,33 +398,37 @@ bool FlutterWindow::CreateExitButton(HWND hwnd) {
   if (!exit_button_) {
     return false;
   }
-  LayoutExitButton(hwnd);
+  if (!LayoutExitButton(hwnd)) {
+    return false;
+  }
   ShowWindow(exit_window_, SW_SHOWNOACTIVATE);
-  return true;
+  return IsWindowVisible(exit_window_) != 0;
 }
 
-void FlutterWindow::LayoutExitButton(HWND hwnd) {
+bool FlutterWindow::LayoutExitButton(HWND hwnd) {
   RECT r;
-  if (!exit_window_ || !GetWindowRect(hwnd, &r)) {
-    return;
+  if (!exit_button_ || !GetWindowRect(hwnd, &r)) {
+    return false;
   }
   const int width = Scaled(hwnd, kExitWidth);
   const int height = Scaled(hwnd, kExitHeight);
   // Leaves the edges free for resizing.
   const int inset = Scaled(hwnd, kPipResizeBorder);
-  SetWindowPos(exit_window_, nullptr, r.right - inset - width, r.top + inset, width, height,
-               SWP_NOZORDER | SWP_NOACTIVATE);
-  MoveWindow(exit_button_, 0, 0, width, height, TRUE);
+  if (!SetWindowPos(exit_window_, nullptr, r.right - inset - width, r.top + inset, width, height,
+                    SWP_NOZORDER | SWP_NOACTIVATE) ||
+      !MoveWindow(exit_button_, 0, 0, width, height, TRUE)) {
+    return false;
+  }
 
   const UINT dpi = FlutterDesktopGetDpiForHWND(hwnd);
   if (dpi == exit_font_dpi_) {
-    return;
+    return true;
   }
   HFONT font = CreateFont(-Scaled(hwnd, 12), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
                           DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
                           CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
   if (!font) {
-    return;  // The button keeps the font it has.
+    return true;  // The button keeps the font it has.
   }
   SendMessage(exit_button_, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
   if (exit_font_) {
@@ -409,6 +436,7 @@ void FlutterWindow::LayoutExitButton(HWND hwnd) {
   }
   exit_font_ = font;
   exit_font_dpi_ = dpi;
+  return true;
 }
 
 void FlutterWindow::OnDestroy() {
@@ -432,11 +460,16 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
     return 0;
   }
   if (mode_ == WindowMode::kPip) {
+    // While the window is being restored, and if that fails halfway, the title
+    // bar can be back already. Then Windows handles the frame.
+    const bool bare = (GetWindowLongPtr(hwnd, GWL_STYLE) & WS_CAPTION) != WS_CAPTION;
     switch (message) {
       case WM_NCCALCSIZE:
-        return 0;  // No frame: the picture fills the window.
+        if (bare) return 0;  // No frame: the picture fills the window.
+        break;
       case WM_NCHITTEST:
-        return PipHitTest(hwnd, lparam);
+        if (bare) return PipHitTest(hwnd, lparam);
+        break;
       case WM_NCLBUTTONDBLCLK:
         return 0;  // Would maximize the window.
       case WM_GETMINMAXINFO: {
@@ -452,6 +485,7 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
         break;
       case WM_MOVE:
       case WM_SIZE:
+        // If this fails, the button still works where it was.
         LayoutExitButton(hwnd);
         break;
       case WM_TIMER:
