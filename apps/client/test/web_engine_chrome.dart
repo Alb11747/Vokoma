@@ -1,7 +1,12 @@
+import 'dart:async';
+import 'dart:ui_web' as ui_web;
+
+import 'package:fake_async/fake_async.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:vokoma/engine/player_engine.dart';
 import 'package:vokoma/engine/web_engine.dart';
+import 'package:web/web.dart' as web;
 
 void main() {
   // Flutter's Chrome runner serves files in test/ at the origin root.
@@ -24,6 +29,48 @@ void main() {
     }
     await expectLater(engine.open(fixture, httpHeaders: {'X-Test': 'invalid'}), throwsArgumentError);
     expect(engine.state, EngineState.idle);
+  });
+
+  for (final replace in [false, true]) {
+    final expected = replace ? 'preserves a newer seek' : 'leaves the position alone';
+    test('a seek that times out during opening $expected', () async {
+      final opening = engine.open(fixture, play: false);
+      // Advance just the first deadline before Chrome can deliver media
+      // events. The actual file and any newer seek use the browser clock.
+      final clock = FakeAsync();
+      bool? result;
+      clock.run((_) {
+        final seek = engine.seekAndWait(const Duration(seconds: 1), relative: false);
+        unawaited(seek.then<void>((moved) => result = moved));
+      });
+      final newer = replace ? engine.seekAndSettle(const Duration(milliseconds: 500)) : null;
+      clock.elapse(const Duration(seconds: 5));
+      expect(result, isFalse);
+      await opening;
+      clock.flushMicrotasks();
+      if (newer != null) await newer;
+      expect(engine.state, EngineState.paused);
+      expect(engine.position.inMilliseconds, closeTo(replace ? 500 : 0, 5));
+    });
+  }
+
+  testWidgets('mounts the decoded video with crop and leaves input to Flutter', (tester) async {
+    await tester.runAsync(() => engine.open(fixture, play: false));
+    await tester.pumpWidget(
+      Directionality(
+        textDirection: TextDirection.ltr,
+        child: engine.buildView(fit: BoxFit.cover),
+      ),
+    );
+    await tester.pumpAndSettle();
+    final surface = tester.widget<PlatformViewSurface>(find.byType(PlatformViewSurface));
+    final host = ui_web.platformViewRegistry.getViewById(surface.controller.viewId) as web.HTMLDivElement;
+    final video = host.querySelector('video') as web.HTMLVideoElement;
+    expect(video.currentSrc, fixture.toString());
+    expect(video.videoWidth, 160);
+    expect(video.style.objectFit, 'cover');
+    expect(host.style.pointerEvents, 'none');
+    await tester.pumpWidget(const SizedBox.shrink());
   });
 
   test('opens paused, seeks, steps, plays and ends', () async {

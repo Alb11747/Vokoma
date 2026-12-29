@@ -143,11 +143,11 @@ class WebEngine implements PlayerEngine {
     return target.isNegative ? 0 : target.inMicroseconds / 1e6;
   }
 
-  Future<bool> _seek(Duration target) async {
+  Future<bool> _seek(Duration target, {bool Function()? expired}) async {
     final source = _source;
     if (source == null) return false;
     await source.opened.future;
-    if (source != _source) return false;
+    if (source != _source || expired?.call() == true) return false;
     final video = source.video;
     final seconds = _seconds(target);
     source.finishSeek(false);
@@ -164,8 +164,19 @@ class WebEngine implements PlayerEngine {
   }
 
   @override
-  Future<bool> seekAndWait(Duration time, {required bool relative, SeekMode mode = SeekMode.exact}) =>
-      _seek(relative ? position + time : time).timeout(const Duration(seconds: 5), onTimeout: () => false);
+  Future<bool> seekAndWait(Duration time, {required bool relative, SeekMode mode = SeekMode.exact}) {
+    // Future.timeout leaves the original operation alive. Invalidate only
+    // this request, before it can cancel a newer seek or move the video.
+    var expired = false;
+    final seek = _seek(relative ? position + time : time, expired: () => expired);
+    return seek.timeout(
+      const Duration(seconds: 5),
+      onTimeout: () {
+        expired = true;
+        return false;
+      },
+    );
+  }
 
   // HTML media exposes time, not frame indices or the nominal frame rate.
   Future<bool> _step(int direction) async {
