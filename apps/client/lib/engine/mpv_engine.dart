@@ -15,7 +15,7 @@ import 'player_engine.dart';
 
 /// [PlayerEngine] on libmpv through media_kit. The only code in the app that
 /// may touch mpv or media_kit.
-class MpvEngine implements PlayerEngine {
+class MpvEngine implements DirectSeekEngine {
   MpvEngine() {
     _player = Player(
       configuration: const PlayerConfiguration(
@@ -160,7 +160,8 @@ class MpvEngine implements PlayerEngine {
 
   /// Whether to seek directly in a file with this name: only in `.ts` files
   /// from the network, and only on Windows until it was measured on a phone.
-  static bool seeksDirectly(String fileName) => (debugDirect ?? Platform.isWindows) && isMpegTs(fileName);
+  @override
+  bool seeksDirectly(String fileName) => (debugDirect ?? Platform.isWindows) && isMpegTs(fileName);
 
   @visibleForTesting
   static bool? debugDirect;

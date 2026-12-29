@@ -53,6 +53,12 @@ class Chapter {
   final String? title;
 }
 
+/// Optional capability for engines that benefit from caching both ends
+/// of a remote file while seeking. Other engines use ordinary streaming.
+abstract interface class DirectSeekEngine implements PlayerEngine {
+  bool seeksDirectly(String fileName);
+}
+
 /// The only way player code talks to a playback engine (docs/ARCHITECTURE.md,
 /// section 4). Implementations: `MpvEngine` (Windows, Android). A
 /// `<video>`-based engine for web comes later.
