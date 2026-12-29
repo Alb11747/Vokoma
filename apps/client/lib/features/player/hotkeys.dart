@@ -67,12 +67,23 @@ class Back extends PlayerAction {
   const Back();
 }
 
-/// Seek sizes for the arrow keys (docs/ARCHITECTURE.md, section 8).
-const seekPlain = Duration(seconds: 5);
-const seekShift = Duration(seconds: 30);
-const seekCtrl = Duration(seconds: 90);
-const seekAlt = Duration(seconds: 1);
-const speedStep = 0.1;
+/// How far the arrow and speed keys go. The defaults are from
+/// docs/ARCHITECTURE.md, section 8.
+class KeySteps {
+  const KeySteps({
+    this.seek = const Duration(seconds: 5),
+    this.seekShift = const Duration(seconds: 30),
+    this.seekCtrl = const Duration(seconds: 90),
+    this.seekAlt = const Duration(seconds: 1),
+    this.speed = 0.1,
+  });
+
+  final Duration seek;
+  final Duration seekShift;
+  final Duration seekCtrl;
+  final Duration seekAlt;
+  final double speed;
+}
 
 /// Maps a key press to an action, or null when the key does nothing.
 ///
@@ -85,6 +96,7 @@ PlayerAction? actionFor(
   bool ctrl = false,
   bool alt = false,
   bool meta = false,
+  KeySteps steps = const KeySteps(),
 }) {
   final none = !shift && !ctrl && !alt && !meta;
   final count = (shift ? 1 : 0) + (ctrl ? 1 : 0) + (alt ? 1 : 0) + (meta ? 1 : 0);
@@ -92,12 +104,12 @@ PlayerAction? actionFor(
   if (key == LogicalKeyboardKey.arrowLeft || key == LogicalKeyboardKey.arrowRight) {
     if (count > 1 || meta) return null;
     final size = shift
-        ? seekShift
+        ? steps.seekShift
         : ctrl
-        ? seekCtrl
+        ? steps.seekCtrl
         : alt
-        ? seekAlt
-        : seekPlain;
+        ? steps.seekAlt
+        : steps.seek;
     return SeekBy(key == LogicalKeyboardKey.arrowLeft ? -size : size);
   }
   if (key == LogicalKeyboardKey.keyM) {
@@ -108,8 +120,8 @@ PlayerAction? actionFor(
     LogicalKeyboardKey.space => const TogglePlay(),
     LogicalKeyboardKey.comma => const StepFrame(forward: false),
     LogicalKeyboardKey.period => const StepFrame(forward: true),
-    LogicalKeyboardKey.bracketLeft => const ChangeSpeed(-speedStep),
-    LogicalKeyboardKey.bracketRight => const ChangeSpeed(speedStep),
+    LogicalKeyboardKey.bracketLeft => ChangeSpeed(-steps.speed),
+    LogicalKeyboardKey.bracketRight => ChangeSpeed(steps.speed),
     LogicalKeyboardKey.slash => const ToggleNormalSpeed(),
     LogicalKeyboardKey.keyF => const ToggleFullscreen(),
     LogicalKeyboardKey.keyB => const AddBookmark(),
@@ -119,10 +131,15 @@ PlayerAction? actionFor(
 }
 
 /// [actionFor] with the modifiers currently held on [keyboard].
-PlayerAction? actionForKeyboard(LogicalKeyboardKey key, HardwareKeyboard keyboard) => actionFor(
+PlayerAction? actionForKeyboard(
+  LogicalKeyboardKey key,
+  HardwareKeyboard keyboard, {
+  KeySteps steps = const KeySteps(),
+}) => actionFor(
   key,
   shift: keyboard.isShiftPressed,
   ctrl: keyboard.isControlPressed,
   alt: keyboard.isAltPressed,
   meta: keyboard.isMetaPressed,
+  steps: steps,
 );

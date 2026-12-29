@@ -16,6 +16,22 @@ void main() {
     expect(actionFor(right, shift: true, ctrl: true), isNull);
   });
 
+  test('the settings change the size of each jump and the speed step', () {
+    const steps = KeySteps(
+      seek: Duration(seconds: 10),
+      seekShift: Duration(seconds: 60),
+      seekCtrl: Duration(seconds: 120),
+      seekAlt: Duration(seconds: 2),
+      speed: 0.25,
+    );
+    expect(actionFor(left, steps: steps), const SeekBy(Duration(seconds: -10)));
+    expect(actionFor(right, shift: true, steps: steps), const SeekBy(Duration(seconds: 60)));
+    expect(actionFor(left, ctrl: true, steps: steps), const SeekBy(Duration(seconds: -120)));
+    expect(actionFor(right, alt: true, steps: steps), const SeekBy(Duration(seconds: 2)));
+    expect(actionFor(K.bracketLeft, steps: steps), const ChangeSpeed(-0.25));
+    expect(actionFor(K.bracketRight, steps: steps), const ChangeSpeed(0.25));
+  });
+
   test('plain keys', () {
     expect(actionFor(K.space), isA<TogglePlay>());
     expect(actionFor(K.comma), const StepFrame(forward: false));

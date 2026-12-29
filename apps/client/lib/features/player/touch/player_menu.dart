@@ -16,6 +16,7 @@ class PlayerMenu extends StatefulWidget {
   const PlayerMenu({
     super.key,
     required this.controller,
+    required this.speedStep,
     required this.crop,
     required this.onCrop,
     required this.rotationLocked,
@@ -26,6 +27,9 @@ class PlayerMenu extends StatefulWidget {
   });
 
   final PlayerController controller;
+
+  /// How much Slower and Faster change.
+  final double speedStep;
   final bool crop;
   final ValueChanged<bool> onCrop;
   final bool rotationLocked;
@@ -160,7 +164,7 @@ class _PlayerMenuState extends State<PlayerMenu> {
       Row(
         mainAxisAlignment: MainAxisAlignment.center,
         children: [
-          IconButton(icon: const Icon(Icons.remove), tooltip: 'Slower', onPressed: () => change(-speedStep)),
+          IconButton(icon: const Icon(Icons.remove), tooltip: 'Slower', onPressed: () => change(-widget.speedStep)),
           SizedBox(
             width: 88,
             child: Text(
@@ -169,7 +173,7 @@ class _PlayerMenuState extends State<PlayerMenu> {
               style: Theme.of(context).textTheme.titleLarge,
             ),
           ),
-          IconButton(icon: const Icon(Icons.add), tooltip: 'Faster', onPressed: () => change(speedStep)),
+          IconButton(icon: const Icon(Icons.add), tooltip: 'Faster', onPressed: () => change(widget.speedStep)),
         ],
       ),
       Padding(
@@ -178,11 +182,11 @@ class _PlayerMenuState extends State<PlayerMenu> {
           alignment: WrapAlignment.center,
           spacing: 8,
           children: [
-            for (final speed in _speeds)
+            for (final speed in _speeds.where((s) => s <= widget.controller.maxSpeed))
               ChoiceChip(
                 label: Text(speed == 1 ? 'Normal' : '$speed×'),
                 selected: _engine.speed == speed,
-                onSelected: (_) => _closeAfter(_engine.setSpeed(speed)),
+                onSelected: (_) => _closeAfter(widget.controller.setSpeed(speed)),
               ),
           ],
         ),

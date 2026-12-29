@@ -100,6 +100,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
       null => null,
     },
     onTracksChosen: _saveTracks,
+    maxSpeed: widget.settings.maxSpeed,
   );
   late final _recorder = WatchRecorder(
     _controller,
@@ -175,6 +176,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    widget.settings.addListener(_onSettings);
     _latestPositionAt = widget.sync.store.item(widget.itemId)?.position?.at ?? -1;
     _subscriptions.add(widget.sync.positions.listen(_onPosition));
     _controller.seekTarget.addListener(_dismissContinue);
@@ -205,6 +207,8 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     _controller.loudness = _previews.loudness;
     unawaited(_start());
   }
+
+  void _onSettings() => _controller.maxSpeed = widget.settings.maxSpeed;
 
   int _latestPositionAt = -1;
   Duration? _continueAt;
@@ -594,6 +598,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     }
     if (Platform.isAndroid) unawaited(SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge));
     if (_host case final host?) unawaited(host.stop());
+    widget.settings.removeListener(_onSettings);
     _previews.dispose();
     _recorder.dispose();
     _bookmarks.dispose();
@@ -607,7 +612,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
 
   KeyEventResult _onKey(FocusNode node, KeyEvent event) {
     if (event is KeyUpEvent) return KeyEventResult.ignored;
-    final action = actionForKeyboard(event.logicalKey, HardwareKeyboard.instance);
+    final action = actionForKeyboard(event.logicalKey, HardwareKeyboard.instance, steps: widget.settings.keySteps);
     if (action == null) return KeyEventResult.ignored;
     final isRepeat = event is KeyRepeatEvent;
     switch (action) {

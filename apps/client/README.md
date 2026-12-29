@@ -166,7 +166,7 @@ Moving the mouse over the video shows the controls, which hide after 4 s of play
 
 ## Touch (Android)
 
-Tap shows or hides the controls, which hide after 4 s of playback. Double-tap on the left or right third seeks 10 s, and more taps add up. Holding plays at 2×. Pinching zooms after the fingers moved 15% apart or together, and two fingers move the zoomed picture. ⋮ holds speed, crop to fill, audio, subtitles and lock rotation. The menu also has night mode. The seek size, the hold speed, night mode, streaming on mobile data and what the app opens at its start are in Settings, in the menu of the start screen.
+Tap shows or hides the controls, which hide after 4 s of playback. Double-tap on the left or right third seeks 10 s, and more taps add up. Holding plays at 2×. Pinching zooms after the fingers moved 15% apart or together, and two fingers move the zoomed picture. ⋮ holds speed, crop to fill, audio, subtitles and lock rotation. The menu also has night mode. Settings, in the menu of the start screen, has the size of the double-tap and arrow key jumps, the hold speed, the speed step, the maximum speed, night mode, what the app opens at its start and, on the phone, streaming on mobile data. Every change of the speed goes through `PlayerController.setSpeed`, which keeps it within the maximum and rounds it to 0.05. A step past normal speed stops there first.
 
 Leaving the app while a video plays starts picture-in-picture. Playback pauses for calls, when another app takes the sound and when headphones are unplugged.
 

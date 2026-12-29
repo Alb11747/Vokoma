@@ -12,7 +12,7 @@ import 'tracks.dart';
 /// frame steps and touch seeks, holding, and track choices. Window actions
 /// (fullscreen, leaving) belong to the screen.
 class PlayerController {
-  PlayerController(this.engine, {TrackPreference? tracks, this.onTracksChosen})
+  PlayerController(this.engine, {TrackPreference? tracks, this.onTracksChosen, this._maxSpeed = topSpeed})
     : trackPreference = tracks ?? TrackPreference() {
     _positions = engine.positionStream.listen((position) {
       // A 0 can also be left from before the engine went to the start position.
@@ -21,7 +21,9 @@ class PlayerController {
   }
 
   static const minSpeed = 0.25;
-  static const maxSpeed = 4.0;
+
+  /// The highest [maxSpeed] there is, and the default.
+  static const topSpeed = 4.0;
 
   final PlayerEngine engine;
   final TrackPreference trackPreference;
@@ -73,6 +75,23 @@ class PlayerController {
   /// The speed `/` returns to after switching to normal speed.
   double? previousSpeed;
 
+  /// No speed of the player is above this, whatever asks for it.
+  double get maxSpeed => _maxSpeed;
+  double _maxSpeed;
+  set maxSpeed(double speed) {
+    _maxSpeed = speed;
+    // [previousSpeed] and the speed after a hold are limited when they return.
+    if (engine.speed > speed) unawaited(setSpeed(speed));
+  }
+
+  /// Plays at [speed] as far as it is allowed, and returns the speed used.
+  /// Every change of the speed goes through here.
+  Future<double> setSpeed(double speed) async {
+    final allowed = _clampSpeed(speed);
+    await engine.setSpeed(allowed);
+    return allowed;
+  }
+
   final _steps = Queue<bool>();
   Future<void>? _stepping;
 
@@ -91,20 +110,20 @@ class PlayerController {
         step(forward: forward, isRepeat: isRepeat);
         return null;
       case ChangeSpeed(:final delta):
-        final speed = clampSpeed(engine.speed + delta);
-        await engine.setSpeed(speed);
-        return speedLabel(speed);
+        final current = engine.speed;
+        final next = current + delta;
+        // Large steps, and those after a stop at the limits, could skip it.
+        final passesNormal = current < 1 && next > 1 || current > 1 && next < 1;
+        return speedLabel(await setSpeed(passesNormal ? 1 : next));
       case ToggleNormalSpeed():
         final current = engine.speed;
         if (current != 1.0) {
           previousSpeed = current;
-          await engine.setSpeed(1.0);
-          return speedLabel(1.0);
+          return speedLabel(await setSpeed(1));
         }
         final previous = previousSpeed;
         if (previous == null) return speedLabel(1.0);
-        await engine.setSpeed(previous);
-        return speedLabel(previous);
+        return speedLabel(await setSpeed(previous));
       case ToggleMute():
         final muted = !engine.muted;
         await engine.setMuted(muted);
@@ -244,7 +263,7 @@ class PlayerController {
   void holdStart(double speed) {
     if (_held != null || engine.state == EngineState.ended) return;
     _held = (speed: engine.speed, playing: engine.playing);
-    unawaited(engine.setSpeed(speed));
+    unawaited(setSpeed(speed));
     if (!engine.playing) unawaited(engine.play());
   }
 
@@ -252,7 +271,7 @@ class PlayerController {
     final held = _held;
     if (held == null) return;
     _held = null;
-    unawaited(engine.setSpeed(held.speed));
+    unawaited(setSpeed(held.speed));
     if (!held.playing) unawaited(engine.pause());
   }
 
@@ -362,9 +381,10 @@ class PlayerController {
     await engine.selectTrack(TrackKind.subtitle, track?.id);
   }
 
-  /// Clamps to [minSpeed]–[maxSpeed] and rounds to 0.05 so repeated ±0.1
-  /// steps do not drift (0.1 is not exact in binary).
-  static double clampSpeed(double speed) {
+  /// Clamps to [minSpeed]–[maxSpeed] and rounds to 0.05 so repeated steps do
+  /// not drift (0.1 is not exact in binary). Every step and speed that the
+  /// settings and the menu offer must therefore be a multiple of 0.05.
+  double _clampSpeed(double speed) {
     final rounded = (speed * 20).round() / 20;
     return rounded.clamp(minSpeed, maxSpeed);
   }
