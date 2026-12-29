@@ -1,6 +1,7 @@
 import path from "node:path";
 import argon2 from "argon2";
 import { loadConfig } from "./config.js";
+import { importBookmarks } from "./import-bookmarks.js";
 import { buildApp } from "./app.js";
 import { openDatabase } from "./db.js";
 const [command = "api", argument] = process.argv.slice(2);
@@ -13,6 +14,8 @@ if (command === "hash-password") {
       type: argon2.argon2id,
     }),
   );
+} else if (command === "import-bookmarks") {
+  await importBookmarks(configFile, process.argv.slice(3));
 } else if (command === "api") {
   const config = await loadConfig(configFile);
   const app = await buildApp(config, { logger: true });
@@ -54,5 +57,7 @@ if (command === "hash-password") {
     db.close();
   }
 } else {
-  throw new Error("Expected api, hash-password, devices or revoke <device id>");
+  throw new Error(
+    "Expected api, hash-password, import-bookmarks, devices or revoke <device id>",
+  );
 }
