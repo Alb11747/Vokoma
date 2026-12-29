@@ -335,8 +335,12 @@ export const previewArguments = (
   ...audioIndexes.flatMap((index, n) => [
     ...["-map", `0:${index}`, "-af"],
     // Require sustained quiet on all channels before suggesting a speedup.
-    (stream ? `silencedetect@track${n}=noise=-45dB:duration=3,` : "") +
-      `ebur128@track${n}=framelog=quiet`,
+    // FFmpeg 8.0 logs silence from an unnamed private context. Label the
+    // start on its audio frame too. At EOF there is no frame for the end.
+    (stream
+      ? `silencedetect@track${n}=noise=-45dB:duration=3,` +
+        `ametadata@track${n}=mode=print:key=lavfi.silence_start,`
+      : "") + `ebur128@track${n}=framelog=quiet`,
     ...["-f", "null", "-"],
   ]),
 ];

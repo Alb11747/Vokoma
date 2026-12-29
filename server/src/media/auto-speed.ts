@@ -25,8 +25,9 @@ export function chatSpikes(bins: number[]): Window[] {
  * from an unmatched start, including at EOF. ffmpeg emits an end there. */
 export class SilenceParser {
   private pending = "";
-  private starts = new Map<number, number>();
+  private starts = new Map<string, string>();
   private tracks: Window[][];
+  private byStart = new Map<string, { track?: number; end?: string } | null>();
 
   constructor(
     count: number,
@@ -40,35 +41,68 @@ export class SilenceParser {
     this.pending = lines.pop()!.slice(-1024);
     for (const line of lines) {
       const match =
-        /silencedetect@track(\d+) @ \S+\]\s+silence_(start|end):\s+(\S+)/.exec(
+        /\[(silencedetect(?:@track(\d+))? @ \S+)\]\s+silence_(start|end):\s+(\S+)/.exec(
           line,
         );
-      if (!match) continue;
-      const track = Number(match[1]);
-      const windows = this.tracks[track];
-      if (!windows) continue;
-      const startMs = this.starts.get(track);
-      this.starts.delete(track);
-      const ms = Math.round(Number(match[3]) * 1000);
-      if (!Number.isSafeInteger(ms)) continue;
-      if (match[2] === "start") {
-        this.starts.set(track, Math.max(0, ms));
-        continue;
+      if (match) {
+        // Pair by detector instance even if multiple tracks log at once.
+        const [, detector = "", track, event, time = ""] = match;
+        const start = this.starts.get(detector);
+        this.starts.delete(detector);
+        if (event === "start") {
+          if (track === undefined) {
+            // FFmpeg 8.0 omits the track name. Join the frame label by
+            // exact timestamp, rejecting collisions even across chunks.
+            if (this.byStart.has(time)) {
+              this.byStart.set(time, null);
+              continue;
+            }
+            if (this.byStart.size >= 10000 * this.tracks.length) continue;
+            this.byStart.set(time, {});
+          }
+          this.starts.set(detector, time);
+        } else if (start !== undefined) {
+          if (track !== undefined) this.add(Number(track), start, time);
+          else {
+            const pair = this.byStart.get(start);
+            if (pair) pair.end = time;
+          }
+        }
+      } else if (this.byStart.size) {
+        const label =
+          /\[ametadata@track(\d+) @ \S+\]\s+lavfi\.silence_start=(\S+)/.exec(
+            line,
+          );
+        if (!label) continue;
+        const pair = this.byStart.get(label[2]!);
+        if (pair) pair.track = Number(label[1]);
       }
-      const endMs = Math.min(ms, this.durationMs ?? ms);
-      if (
-        startMs !== undefined &&
-        startMs >= (windows.at(-1)?.endMs ?? 0) &&
-        endMs > startMs &&
-        // Bound cached output even on pathological inputs or broken clocks.
-        windows.length < 10000
-      )
-        windows.push({ startMs, endMs });
     }
+  }
+
+  private add(track: number, start: string, end: string) {
+    const windows = this.tracks[track];
+    const from = Math.round(Number(start) * 1000);
+    const to = Math.round(Number(end) * 1000);
+    if (!windows || !Number.isSafeInteger(from) || !Number.isSafeInteger(to))
+      return;
+    const startMs = Math.max(0, from);
+    const endMs = Math.min(to, this.durationMs ?? to);
+    if (
+      startMs >= (windows.at(-1)?.endMs ?? 0) &&
+      endMs > startMs &&
+      // Bound cached output even on pathological inputs or broken clocks.
+      windows.length < 10000
+    )
+      windows.push({ startMs, endMs });
   }
 
   finish() {
     this.write("\n");
+    for (const [start, pair] of this.byStart) {
+      if (pair?.track === undefined || pair.end === undefined) continue;
+      this.add(pair.track, start, pair.end);
+    }
     return this.tracks;
   }
 }

@@ -15,6 +15,9 @@ test("only stream filters add silence detection to the same loudness pass", () =
       stream.some(
         (arg) =>
           arg.startsWith(`silencedetect@track${n}=`) &&
+          arg.includes(
+            `,ametadata@track${n}=mode=print:key=lavfi.silence_start,`,
+          ) &&
           arg.includes(`,ebur128@track${n}=`),
       ),
     );
@@ -41,6 +44,28 @@ test("silence survives split lines, interleaved tracks and a lost log tail", () 
       { startMs: 81000, endMs: 90000 },
     ],
   ]);
+});
+
+test("FFmpeg 8.0 names the metadata but only the detector reports EOF", () => {
+  const parser = new SilenceParser(3, 8000);
+  parser.write("[silencedetect @ 0xaa] silence_start: 0\n");
+  parser.write("[silencedetect @ 0xbb] silence_start: 1\n");
+  parser.write("[ametadata@track2 @ 0xcc] lavfi.silence_sta");
+  parser.write("rt=0\n[ametadata@track1 @ 0xdd] lavfi.silence_start=1\n");
+  parser.write("[silencedetect @ 0xee] silence_end: 5\n");
+  parser.write("[silencedetect @ 0xaa] silence_end: 8 | silence_duration: 8");
+  assert.deepEqual(parser.finish(), [[], [], [{ startMs: 0, endMs: 8000 }]]);
+});
+
+test("anonymous detectors with identical starts cannot be assigned by log order", () => {
+  const parser = new SilenceParser(2, 8000);
+  for (const n of [0, 1]) {
+    parser.write(`[silencedetect @ 0xa${n}] silence_start: 0\n`);
+    parser.write(`[ametadata@track${n} @ 0xb${n}] lavfi.silence_start=0\n`);
+  }
+  parser.write("[silencedetect @ 0xa1] silence_end: 5\n");
+  parser.write("[silencedetect @ 0xa0] silence_end: 8\n");
+  assert.deepEqual(parser.finish(), [[], []]);
 });
 
 test("chat ignores sparse and steady activity, protects overlapping bursts", () => {
