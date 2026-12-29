@@ -103,11 +103,10 @@ export function parseSeries(
   const bonus = specialPattern.exec(file);
   const separated = kind === "movie" ? null : delimited.exec(file);
   const first = !separated && kind !== "movie" ? leading.exec(file) : null;
-  // In a season folder, "03 - The Ending" has a series title already.
+  // A parent series folder supplies the title for "03 - The Ending".
   // Preserve numeric titles before explicit episode or special numbers.
   const episodeTitle =
     first &&
-    season !== undefined &&
     fallback &&
     fallback !== first[1] &&
     !explicit &&

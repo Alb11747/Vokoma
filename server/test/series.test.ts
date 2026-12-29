@@ -93,6 +93,12 @@ test("series ignores special markers in an episode title", () => {
       episode: 3,
     });
   }
+  assert.deepEqual(anime("Sky/03 - The Ending.mkv"), {
+    key: anime("Sky/01.mkv")!.key,
+    title: "Sky",
+    episode: 3,
+  });
+  assert.equal(anime("86/86 - Ending.mkv")?.special, "ending");
   const numeric = anime("86/S01/86 - 03.mkv")!;
   assert.equal(numeric.title, "86");
   assert.deepEqual(anime("86/S01/86 - S01E03.mkv"), numeric);
