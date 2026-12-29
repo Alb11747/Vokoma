@@ -6,6 +6,8 @@ import {
   mkdir,
   mkdtemp,
   readdir,
+  rename,
+  stat,
   readFile,
   rm,
   utimes,
@@ -404,4 +406,141 @@ test("reading ffmpeg's report", () => {
   const jpeg = [0xff, 0xd8, 1, 0xff, 0xd9];
   assert.deepEqual(jpegOffsets(Buffer.from([...jpeg, ...jpeg])), [0, 5]);
   assert.deepEqual(jpegOffsets(Buffer.alloc(0)), []);
+});
+
+test("overflow keeps matching previews and offers no new scans", async () => {
+  const mountPath = path.join(scratch, "remote"),
+    inventoryFile = path.join(scratch, "inventory");
+  await mkdir(mountPath);
+  config.roots[0]!.overflow = { mountPath, inventoryFile };
+  await record("start.ts");
+  const name = "start.ts";
+  const file = path.join(root, name);
+  const remote = path.join(mountPath, name);
+  const { size, mtimeNs } = await stat(file, { bigint: true });
+  const recording = {
+    original_path: file,
+    relative_path: name,
+    drive_path: name,
+    size_bytes: Number(size),
+    sha256: "a".repeat(64),
+    mtime_ns: String(mtimeNs),
+  };
+  await writeFile(
+    inventoryFile,
+    JSON.stringify({ version: 1, recordings: [recording] }),
+  );
+  await start({
+    device: null,
+    init: [],
+    input: [],
+    output: ["-c:v", "libx264"],
+  });
+  const phone = await device();
+  const id = await phone.file(name);
+  const url = "/api/files/" + id;
+  assert.ok((await phone.send("GET", url)).json().smallerCopyBytes);
+  const ready = await phone.until(name);
+  await rename(file, remote);
+  await utimes(remote, new Date(), new Date());
+  const list = (await phone.send("GET", "/api/roots/s/entries")).json().entries;
+  assert.equal(list.length, 1);
+  assert.equal(list[0].smallerCopyBytes, undefined);
+  await rename(remote, remote + ".offline");
+  const cached = await phone.send("GET", url);
+  assert.equal(cached.statusCode, 200);
+  assert.equal(cached.json().smallerCopyBytes, null);
+  assert.equal(cached.json().video.codec, "h264");
+  assert.equal((await phone.send("POST", url + "/copy")).statusCode, 409);
+  assert.deepEqual(await phone.ask(name), ready);
+  // Simulate an existing smaller copy without running a second encoder.
+  await writeFile(
+    path.join(config.dataDirectory, "copies", "cached.mkv"),
+    "copy",
+  );
+  edit(`INSERT INTO job(id,kind,file_id,state,created_at,finished_at,source,size)
+    VALUES('cached','copy','${id}','ready',${Date.now()},${Date.now()},'${size}:${mtimeNs}',4)`);
+  assert.equal((await phone.send("POST", url + "/copy")).json().state, "ready");
+  assert.equal(
+    (await phone.send("GET", "/api/copies/cached/content")).body,
+    "copy",
+  );
+  await writeFile(
+    inventoryFile,
+    JSON.stringify({
+      version: 1,
+      recordings: [{ ...recording, mtime_ns: "1700000000000000000" }],
+    }),
+  );
+  assert.equal((await phone.send("POST", url + "/previews")).statusCode, 409);
+  const db = openDatabase(path.join(config.dataDirectory, "vokoma.sqlite"));
+  try {
+    assert.equal(
+      db
+        .prepare(
+          "SELECT count(*) AS n FROM job WHERE state IN ('queued','running')",
+        )
+        .get()!.n,
+      0,
+    );
+  } finally {
+    db.close();
+  }
+});
+
+test("jobs queued before overflow cannot start remote scans after restart", async () => {
+  await record("start.ts", "queued.ts", 10);
+  const encoder = {
+    device: null,
+    init: [],
+    input: [],
+    output: ["-c:v", "libx264"],
+  };
+  await start(encoder);
+  const phone = await device();
+  const id = await phone.file("queued.ts");
+  const copy = (await phone.send("POST", "/api/files/" + id + "/copy")).json();
+  assert.equal(copy.state, "queued");
+  assert.equal((await phone.ask("queued.ts")).state, "queued");
+  await app.close();
+  const mountPath = path.join(scratch, "queued"),
+    inventoryFile = path.join(scratch, "queued.json");
+  await mkdir(mountPath);
+  const file = path.join(root, "queued.ts");
+  const { size } = await stat(file);
+  await rename(file, path.join(mountPath, "queued.ts"));
+  config.roots[0]!.overflow = { mountPath, inventoryFile };
+  await writeFile(
+    inventoryFile,
+    JSON.stringify({
+      version: 1,
+      recordings: [
+        {
+          original_path: file,
+          relative_path: "queued.ts",
+          drive_path: "queued.ts",
+          size_bytes: size,
+          sha256: "c".repeat(64),
+          mtime_ns: "1700000000000000000",
+        },
+      ],
+    }),
+  );
+  await start(encoder);
+  const db = openDatabase(path.join(config.dataDirectory, "vokoma.sqlite"));
+  try {
+    const jobs = db.prepare("SELECT kind,state FROM job");
+    for (
+      let i = 0;
+      i < 100 && jobs.all().some((job) => job.state === "queued");
+      i++
+    )
+      await sleep(20);
+    assert.deepEqual(
+      jobs.all().map((job) => [job.kind, job.state]),
+      [["copy", "failed"]],
+    );
+  } finally {
+    db.close();
+  }
 });

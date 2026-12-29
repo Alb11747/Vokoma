@@ -42,8 +42,9 @@ type Job = {
   result: string | null;
 };
 type Opened = {
-  metadata: Metadata;
   handle: FileHandle;
+  stat: () => Promise<{ size: bigint; mtimeNs: bigint }>;
+  metadata: Metadata;
   source: string;
   changedAt: number;
 };
@@ -158,14 +159,6 @@ export class Chat {
     });
     this.wake();
   }
-  private async growing(file: string) {
-    const { handle } = await this.files.get(file);
-    try {
-      return Date.now() - (await handle.stat()).mtimeMs < settled;
-    } finally {
-      await handle.close();
-    }
-  }
   private async refresh(file: string, itemId: string) {
     const { handle, source, metadata } = await this.read(file);
     await handle.close();
@@ -205,13 +198,20 @@ export class Chat {
     if (!this.config.chat?.rustlogUrl || row.kind !== "stream" || !info) return;
     if (!this.enabled) return { state: "failed" as const };
     const itemId = String(row.id);
-    const growing = await this.growing(file);
+    const { changedAt, source } = await this.files.source(file);
+    const growing = Date.now() - changedAt < settled;
     let job = this.lookup(itemId);
     if (growing) {
       if (!job) this.enqueue(file, itemId);
       // A new archive counts as growing, but its item's chat stays usable.
       if (job?.state !== "ready") return { state: "preparing" as const };
-    } else job = await this.refresh(file, itemId);
+    } else if (
+      job?.state !== "ready" ||
+      !job.size ||
+      job.file_id !== file ||
+      job.source !== source
+    )
+      job = await this.refresh(file, itemId);
     if (!job) {
       this.enqueue(file, itemId);
     } else
@@ -308,7 +308,11 @@ export class Chat {
     };
     let opened: Opened | undefined;
     try {
-      if (await this.growing(job.file_id)) return defer();
+      if (
+        Date.now() - (await this.files.source(job.file_id)).changedAt <
+        settled
+      )
+        return defer();
       opened = await this.read(job.file_id);
       const itemId = job.item_id;
       const { metadata, handle, source, changedAt } = opened;
@@ -331,7 +335,7 @@ export class Chat {
             duration,
             this.stop.signal,
           );
-          const current = await handle.stat({ bigint: true });
+          const current = await opened.stat();
           if (source !== `${current.size}:${current.mtimeNs}`) return defer();
           this.db
             .prepare("INSERT OR REPLACE INTO chat_clock VALUES(?,?,?)")
@@ -348,7 +352,7 @@ export class Chat {
           await output.close();
         }
       }
-      const after = await handle.stat({ bigint: true });
+      const after = await opened.stat();
       if (
         this.stop.signal.aborted ||
         source !== `${after.size}:${after.mtimeNs}`

@@ -10,6 +10,8 @@ import {
   mkdtemp,
   readFile,
   readdir,
+  stat,
+  rename,
   writeFile,
   utimes,
   rm,
@@ -206,6 +208,7 @@ async function fixture(t: TestContext) {
   }
   return {
     get,
+    config,
     root,
     clip,
     until,
@@ -617,4 +620,56 @@ test("chat that is ready stays available while the file still counts as growing"
   const now = new Date();
   await utimes(path.join(f.root, stem + ".mkv"), now, now);
   assert.equal((await f.get(url)).json().state, "ready");
+});
+
+test("overflow uses the original clock for preparation and reuses chat across moves", async (t) => {
+  const f = await fixture(t);
+  const chat = await f.clip("ts");
+  const name = stem + ".ts";
+  const file = path.join(f.root, name);
+  const { size, mtimeNs } = await stat(file, { bigint: true });
+  const mountPath = path.join(f.dataDirectory, "remote");
+  const inventoryFile = path.join(f.dataDirectory, "inventory");
+  f.config.roots[0]!.overflow = { mountPath, inventoryFile };
+  await mkdir(mountPath);
+  const remote = path.join(mountPath, name);
+  await rename(file, remote);
+  await utimes(remote, new Date(), new Date());
+  await writeFile(
+    inventoryFile,
+    JSON.stringify({
+      version: 1,
+      recordings: [
+        {
+          original_path: file,
+          drive_path: name,
+          relative_path: name,
+          size_bytes: Number(size),
+          sha256: "b".repeat(64),
+          mtime_ns: String(mtimeNs),
+        },
+      ],
+    }),
+  );
+  await f.restart();
+  f.respond((url, res) =>
+    res.end(
+      JSON.stringify({
+        messages: [
+          { timestamp: instant(11000), raw: ":mock PRIVMSG #mock_cast :hello" },
+        ],
+      }),
+    ),
+  );
+  const query = chat + "/messages?fromMs=0&toMs=12000";
+  await f.until(chat, "ready");
+  const messages = (await f.get(query)).json();
+  assert.equal(messages[0].positionMs, 1000);
+  const count = f.requests.length;
+  await rename(remote, remote + ".offline");
+  assert.deepEqual((await f.get(query)).json(), messages);
+  await rename(remote + ".offline", file);
+  await utimes(file, epoch / 1000, epoch / 1000);
+  assert.deepEqual((await f.get(query)).json(), messages);
+  assert.equal(f.requests.length, count);
 });
