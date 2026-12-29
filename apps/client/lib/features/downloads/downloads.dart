@@ -95,6 +95,15 @@ Uri? playbackFile(Json? row) {
   return Uri.file(row['path']);
 }
 
+/// A queued replacement must not hide an older playable copy of this item.
+Json? preferredDownload(Map<String, Json> index, String? fileId, String? itemId) {
+  final exact = index[fileId];
+  final item = index[itemId];
+  if (exact?['status'] == 'completed') return exact;
+  if (item?['status'] == 'completed') return item;
+  return exact ?? item;
+}
+
 class Downloads extends ChangeNotifier {
   Downloads(this.server, this._store);
 
@@ -148,10 +157,7 @@ class Downloads extends ChangeNotifier {
     return result;
   }
 
-  Json? find(FileEntry file) {
-    final all = index();
-    return all[file.fileId] ?? all[file.itemId];
-  }
+  Json? find(FileEntry file) => preferredDownload(index(), file.fileId, file.itemId);
 
   /// For a smaller copy or for preview images.
   static bool _waitsForServer(Json row) =>
