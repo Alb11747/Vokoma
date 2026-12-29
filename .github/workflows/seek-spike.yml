@@ -1,0 +1,108 @@
+# Temporary experiment, see tools/seek-spike/README.md. It changes no product code
+# and takes no part in releases.
+name: Seek spike
+
+on:
+  pull_request:
+    paths:
+      - tools/seek-spike/**
+      - .github/workflows/seek-spike.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: seek-spike-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  media:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      version: ${{ steps.release.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Choose the published nightly
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WANTED_VERSION: 0.1.1-nightly.31
+        run: |
+          set -euo pipefail
+          version=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" | node tools/windows-acceptance/select-release.mjs)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "Published nightly: $version" | tee -a "$GITHUB_STEP_SUMMARY"
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
+      - run: bash tools/seek-spike/media.sh "$RUNNER_TEMP/media"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: seek-spike-generated-video
+          path: ${{ runner.temp }}/media
+          retention-days: 1
+          compression-level: 1
+          if-no-files-found: error
+
+  windows:
+    needs: media
+    runs-on: windows-latest
+    timeout-minutes: 35
+    env:
+      VERSION: ${{ needs.media.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: seek-spike-generated-video
+          path: ${{ runner.temp }}/media
+      - uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1 # v5
+        with:
+          dotnet-version: '8.0.x'
+      - name: Build
+        run: |
+          dotnet build tools/windows-acceptance/Acceptance.csproj -c Release -o "$env:RUNNER_TEMP/driver"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          dotnet build tools/seek-spike/SeekSpike.csproj -c Release -o "$env:RUNNER_TEMP/spike"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      # Public files, so no token is used.
+      - name: Download the published release
+        shell: bash
+        run: |
+          mkdir "$RUNNER_TEMP/release"
+          for file in update.json update.json.sig "Vokoma-$VERSION-full.nupkg" Vokoma-win-Portable.zip; do
+            curl --fail --silent --show-error --location --retry 3 --output "$RUNNER_TEMP/release/$file" \
+              "https://github.com/$GITHUB_REPOSITORY/releases/download/nightly-$VERSION/$file"
+          done
+      - name: Verify the signature and the hash
+        shell: bash
+        run: node tools/windows-acceptance/verify-release.mjs "$RUNNER_TEMP/release" "$VERSION"
+      - name: Compare the portable app with the signed package, then extract it
+        shell: bash
+        run: |
+          "$RUNNER_TEMP/driver/Acceptance.exe" extract "$RUNNER_TEMP/release/Vokoma-win-Portable.zip" \
+            "$RUNNER_TEMP/release/Vokoma-$VERSION-full.nupkg" "$RUNNER_TEMP/app"
+      - name: Restrict the experiment to the IPv4 loopback fixture
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exe = (Resolve-Path "$env:RUNNER_TEMP/spike/SeekSpike.exe").Path
+          if (Get-NetFirewallProfile -PolicyStore ActiveStore | Where-Object Enabled -ne 'True') {
+            throw 'Windows Firewall must be active before launching the experiment'
+          }
+          $name = "VokomaSeekSpike-$env:GITHUB_RUN_ID"
+          New-NetFirewallRule -Name $name -DisplayName $name -Program $exe -Profile Any `
+            -Direction Outbound -Action Block -Enabled True `
+            -RemoteAddress '0.0.0.0-127.0.0.0','127.0.0.2-255.255.255.255','::/1','8000::/1' | Out-Null
+          $rule = Get-NetFirewallRule -PolicyStore ActiveStore -Name $name
+          if ($rule.Enabled -ne 'True' -or $rule.Action -ne 'Block' -or $rule.Direction -ne 'Outbound') {
+            throw 'Isolation rule is inactive'
+          }
+      - name: Compare time seeks with direct seeks
+        shell: bash
+        timeout-minutes: 25
+        run: |
+          "$RUNNER_TEMP/spike/SeekSpike.exe" "$RUNNER_TEMP/app" "$RUNNER_TEMP/media" "$RUNNER_TEMP/scratch"
