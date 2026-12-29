@@ -43,6 +43,99 @@ void main() {
     expect(store.lastItemHere, 'i1');
   });
 
+  test('split ranges resolve each owner but only the active part gets a resume point', () {
+    const streams = MediaPlace('r2', '', kind: 'stream');
+    const parts = [
+      FileEntry('Part 1.ts', fileId: 'p1', sizeBytes: 10, itemId: 'first'),
+      FileEntry('Part 2.ts', fileId: 'p2', sizeBytes: 10, itemId: 'second'),
+    ];
+    store.learn(streams, parts, wanted: {'p1', 'p2'});
+    for (final part in parts) {
+      store.remember(part.itemId!, part, streams);
+    }
+    store.saveBroadcastProgress(
+      WatchStore.provisionalId('p2'),
+      position: const Duration(seconds: 2),
+      duration: const Duration(seconds: 60),
+      seenByItem: {
+        WatchStore.provisionalId('p1'): [(startMs: 58000, endMs: 60000, kind: RangeKind.played)],
+        'second': [(startMs: 0, endMs: 2000, kind: RangeKind.skimmed)],
+      },
+    );
+
+    final first = store.item('first')!;
+    expect(first.position, isNull);
+    expect(first.durationMs, isNull);
+    expect(first.ranges, const [WatchRange(58000, 60000, RangeKind.played, 1000)]);
+    expect(store.item('second')!.ranges, const [WatchRange(0, 2000, RangeKind.skimmed, 1000)]);
+    expect(store.lastItemHere, 'second');
+    final changes = store.unsent().changes;
+    expect(changes, hasLength(3));
+    final resume = changes.singleWhere((c) => c['type'] == 'position');
+    expect((resume['itemId'], resume['positionMs'], resume['durationMs']), ('second', 2000, 60000));
+  });
+
+  test('a late sync preserves a reset and new ranges on a previously active part', () {
+    store.remember('i1', file, place);
+    progress('i1', 5000, seen: [(0, 5000)]);
+    final sent = store.unsent();
+    now += 10;
+    store.mark('i1', watched: false);
+    now += 10;
+    store.saveBroadcastProgress(
+      'i2',
+      position: Duration.zero,
+      duration: const Duration(minutes: 1),
+      seenByItem: const {
+        'i1': [(startMs: 5000, endMs: 9000, kind: RangeKind.played)],
+      },
+    );
+    store.apply(
+      answer(
+        items: [
+          const WatchItem(
+            itemId: 'i1',
+            name: 'Part 1',
+            place: place,
+            position: (ms: 5000, at: 1000),
+            ranges: [WatchRange(0, 5000, RangeKind.played, 1000)],
+          ),
+        ],
+      ),
+      sent: sent.ids,
+      clockOffset: 0,
+    );
+    final first = store.item('i1')!;
+    expect(first.position, (ms: 5000, at: 1000));
+    expect(first.ranges, const [WatchRange(5000, 9000, RangeKind.played, 1020)]);
+    expect(store.lastItemHere, 'i2');
+    expect(store.unsent().changes.singleWhere((c) => c['type'] == 'position')['itemId'], 'i2');
+  });
+
+  test('a failed broadcast save rolls back all parts and the resume point', () {
+    progress('i2', 1000);
+    progress('i1', 5000, seen: [(0, 5000)]);
+    final before = store.unsent();
+    store.database.execute('''
+CREATE TRIGGER fail_save AFTER INSERT ON meta WHEN NEW.key='lastItem'
+BEGIN SELECT RAISE(ABORT, 'failed save'); END''');
+    expect(
+      () => store.saveBroadcastProgress(
+        'i2',
+        position: const Duration(seconds: 2),
+        duration: const Duration(minutes: 1),
+        seenByItem: const {
+          'i1': [(startMs: 5000, endMs: 9000, kind: RangeKind.played)],
+          'i2': [(startMs: 1000, endMs: 2000, kind: RangeKind.played)],
+        },
+      ),
+      throwsA(isA<SqliteException>()),
+    );
+    expect(store.lastItemHere, 'i1');
+    expect(store.unsent().ids, before.ids);
+    expect(store.unsent().changes, before.changes);
+  });
+
   test('only the newest position waits, and neighbouring ranges are one', () {
     for (var i = 0; i < 100; i++) {
       now += 5000;
