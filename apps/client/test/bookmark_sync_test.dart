@@ -1,0 +1,283 @@
+import 'dart:io';
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:vokoma/api/api.dart';
+import 'package:vokoma/sync/sync_client.dart';
+import 'package:vokoma/sync/watch_state.dart';
+import 'package:vokoma/sync/watch_store.dart';
+
+import 'fake_server.dart';
+
+const id = '00000000-0000-4000-8000-000000000001';
+
+Map<String, dynamic> remote({
+  String name = 'first',
+  int at = 100,
+  String device = 'a',
+  bool deleted = false,
+  int position = 12,
+}) => {
+  'bookmarkId': id,
+  'itemId': 'i',
+  'positionMs': position,
+  'name': name,
+  'subfolder': null,
+  'deleted': deleted,
+  'at': at,
+  'deviceId': device,
+};
+
+Map<String, dynamic> page({
+  int cursor = 1,
+  bool more = false,
+  List<Map<String, dynamic>>? bookmarks = const [],
+  List<WatchItem> items = const [],
+}) => {
+  'cursor': cursor,
+  'more': more,
+  'bookmarks': ?bookmarks,
+  'trackPrefs': [],
+  'items': items.map(FakeServer.itemJson).toList(),
+  'serverTime': 100,
+};
+
+class ScriptedApi implements Api {
+  ScriptedApi(this.pages);
+  final List<Map<String, dynamic>> pages;
+  final requests = <Map<String, Object?>>[];
+
+  @override
+  Future<Map<String, dynamic>> sync(Map<String, Object?> Function() body, {required Duration timeout}) async {
+    requests.add(body());
+    return pages.removeAt(0);
+  }
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+void main() {
+  late WatchStore store;
+  setUp(() {
+    store = WatchStore.inMemory()..now = () => 100;
+    addTearDown(store.database.close);
+  });
+
+  bool receive(Map<String, dynamic> answer, [List<int> sent = const []]) =>
+      store.apply(answer, sent: sent, clockOffset: 0);
+
+  test('offline CRUD, UTF-16 bounds, wire shape and provisional file adoption', () {
+    const file = FileEntry('Recording.ts', fileId: 'f', itemId: 'i', sizeBytes: 1);
+    const place = MediaPlace('r', 'folder', kind: 'stream');
+    final provisional = WatchStore.provisionalId('f');
+    receive(page());
+    store.remember(provisional, file, place);
+    final b = store.addBookmark(provisional, positionMs: 0);
+    expect(b.bookmarkId, matches(RegExp(r'^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$')));
+    expect(store.unsent().changes, isEmpty);
+    expect(store.learn(place, [file]), isTrue);
+    expect(store.item('i')!.isStream, isTrue);
+    expect(store.folder('r', 'folder')['i']!.isStream, isTrue);
+    expect(store.bookmarks(itemId: provisional).single.category, 'Streams');
+    expect(store.bookmarks(itemId: 'other'), isEmpty);
+    expect(store.unsent().changes.single, {
+      'type': 'bookmark',
+      'bookmarkId': b.bookmarkId,
+      'itemId': 'i',
+      'name': '',
+      'subfolder': null,
+      'positionMs': 0,
+      'deleted': false,
+      'at': 100,
+    });
+    void edit(int position, String name, String? folder) =>
+        store.editBookmark(b.bookmarkId, positionMs: position, name: name, subfolder: folder);
+    edit(23, '🔖' * 128, '🔖' * 64);
+    expect(() => edit(-1, '', null), throwsRangeError);
+    expect(() => edit(0, '🔖' * 129, null), throwsRangeError);
+    expect(() => edit(0, '', '🔖' * 65), throwsRangeError);
+    expect(() => edit(0, '', ''), throwsRangeError);
+    expect(store.bookmarks().single.positionMs, 23);
+    store.deleteBookmark(b.bookmarkId);
+    edit(42, 'stale dialog', null);
+    expect(store.bookmarks(), isEmpty);
+    expect(store.unsent().changes.single['deleted'], isTrue);
+  });
+
+  test('old server cannot starve watch changes or make another page necessary', () async {
+    store.addBookmark('i', positionMs: 1);
+    store.addBookmark('i', positionMs: 2);
+    store.mark('i', watched: true);
+    final batch = store.unsent(maxCount: 1, maxBytes: 1);
+    expect(batch.changes.single['type'], 'markWatched');
+    expect(batch.more, isFalse);
+    final api = ScriptedApi([page(bookmarks: null)]);
+    final client = SyncClient(api, store);
+    addTearDown(client.close);
+    expect(await client.sync(), SyncResult.ok);
+    expect(api.requests, hasLength(1));
+    expect(store.unsent().changes, isEmpty);
+    expect(store.bookmarks().map((b) => b.positionMs), [1, 2]);
+  });
+
+  test('rollback in flight retains bookmarks and upgrade backfills before advancing again', () async {
+    receive(page(cursor: 6));
+    store.mark('i', watched: true);
+    final b = store.addBookmark('i', positionMs: 42);
+    final api = ScriptedApi([
+      page(bookmarks: null, cursor: 7),
+      page(cursor: 9),
+      page(cursor: 3, more: true, bookmarks: [remote()]),
+      page(
+        cursor: 10,
+        bookmarks: [
+          {...remote(position: 42), 'bookmarkId': b.bookmarkId},
+        ],
+      ),
+    ]);
+    final client = SyncClient(api, store);
+    addTearDown(client.close);
+    expect(await client.sync(), SyncResult.ok);
+    expect((api.requests.single['changes'] as List).length, 2);
+    expect(store.unsent().changes, isEmpty);
+    expect(store.bookmarks().single.bookmarkId, b.bookmarkId);
+    expect(await client.sync(), SyncResult.ok);
+    expect(api.requests.map((r) => r['since']), [6, 7, 0, 3]);
+    expect((api.requests[1]['changes'] as List), isEmpty);
+    expect((api.requests[2]['changes'] as List).single['bookmarkId'], b.bookmarkId);
+    expect((api.requests.last['changes'] as List), isEmpty);
+    expect(store.bookmarks().map((b) => b.positionMs), [12, 42]);
+    expect(store.cursor, 10);
+  });
+
+  test('migration preserves v1 outbox and a restart resumes a paged backfill', () {
+    final dir = Directory.systemTemp.createTempSync('bookmark-test');
+    addTearDown(() {
+      WatchStore.closeAll();
+      dir.deleteSync(recursive: true);
+    });
+    WatchStore open() => WatchStore.open(dir, server: Uri.https('media.example'), username: null);
+    store = open();
+    receive(page(cursor: 17, bookmarks: null));
+    store.mark('i', watched: true);
+    // Recreate the previous layout in this generated database only.
+    store.database
+      ..execute('DROP TABLE bookmark; DROP INDEX change_bookmark; ALTER TABLE change DROP COLUMN bookmark_id;')
+      ..execute("DELETE FROM meta WHERE key='bookmarkSupport'")
+      ..userVersion = 1;
+    WatchStore.closeAll();
+    store = open();
+    expect(store.unsent().changes.single['type'], 'markWatched');
+    final local = store.addBookmark('i', positionMs: 23);
+    expect(receive(page(cursor: 18), store.unsent().ids), isTrue);
+    WatchStore.closeAll();
+    store = open();
+    expect(store.cursor, 0);
+    expect(store.unsent().changes.single['bookmarkId'], local.bookmarkId);
+    receive(page(cursor: 4, more: true, bookmarks: [remote()]), store.unsent().ids);
+    WatchStore.closeAll();
+    store = open();
+    expect(store.cursor, 4);
+    expect(store.unsent().changes, isEmpty);
+    expect(store.bookmarks(), hasLength(2));
+    receive(
+      page(
+        cursor: 20,
+        bookmarks: [
+          {...remote(position: 23), 'bookmarkId': local.bookmarkId},
+        ],
+      ),
+    );
+    expect(store.cursor, 20);
+    expect(store.bookmarks(), hasLength(2));
+  });
+
+  test('concurrent local edits survive older acknowledgements and losing edits revert', () {
+    receive(page(bookmarks: [remote(at: 500)]));
+    void edit(String name) => store.editBookmark(id, positionMs: 42, name: name, subfolder: null);
+    edit('one');
+    final first = store.unsent();
+    edit('two');
+    receive(page(cursor: 2), first.ids);
+    expect(store.bookmarks().single.name, 'two');
+    expect(store.unsent().changes.single['name'], 'two');
+    receive(page(cursor: 3), store.unsent().ids);
+    expect(store.bookmarks().single.name, 'first');
+    store.deleteBookmark(id);
+    receive(page(cursor: 4), store.unsent().ids);
+    expect(store.bookmarks().single.name, 'first');
+  });
+
+  test('delete remains hidden through paging, older replays and same-clock ties', () {
+    receive(page(bookmarks: [remote()]));
+    store.deleteBookmark(id);
+    receive(page(more: true), store.unsent().ids);
+    expect(store.bookmarks(), isEmpty);
+    expect(store.unsent().changes, isEmpty);
+    receive(page(bookmarks: [remote(deleted: true)]));
+    receive(
+      page(
+        bookmarks: [
+          remote(name: 'z'),
+          remote(at: 99, device: 'z'),
+        ],
+      ),
+    );
+    expect(store.bookmarks(), isEmpty);
+    receive(
+      page(
+        bookmarks: [
+          remote(device: 'b', position: 9),
+          remote(device: 'b', position: 10),
+        ],
+      ),
+    );
+    expect(store.bookmarks().single.positionMs, 9, reason: 'JSON rank compares digit strings');
+  });
+
+  test('a concurrent tombstone hides an older pending edit without dropping it from the outbox', () {
+    receive(page(bookmarks: [remote()]));
+    store.editBookmark(id, positionMs: 15, name: 'offline', subfolder: null);
+    receive(page(bookmarks: [remote(at: 200, deleted: true)]));
+    expect(store.bookmarks(), isEmpty);
+    expect(store.unsent().changes.single['name'], 'offline');
+    receive(page(), store.unsent().ids);
+    expect(store.bookmarks(), isEmpty);
+  });
+
+  test('malformed backfill rolls back the upgrade, cursor and acknowledgements together', () {
+    receive(page(cursor: 6, bookmarks: null));
+    store.addBookmark('i', positionMs: 3);
+    store.mark('i', watched: true);
+    final sent = store.unsent().ids;
+    final bad = page(cursor: 7, bookmarks: [remote(), remote()..remove('name')]);
+    expect(() => receive(bad, sent), throwsA(isA<TypeError>()));
+    expect(store.cursor, 6);
+    expect(store.unsent().ids, sent);
+    expect(store.bookmarks().single.positionMs, 3);
+    expect(receive(page(cursor: 7), sent), isTrue);
+    expect(store.cursor, 0);
+    expect(store.unsent().changes.single['type'], 'bookmark');
+  });
+
+  test('missing item and missing media remain listable as later pages arrive', () {
+    receive(page(more: true, bookmarks: [remote()]));
+    expect(store.bookmarks().single.item, isNull);
+    receive(
+      page(
+        items: [
+          const WatchItem(
+            itemId: 'i',
+            name: 'Recording',
+            place: MediaPlace('r', '', kind: 'stream'),
+          ),
+        ],
+      ),
+    );
+    final b = store.bookmarks().single;
+    expect(b.item!.file, isNull);
+    expect(b.category, 'Streams');
+    receive(page(items: [FakeServer.newItem('i', kind: 'movie')]));
+    expect(store.bookmarks().single.category, 'Anime');
+  });
+}
