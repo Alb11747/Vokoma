@@ -55,7 +55,7 @@ class WatchRecorder {
 
   /// Both run only while the video plays. Everything else that changes the
   /// place saves by itself.
-  Timer? _save;
+  Timer? _saveTimer;
   Timer? _send;
   bool _recording = false;
 
@@ -91,9 +91,9 @@ class WatchRecorder {
   }
 
   void _stopTimers() {
-    _save?.cancel();
+    _saveTimer?.cancel();
     _send?.cancel();
-    _save = _send = null;
+    _saveTimer = _send = null;
   }
 
   void _onPlaying(bool playing) {
@@ -101,7 +101,7 @@ class WatchRecorder {
     _tracker.playingChanged();
     if (playing) {
       _touched = true;
-      _save ??= Timer.periodic(saveEvery, (_) => save());
+      _saveTimer ??= Timer.periodic(saveEvery, (_) => save());
       _send ??= Timer.periodic(sendEvery, (_) => saveAndSend());
     } else {
       _stopTimers();
