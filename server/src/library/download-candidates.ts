@@ -28,6 +28,10 @@ const candidateSchema = z.object({
     .nullable()
     .describe("Recording start in UTC Unix milliseconds."),
   watched: z.boolean(),
+  variants: z
+    .array(z.object({ itemId: z.string(), watched: z.boolean() }))
+    .optional()
+    .describe("Other indexed items with this channel and exact start time."),
 });
 export const downloadCandidatesSchema = z.object({
   scope: z.object({
@@ -109,19 +113,23 @@ export function downloadCandidates(
 
   // The root index includes previously visited sibling seasons. Read only
   // the watched bit of the sync projection, never ranges or probe data.
-  // As in Items.offered, prefer an archive, then the first path.
+  // Put the anchor first so it keeps all variants even when a different
+  // item has an archive. Within each item follow Items.offered ordering.
   const files = db
     .prepare(
       `SELECT i.id, i.folder, i.name, f.id AS fileId, f.path, f.size,
               json_extract(i.published, '$.watched') AS watched
        FROM item i JOIN media_file f ON f.item_id=i.id AND f.root_id=i.root_id
        WHERE i.root_id=? AND i.kind=? AND f.missing=0 AND f.size>0
-       ORDER BY f.path LIKE '%.mkv' DESC, f.path`,
+       ORDER BY i.id=? DESC, f.path LIKE '%.mkv' DESC, f.path`,
     )
-    .all(root.id, root.kind);
+    .all(root.id, root.kind, itemId);
+  const seen = new Set<string>();
   const unique = new Map<string | number, Candidate>();
   for (const row of files) {
     const id = String(row.id);
+    if (seen.has(id)) continue;
+    seen.add(id);
     const folder = String(row.folder);
     const name = String(row.name);
     let season: number | null = null;
@@ -143,17 +151,21 @@ export function downloadCandidates(
         info.key !== series?.key ||
         info.special ||
         info.season === 0 ||
-        !info.episode
+        info.episode === undefined
       )
         continue;
       season = info.season ?? null;
       episode = info.episode;
     }
     // Same channel and instant only. Do not infer broadcast membership
-    // from titles or proximity. Keep the anchor even if a rival sorts first.
+    // from titles or proximity. Each item keeps its own watched flag.
     const key = startMs ?? id;
     const previous = unique.get(key);
-    if (previous && (id !== itemId || previous.itemId === id)) continue;
+    if (previous) {
+      previous.variants ??= [];
+      previous.variants.push({ itemId: id, watched: row.watched === 1 });
+      continue;
+    }
     unique.set(key, {
       itemId: id,
       fileId: String(row.fileId),

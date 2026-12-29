@@ -1756,7 +1756,7 @@ async function candidateIndex(t: import("node:test").TestContext) {
 
 test("download pages follow indexed seasons and editions, retaining watched episodes", async (t) => {
   const { db, items, add, get, page } = await candidateIndex(t);
-  const first = add("anime", "Show/S1/Show E1.mkv");
+  const first = add("anime", "Show/S1/Show E0.mkv");
   const anchor = add("anime", "Show/Show - 2.5.mkv");
   const next = add("anime", "Show/Season 2/Show E1.mkv");
   const other = add("anime", "Show/S1/[Other] Show E3.mkv");
@@ -1786,10 +1786,10 @@ test("download pages follow indexed seasons and editions, retaining watched epis
     {
       ...first,
       folder: "Show/S1",
-      name: "Show E1.mkv",
+      name: "Show E0.mkv",
       sizeBytes: 12,
       season: 1,
-      episode: 1,
+      episode: 0,
       startMs: null,
       watched: true,
     },
@@ -1820,12 +1820,18 @@ test("download pages follow indexed seasons and editions, retaining watched epis
 });
 
 test("download recordings use strict root and channel identity, never guessed broadcasts", async (t) => {
-  const { add, get, page } = await candidateIndex(t);
+  const { db, items, add, get, page } = await candidateIndex(t);
   const stamp = "[2026-01-01T00-00-00.000Z]";
   const later = "[2026-01-01T00-00-01.000Z]";
   const anchor = add("streams", `z/${stamp} Example - Part.ts`);
-  add("streams", `a/${stamp} example - Rival.mkv`);
-  add("streams", `a/${later} example - Rival.ts`);
+  const rival = add("streams", `a/${stamp} example - Rival.mkv`);
+  add("streams", `a/${stamp} example - Rival.ts`);
+  const third = add("streams", `b/${stamp} example - Third.mkv`);
+  const laterRival = add("streams", `a/${later} example - Rival.ts`);
+  transaction(db, () => {
+    items.saveState(rival.itemId, { ...emptyState, markedAt: 1 });
+    items.saveState(laterRival.itemId, { ...emptyState, markedAt: 1 });
+  });
   const name = `${later} EXAMPLE - Part.mkv`;
   const original = add("streams", `z/${later} EXAMPLE - Part.ts`);
   const archive = add("streams", `z/${name}`, 8);
@@ -1847,6 +1853,11 @@ test("download recordings use strict root and channel identity, never guessed br
   });
   assert.equal(a.candidates[0].itemId, anchor.itemId);
   assert.equal(a.candidates[0].fileId, anchor.fileId);
+  assert.equal(a.candidates[0].watched, false);
+  assert.deepEqual(a.candidates[0].variants, [
+    { itemId: rival.itemId, watched: true },
+    { itemId: third.itemId, watched: false },
+  ]);
   const b = await page(
     anchor.itemId,
     "?cursor=" + encodeURIComponent(a.nextCursor),
@@ -1860,9 +1871,34 @@ test("download recordings use strict root and channel identity, never guessed br
       season: null,
       episode: null,
       startMs: Date.UTC(2026, 0, 1, 0, 0, 1),
+      variants: [{ itemId: laterRival.itemId, watched: true }],
       watched: false,
     },
   ]);
+  assert.equal(b.nextCursor, null);
+});
+
+test("a new preferred archive cannot repeat a paged recording", async (t) => {
+  const { add, page } = await candidateIndex(t);
+  const stamp = "[2026-01-01T00-00-00.000Z]";
+  const first = add("streams", `a/${stamp} example - First.ts`);
+  const anchor = add("streams", "[2026-01-01T00-00-01.000Z] example - Next.ts");
+  const a = await page(anchor.itemId, "?limit=1");
+  assert.equal(a.candidates[0].itemId, first.itemId);
+  assert.ok(a.nextCursor);
+  const archive = add("streams", `z/${stamp} example - Archive.mkv`);
+  const refreshed = await page(anchor.itemId, "?limit=1");
+  assert.equal(refreshed.candidates[0].itemId, archive.itemId);
+  assert.deepEqual(refreshed.candidates[0].variants, [
+    { itemId: first.itemId, watched: false },
+  ]);
+  const b = await page(
+    anchor.itemId,
+    "?cursor=" + encodeURIComponent(a.nextCursor),
+  );
+  assert.equal(b.candidates.length, 1);
+  assert.equal(b.candidates[0].itemId, anchor.itemId);
+  assert.equal(b.candidates[0].variants, undefined);
   assert.equal(b.nextCursor, null);
 });
 
