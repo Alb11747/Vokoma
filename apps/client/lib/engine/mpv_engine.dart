@@ -218,7 +218,7 @@ class MpvEngine implements PlayerEngine {
       await _set('demuxer-max-bytes', '${64 * 1024 * 1024}');
     }
     // Without this mpv would already wait for data after the beginning, and a
-    // seek has to wait for that, too.
+    // seek has to wait for that, too. Allowed again in [_seekDirectly].
     if (opening == _openings) jump ? await _holdReading(opening) : await _allowReading();
     // The lists of the previous file must not pass for those of this one.
     _emit(_tracksController, _tracks = const []);
@@ -367,8 +367,13 @@ class MpvEngine implements PlayerEngine {
   /// Seeks with few requests: jumps to where the time should be in the file,
   /// corrects that if needed, and for an exact seek goes on inside mpv's cache.
   Future<bool> _seekDirectly(Duration target, SeekMode mode, bool Function() replaced) async {
-    Future<bool> seek(List<String> command) =>
-        _untilShown(FrameCommand.seek, () => _command(command), replaced: replaced);
+    Future<bool> seek(List<String> command) => _untilShown(FrameCommand.seek, () async {
+      // Before the seek, because only that makes a paused mpv read on. By now it
+      // has what it needs for its first picture and has stopped, so it does not
+      // begin to read here.
+      await _allowReading();
+      return !replaced() && await _command(command);
+    }, replaced: replaced);
     return runDirectSeek(
       target: target,
       length: await _length(),
@@ -377,11 +382,7 @@ class MpvEngine implements PlayerEngine {
       // percent as bytes, but only with the keyframe flag.
       jump: (percent) => seek(['seek', percent.toStringAsFixed(9), 'absolute-percent+keyframes']),
       position: currentPosition,
-      untilCached: () async {
-        // Not before the jump, which would have to wait for what is being read.
-        await _allowReading();
-        return _untilCached(target, replaced);
-      },
+      untilCached: () => _untilCached(target, replaced),
       seekInCache: () => _seekInCache(target, replaced),
       ordinary: () => seek(seekCommand(target, relative: false, mode: mode)),
       replaced: replaced,

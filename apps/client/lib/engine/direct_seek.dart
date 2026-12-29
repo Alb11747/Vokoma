@@ -48,10 +48,20 @@ class DirectSeek {
         : before.abs() <= const Duration(seconds: 3)) {
       return true;
     }
-    if (at < _aim) {
-      _low = (at: at, percent: _percent);
-    } else {
-      _high = (at: at, percent: _percent);
+    final here = (at: at, percent: _percent);
+    final beyond = at < _aim ? _low : _high;
+    at < _aim ? _low = here : _high = here;
+    // Around the landing the bitrate is more like that of the part behind it than
+    // the average towards the aim, which can hold a sudden change. With that
+    // average alone the jumps came closer from one side only, in tiny steps.
+    final span = (at - beyond.at).inMicroseconds;
+    if (span != 0) {
+      final rate = (here.percent - beyond.percent) / span;
+      final percent = here.percent + (_aim - at).inMicroseconds * rate;
+      if (percent > _low.percent && percent < _high.percent) {
+        _percent = percent;
+        return false;
+      }
     }
     _estimate();
     return false;
