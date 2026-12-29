@@ -6741,6 +6741,79 @@
                             "type": {
                               "type": "string",
                               "enum": [
+                                "seriesTrackPref"
+                              ]
+                            },
+                            "itemId": {
+                              "type": "string",
+                              "maxLength": 64
+                            },
+                            "at": {
+                              "type": "integer",
+                              "minimum": 0,
+                              "maximum": 8640000000000000
+                            },
+                            "seriesKey": {
+                              "type": "string",
+                              "pattern": "^[A-Za-z0-9_-]{43}$",
+                              "description": "Opaque series.key from a listing or sync item. The indexed itemId must belong to that series."
+                            },
+                            "choice": {
+                              "type": "object",
+                              "properties": {
+                                "audioLanguage": {
+                                  "nullable": true,
+                                  "type": "string",
+                                  "maxLength": 64
+                                },
+                                "subtitles": {
+                                  "type": "object",
+                                  "additionalProperties": {
+                                    "type": "object",
+                                    "properties": {
+                                      "kind": {
+                                        "type": "string",
+                                        "enum": [
+                                          "full",
+                                          "signs",
+                                          "commentary",
+                                          "off"
+                                        ]
+                                      },
+                                      "language": {
+                                        "nullable": true,
+                                        "type": "string",
+                                        "maxLength": 64
+                                      }
+                                    },
+                                    "required": [
+                                      "kind",
+                                      "language"
+                                    ]
+                                  },
+                                  "description": "The subtitle choice for each audio language."
+                                }
+                              },
+                              "required": [
+                                "audioLanguage",
+                                "subtitles"
+                              ]
+                            }
+                          },
+                          "required": [
+                            "type",
+                            "itemId",
+                            "at",
+                            "seriesKey",
+                            "choice"
+                          ]
+                        },
+                        {
+                          "type": "object",
+                          "properties": {
+                            "type": {
+                              "type": "string",
+                              "enum": [
                                 "trackPref"
                               ]
                             },
@@ -6846,6 +6919,43 @@
                       "items": {
                         "type": "object",
                         "properties": {
+                          "series": {
+                            "type": "object",
+                            "properties": {
+                              "key": {
+                                "type": "string",
+                                "description": "Opaque grouping key scoped to the library root and release path."
+                              },
+                              "title": {
+                                "type": "string"
+                              },
+                              "season": {
+                                "type": "integer",
+                                "minimum": 0,
+                                "maximum": 9007199254740991
+                              },
+                              "episode": {
+                                "type": "number",
+                                "minimum": 0
+                              },
+                              "special": {
+                                "type": "string",
+                                "enum": [
+                                  "ova",
+                                  "ona",
+                                  "special",
+                                  "extra",
+                                  "opening",
+                                  "ending"
+                                ]
+                              }
+                            },
+                            "required": [
+                              "key",
+                              "title"
+                            ],
+                            "additionalProperties": false
+                          },
                           "itemId": {
                             "type": "string"
                           },
@@ -7031,6 +7141,72 @@
                       },
                       "description": "Present even on empty pages. Use the item's kind for the top-level folder: Streams for stream, Anime otherwise."
                     },
+                    "seriesTrackPrefs": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "seriesKey": {
+                            "type": "string",
+                            "pattern": "^[A-Za-z0-9_-]{43}$",
+                            "description": "Opaque series.key from a listing or sync item. The indexed itemId must belong to that series."
+                          },
+                          "at": {
+                            "type": "number"
+                          },
+                          "choice": {
+                            "type": "object",
+                            "properties": {
+                              "audioLanguage": {
+                                "nullable": true,
+                                "type": "string",
+                                "maxLength": 64
+                              },
+                              "subtitles": {
+                                "type": "object",
+                                "additionalProperties": {
+                                  "type": "object",
+                                  "properties": {
+                                    "kind": {
+                                      "type": "string",
+                                      "enum": [
+                                        "full",
+                                        "signs",
+                                        "commentary",
+                                        "off"
+                                      ]
+                                    },
+                                    "language": {
+                                      "nullable": true,
+                                      "type": "string",
+                                      "maxLength": 64
+                                    }
+                                  },
+                                  "required": [
+                                    "kind",
+                                    "language"
+                                  ],
+                                  "additionalProperties": false
+                                },
+                                "description": "The subtitle choice for each audio language."
+                              }
+                            },
+                            "required": [
+                              "audioLanguage",
+                              "subtitles"
+                            ],
+                            "additionalProperties": false
+                          }
+                        },
+                        "required": [
+                          "seriesKey",
+                          "at",
+                          "choice"
+                        ],
+                        "additionalProperties": false
+                      },
+                      "description": "Always present. Series choices take precedence over folder choices."
+                    },
                     "trackPrefs": {
                       "type": "array",
                       "items": {
@@ -7132,6 +7308,7 @@
                     "more",
                     "items",
                     "bookmarks",
+                    "seriesTrackPrefs",
                     "trackPrefs",
                     "ignored"
                   ],

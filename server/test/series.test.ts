@@ -131,3 +131,17 @@ test("series identifies extras and specials without inventing season or episode 
   }
   assert.deepEqual(anime("Sky/OVA.mkv"), { key, title: "Sky", special: "ova" });
 });
+
+test("filename releases separate mixed editions without changing the title", () => {
+  const one = anime("Mixed/[One] Sky - 01.mkv")!;
+  assert.equal(one.title, "Sky");
+  assert.equal(one.key, anime("Mixed/[One] Sky - 02 [720p].ts")!.key);
+  for (const other of ["[Two] Sky", "Sky", "[One] River"]) {
+    assert.notEqual(one.key, anime(`Mixed/${other} - 02.mkv`)!.key);
+  }
+  assert.notEqual(
+    anime("[One] Sky/[Two] Sky - 02.mkv")!.key,
+    anime("[One] Sky/01.mkv")!.key,
+  );
+  assert.equal(anime("Mixed/[1080p].mkv"), undefined);
+});

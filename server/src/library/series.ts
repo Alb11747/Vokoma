@@ -65,15 +65,48 @@ function titleBefore(name: string, index?: number) {
   return name.slice(0, index).replace(/[ –—-]+$/, "");
 }
 
-/** A listing hint only. No sibling lookups, probes or persistent item identity. */
+// Keep leading release tags separate from display cleanup. A repeated
+// parent tag identifies the same release as a bare episode in that folder.
+function releaseTags(name: string) {
+  const prefix = name.match(/^(?:\s*\[[^\]]+\])+/)?.[0] ?? "";
+  return Array.from(prefix.matchAll(/\[([^\]]+)\]/g), (m) => m[1]!).filter(
+    (tag) =>
+      !/^(?:S\d{1,2}E\d+|E\d+|(?:OVA|ONA|SP|NCOP|NCED)\d*|\d{3,4}p|[a-f\d]{8})$/i.test(
+        tag,
+      ),
+  );
+}
+
 export function parseSeries(
   rootId: string,
   kind: LibraryKind,
   path: string,
 ): Series | undefined {
+  const slash = path.lastIndexOf("/");
+  return seriesForItem({
+    root_id: rootId,
+    kind,
+    folder: path.substring(0, slash),
+    name: path.slice(slash + 1).replace(/\.[^.]+$/, ""),
+  });
+}
+
+/** Indexed stems survive both missing files and archive extension changes. */
+export function seriesForItem({
+  root_id: rootId,
+  kind,
+  folder,
+  name,
+}: {
+  root_id: string;
+  kind: LibraryKind;
+  folder: string;
+  name: string;
+}): Series | undefined {
   if (kind === "stream") return;
-  const parents = path.split("/");
-  const file = clean(parents.pop()!.replace(/\.[^.]+$/, ""));
+  const parents = folder ? folder.split("/") : [];
+  const file = clean(name);
+  if (!file) return;
   let season: number | undefined;
   let special: Special | undefined;
 
@@ -142,8 +175,15 @@ export function parseSeries(
 
   // A shared folder can contain multiple shows or movies. Include the
   // parsed title even below a release directory. JSON frames the parts.
+  const tags = releaseTags(name);
+  const parentTags = releaseTags(parents.at(-1) ?? "");
+  const distinct =
+    tags.every((tag, i) => tag === parentTags[i]) &&
+    tags.length === parentTags.length
+      ? []
+      : tags;
   const key = createHash("sha256")
-    .update(JSON.stringify([rootId, parents, title.toLowerCase()]))
+    .update(JSON.stringify([rootId, parents, title.toLowerCase(), ...distinct]))
     .digest("base64url");
   return {
     key,

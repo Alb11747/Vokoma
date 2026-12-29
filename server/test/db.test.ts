@@ -2,6 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import {
+  copyFileSync,
   mkdtempSync,
   readFileSync,
   readdirSync,
@@ -440,4 +441,36 @@ test("version 7 adds bookmarks without changing existing sync state", (t) => {
   const backup = new DatabaseSync(`${path}.bak`);
   assert.equal(version(backup), 6);
   backup.close();
+});
+
+test("version 8 preserves folder choices and backs up a restorable version 7", (t) => {
+  const { path, dir } = fixture(t);
+  const previous = migrations.slice(0, 7);
+  let db = openDatabase(path, previous);
+  db.exec(`
+    INSERT INTO track_pref VALUES('r','Show','{"audioLanguage":"ja","subtitles":{}}',2,'d',3);
+    UPDATE sync_counter SET value=3;`);
+  const choices = db.prepare("SELECT * FROM track_pref").all();
+  db.close();
+
+  db = openDatabase(path);
+  assert.equal(version(db), migrations.length);
+  assert.deepEqual(db.prepare("SELECT * FROM track_pref").all(), choices);
+  assert.deepEqual(db.prepare("SELECT * FROM series_pref").all(), []);
+  db.exec(
+    "INSERT INTO series_pref VALUES('key','{}',4,'d',4); UPDATE sync_counter SET value=4",
+  );
+  db.close();
+  assert.throws(
+    () => openDatabase(path, previous),
+    /newer than supported version 7/,
+  );
+  const restored = join(dir, "restored.sqlite");
+  copyFileSync(`${path}.bak`, restored);
+  db = openDatabase(restored, previous);
+  assert.equal(version(db), 7);
+  assert.deepEqual(db.prepare("SELECT * FROM track_pref").all(), choices);
+  assert.equal(db.prepare("SELECT value FROM sync_counter").get()!.value, 3);
+  assert.throws(() => db.prepare("SELECT * FROM series_pref"), /no such table/);
+  db.close();
 });

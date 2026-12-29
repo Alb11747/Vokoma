@@ -169,6 +169,12 @@ export const trackChoiceSchema = z.object({
     )
     .describe("The subtitle choice for each audio language."),
 });
+const seriesKey = z
+  .string()
+  .regex(/^[A-Za-z0-9_-]{43}$/)
+  .describe(
+    "Opaque series.key from a listing or sync item. The indexed itemId must belong to that series.",
+  );
 const itemChange = { itemId: z.string().max(64), at: time };
 // SQLite text must round-trip exactly for the final conflict tie-break.
 const bookmarkText = z
@@ -206,6 +212,12 @@ export const changeSchema = z
     z.object({ type: z.literal("markUnwatched"), ...itemChange }),
     z.object({ type: z.literal("bookmark"), ...bookmarkFields }),
     z.object({
+      type: z.literal("seriesTrackPref"),
+      ...itemChange,
+      seriesKey,
+      choice: trackChoiceSchema,
+    }),
+    z.object({
       type: z.literal("trackPref"),
       rootId: z.string().max(256),
       folder: z.string().max(4096),
@@ -239,6 +251,7 @@ export const syncRequestSchema = z.object({
     .max(10_000),
 });
 export const syncItemSchema = z.object({
+  series: seriesSchema.optional(),
   itemId: z.string(),
   name: z.string().describe("File name without its extension."),
   rootId: z.string(),
@@ -283,6 +296,17 @@ export const syncResponseSchema = z.object({
     .array(z.object({ ...bookmarkFields, deviceId: z.string() }))
     .describe(
       "Present even on empty pages. Use the item's kind for the top-level folder: Streams for stream, Anime otherwise.",
+    ),
+  seriesTrackPrefs: z
+    .array(
+      z.object({
+        seriesKey,
+        at: z.number(),
+        choice: trackChoiceSchema,
+      }),
+    )
+    .describe(
+      "Always present. Series choices take precedence over folder choices.",
     ),
   trackPrefs: z.array(
     z.object({

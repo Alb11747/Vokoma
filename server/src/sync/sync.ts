@@ -1,6 +1,7 @@
 import type { z } from "zod";
 import { transaction, type Database } from "../db.js";
 import type { Files } from "../library/files.js";
+import { seriesForItem } from "../library/series.js";
 import type { Items } from "../library/items.js";
 import {
   changeSchema,
@@ -18,7 +19,7 @@ import {
 } from "./merge.js";
 type Request = z.infer<typeof syncRequestSchema>;
 type Response = z.infer<typeof syncResponseSchema>;
-type PrefChange = Extract<Change, { type: "trackPref" }>;
+type PrefChange = Extract<Change, { type: "trackPref" | "seriesTrackPref" }>;
 type BookmarkChange = Extract<Change, { type: "bookmark" }>;
 type Bookmark = Response["bookmarks"][number];
 type BookmarkRow = Omit<Bookmark, "deleted"> & { deleted: number; seq: number };
@@ -43,13 +44,13 @@ function rank({
   };
 }
 type PrefRow = {
-  root_id: string;
-  folder: string;
   value: string;
   at: number;
   device_id: string;
   seq: number;
 };
+type FolderPrefRow = PrefRow & { root_id: string; folder: string };
+type SeriesPrefRow = PrefRow & { series_key: string };
 /** Recently played items checked per library folder on every sync. */
 const RECENT = 10;
 
@@ -69,6 +70,13 @@ export class Sync {
       ),
       prefsAfter: db.prepare(
         "SELECT * FROM track_pref WHERE seq>? ORDER BY seq LIMIT ?",
+      ),
+      seriesPrefsAfter: db.prepare(
+        "SELECT * FROM series_pref WHERE seq>? ORDER BY seq LIMIT ?",
+      ),
+      seriesPref: db.prepare("SELECT * FROM series_pref WHERE series_key=?"),
+      saveSeriesPref: db.prepare(
+        "INSERT OR REPLACE INTO series_pref(series_key,value,at,device_id,seq) VALUES(?,?,?,?,?)",
       ),
       bookmarksAfter: db.prepare(
         `${selectBookmark} WHERE seq>? ORDER BY seq LIMIT ?`,
@@ -126,7 +134,9 @@ export class Sync {
         this.statements.itemsAfter.all(start, this.pageSize) as { id: string }[]
       ).map((row) => row.id),
       ...changes.flatMap(({ change }) =>
-        "itemId" in change ? [change.itemId] : [],
+        "itemId" in change && change.type !== "seriesTrackPref"
+          ? [change.itemId]
+          : [],
       ),
       ...(this.statements.recent.all(RECENT) as { item_id: string }[]).map(
         (row) => row.item_id,
@@ -149,9 +159,9 @@ export class Sync {
     const byItem = new Map<string, WatchState[]>();
     for (const { index, change } of changes) {
       const at = toServerTime(change.at, deviceTime, serverTime);
-      if (change.type === "trackPref") {
-        if (!this.applyPref(deviceId, at, change))
-          ignored.push({ index, reason: "unknown_folder" });
+      if (change.type === "trackPref" || change.type === "seriesTrackPref") {
+        const reason = this.applyPref(deviceId, at, change);
+        if (reason) ignored.push({ index, reason });
         continue;
       }
       if (change.type === "bookmark") {
@@ -212,8 +222,19 @@ export class Sync {
     return true;
   }
   private applyPref(deviceId: string, at: number, change: PrefChange) {
-    const { rootId, folder, choice } = change;
-    if (!this.statements.knownFolder.get(rootId, folder)) return false;
+    const { choice } = change;
+    const series = change.type === "seriesTrackPref";
+    if (series) {
+      const item = this.items.get(change.itemId);
+      if (!item) return "unknown_item";
+      if (seriesForItem(item)?.key !== change.seriesKey) return "invalid";
+    } else if (!this.statements.knownFolder.get(change.rootId, change.folder))
+      return "unknown_folder";
+    const key = series ? [change.seriesKey] : [change.rootId, change.folder];
+    const select = series ? this.statements.seriesPref : this.statements.pref;
+    const save = series
+      ? this.statements.saveSeriesPref
+      : this.statements.savePref;
     const next = {
       at,
       deviceId,
@@ -227,20 +248,12 @@ export class Sync {
         ),
       }),
     };
-    const row = this.statements.pref.get(rootId, folder) as PrefRow | undefined;
+    const row = select.get(...key) as PrefRow | undefined;
     if (
       !row ||
       isNewer(next, { at: row.at, deviceId: row.device_id, value: row.value })
     )
-      this.statements.savePref.run(
-        rootId,
-        folder,
-        next.value,
-        at,
-        deviceId,
-        this.items.nextSeq(),
-      );
-    return true;
+      save.run(...key, next.value, at, deviceId, this.items.nextSeq());
   }
   /**
    * A device that saw a higher number than the server ever gave out talks to a
@@ -255,9 +268,7 @@ export class Sync {
    * reads them moves behind the last page, so it can come twice but is never
    * left out.
    */
-  private page(
-    start: number,
-  ): Pick<Response, "cursor" | "more" | "items" | "trackPrefs" | "bookmarks"> {
+  private page(start: number): Omit<Response, "serverTime" | "ignored"> {
     const limit = this.pageSize + 1;
     const rows = [
       ...(
@@ -266,9 +277,12 @@ export class Sync {
           published: string;
         }[]
       ).map((row) => ({ seq: row.seq, item: row })),
-      ...(this.statements.prefsAfter.all(start, limit) as PrefRow[]).map(
+      ...(this.statements.prefsAfter.all(start, limit) as FolderPrefRow[]).map(
         (row) => ({ seq: row.seq, pref: row }),
       ),
+      ...(
+        this.statements.seriesPrefsAfter.all(start, limit) as SeriesPrefRow[]
+      ).map((row) => ({ seq: row.seq, seriesPref: row })),
       ...(
         this.statements.bookmarksAfter.all(start, limit) as BookmarkRow[]
       ).map(unpack),
@@ -282,6 +296,19 @@ export class Sync {
       ),
       bookmarks: page.flatMap((row) =>
         "bookmark" in row ? [row.bookmark] : [],
+      ),
+      seriesTrackPrefs: page.flatMap((row) =>
+        "seriesPref" in row
+          ? [
+              {
+                seriesKey: row.seriesPref.series_key,
+                at: row.seriesPref.at,
+                choice: JSON.parse(
+                  row.seriesPref.value,
+                ) as PrefChange["choice"],
+              },
+            ]
+          : [],
       ),
       trackPrefs: page.flatMap((row) =>
         "pref" in row
