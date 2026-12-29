@@ -1,0 +1,78 @@
+# One-off check of a published Windows build on a throwaway runner. Independent
+# of the client and release workflows. See tools/windows-acceptance/README.md.
+name: Windows acceptance
+
+on:
+  pull_request:
+    paths:
+      - tools/windows-acceptance/**
+      - .github/workflows/windows-acceptance.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-acceptance-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  VERSION: 0.1.1-nightly.31
+
+jobs:
+  # The Windows image has no ffmpeg.
+  media:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg fonts-dejavu-core
+      - run: bash tools/windows-acceptance/media.sh "$RUNNER_TEMP/acceptance.ts"
+      # Only the generated video. Nothing recorded from a screen is uploaded.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: windows-acceptance-generated-video
+          path: ${{ runner.temp }}/acceptance.ts
+          retention-days: 1
+          if-no-files-found: error
+
+  windows:
+    needs: media
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: windows-acceptance-generated-video
+          path: ${{ runner.temp }}/media
+      - uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1 # v5
+        with:
+          dotnet-version: '8.0.x'
+      - name: Build the driver
+        run: dotnet build tools/windows-acceptance/Acceptance.csproj -c Release -o "$env:RUNNER_TEMP/driver"
+      # Public files, so no token is used.
+      - name: Download the published release
+        shell: bash
+        run: |
+          mkdir "$RUNNER_TEMP/release"
+          for file in update.json update.json.sig "Vokoma-$VERSION-full.nupkg" Vokoma-win-Portable.zip; do
+            curl --fail --silent --show-error --location --retry 3 --output "$RUNNER_TEMP/release/$file" \
+              "https://github.com/$GITHUB_REPOSITORY/releases/download/nightly-$VERSION/$file"
+          done
+      - name: Verify the signature and the hash
+        shell: bash
+        run: node tools/windows-acceptance/verify-release.mjs "$RUNNER_TEMP/release" "$VERSION"
+      - name: Compare the portable app with the signed package, then extract it
+        shell: bash
+        run: |
+          "$RUNNER_TEMP/driver/Acceptance.exe" extract "$RUNNER_TEMP/release/Vokoma-win-Portable.zip" \
+            "$RUNNER_TEMP/release/Vokoma-$VERSION-full.nupkg" "$RUNNER_TEMP/app"
+      - name: Play, seek, chat, progress and picture-in-picture
+        shell: bash
+        timeout-minutes: 12
+        run: |
+          "$RUNNER_TEMP/driver/Acceptance.exe" run "$RUNNER_TEMP/app" "$RUNNER_TEMP/media/acceptance.ts"
