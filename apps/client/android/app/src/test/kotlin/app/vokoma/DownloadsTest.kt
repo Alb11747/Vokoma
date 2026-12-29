@@ -259,6 +259,71 @@ class DownloadsTest {
     private fun answer(state: String, id: String = "c", size: Long? = null, error: String? = null) = JSONObject()
         .put("copyId", id).put("state", state).put("sizeBytes", size ?: JSONObject.NULL).put("error", error ?: JSONObject.NULL)
 
+    private fun automaticStream(smaller: Boolean? = true): JSONObject {
+        val file = JSONObject().put("kind", "stream").put("id", "f").put("name", "f.ts")
+            .put("size", 9 * GB).put("copySize", 3 * GB)
+        return JSONObject().put("action", "enqueue").put("automatic", true)
+            .put("smaller", smaller).put("files", JSONArray().put(file))
+    }
+
+    @Test fun automaticStreamCannotSilentlySwitchToOriginalAtEnqueue() {
+        for (selected in listOf(true, false, null)) {
+            for (current in listOf(true, false)) {
+                val queue = DownloadQueue(JSONObject().put("smaller", current), temp.root, { null }, { true }) {}
+                queue.command(automaticStream(selected))
+                assertEquals(current, queue.data.getBoolean("smaller"))
+                if (selected == false && !current) {
+                    assertEquals(9 * GB, queue.next(automatic = true)!!.getLong("size"))
+                } else {
+                    assertNull(queue.next(automatic = true))
+                    assertEquals(3 * GB, queue.toPrepare(true).single().getLong("size"))
+                }
+            }
+        }
+
+        // Originals were selected, then a manual action switched back to copies.
+        val queue = DownloadQueue(JSONObject(), temp.root, { null }, { true }) {}
+        val batch = automaticStream(false)
+        batch.getJSONArray("files").put(JSONObject().put("kind", "stream").put("id", "g")
+            .put("name", "g.ts").put("size", 9 * GB))
+        assertThrows(DownloadError::class.java) { queue.command(batch) }
+        assertEquals(0, queue.data.getJSONArray("items").length())
+    }
+
+    @Test fun automaticCopyRefusalRequiresExplicitOriginalApproval() {
+        var saved = "{}"
+        fun restore() = DownloadQueue(JSONObject(saved), temp.root, { null }, { true }) { saved = it }
+        val queue = restore()
+        queue.command(automaticStream())
+        val server = MockWebServer()
+        server.start(InetAddress.getByName("127.0.0.1"), 0)
+        try {
+            val api = ServerApi(server.url("/").toString(), { it.openConnection() as HttpURLConnection }, { "t" })
+            // A provisional listing estimate can be wrong after codec probing
+            // or a move to overflow storage. Both return the same refusal.
+            server.enqueue(MockResponse().setResponseCode(409).setBody("""{"error":{"code":"copy_not_offered"}}"""))
+            Copies(api).talk(queue, mutableSetOf(), this, true) { it() }
+            assertEquals(1, server.requestCount)
+            assertEquals("POST /api/files/f/copy HTTP/1.1", server.takeRequest().requestLine)
+            val restarted = restore()
+            val row = restarted.data.getJSONArray("items").getJSONObject(0)
+            assertEquals("failed", row.getString("status"))
+            assertTrue(row.getBoolean("copy"))
+            assertEquals(3 * GB, row.getLong("size"))
+            assertNull(restarted.next())
+            assertNull(restarted.next(automatic = true))
+            restarted.command(JSONObject().put("action", "resume").put("id", "f"))
+            assertSame(row, restarted.toPrepare(true).single())
+            assertNull(restarted.next(automatic = true))
+            restarted.command(JSONObject().put("action", "original").put("id", "f"))
+            assertSame(row, restarted.next(automatic = true))
+            assertFalse(row.optBoolean("copy"))
+            assertEquals(9 * GB, row.getLong("size"))
+        } finally {
+            server.shutdown()
+        }
+    }
+
     @Test fun smallerCopies() {
         var saved = "{}"
         fun restore() = DownloadQueue(JSONObject(saved), temp.root, { null }, { true }) { saved = it }
