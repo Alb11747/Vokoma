@@ -155,6 +155,18 @@ export const trackChoiceSchema = z.object({
     .describe("The subtitle choice for each audio language."),
 });
 const itemChange = { itemId: z.string().max(64), at: time };
+// SQLite text must round-trip exactly for the final conflict tie-break.
+const bookmarkText = z
+  .string()
+  .refine((s) => s.isWellFormed() && !s.includes("\0"));
+const bookmarkFields = {
+  ...itemChange,
+  bookmarkId: z.uuid().toLowerCase(),
+  positionMs: offset,
+  name: bookmarkText.max(256),
+  subfolder: bookmarkText.min(1).max(128).nullable(),
+  deleted: z.boolean(),
+};
 export const changeSchema = z
   .discriminatedUnion("type", [
     z.object({
@@ -174,6 +186,7 @@ export const changeSchema = z
       .refine((r) => r.startMs < r.endMs, "Range is empty"),
     z.object({ type: z.literal("markWatched"), ...itemChange }),
     z.object({ type: z.literal("markUnwatched"), ...itemChange }),
+    z.object({ type: z.literal("bookmark"), ...bookmarkFields }),
     z.object({
       type: z.literal("trackPref"),
       rootId: z.string().max(256),
@@ -248,6 +261,11 @@ export const syncResponseSchema = z.object({
   cursor: z.number().describe("Send this as `since` in the next request."),
   more: z.boolean().describe("Ask again at once with the new `cursor`."),
   items: z.array(syncItemSchema),
+  bookmarks: z
+    .array(z.object({ ...bookmarkFields, deviceId: z.string() }))
+    .describe(
+      "Present even on empty pages. Use the item's kind for the top-level folder: Streams for stream, Anime otherwise.",
+    ),
   trackPrefs: z.array(
     z.object({
       rootId: z.string(),

@@ -28,7 +28,7 @@ type StateRow = {
 type OfferedFile = { id: string; path: string; size: number; probe: string };
 
 /**
- * Items and what devices know about them. Every item with state has a
+ * Items and what devices know about them. Every item with state or a live bookmark has a
  * `published` copy: the complete answer devices get. `publish` builds it again
  * and gives it a new change number only if something in it is different, so
  * callers may publish whenever something might have changed.
@@ -55,6 +55,9 @@ export class Items {
       ),
       paths: db.prepare("SELECT path FROM media_file WHERE item_id=?"),
       state: db.prepare("SELECT * FROM item_state WHERE item_id=?"),
+      bookmarked: db.prepare(
+        "SELECT 1 FROM bookmark WHERE item_id=? AND deleted=0 LIMIT 1",
+      ),
       saveState: db.prepare(
         "INSERT OR REPLACE INTO item_state(item_id,position_ms,position_duration_ms,position_at,position_device,marked_at,reset_at) VALUES(?,?,?,?,?,?,?)",
       ),
@@ -82,7 +85,9 @@ export class Items {
       for (const root of config.roots)
         setKind.run(root.kind, root.id, root.kind);
       for (const { item_id } of db
-        .prepare("SELECT item_id FROM item_state")
+        .prepare(
+          "SELECT item_id FROM item_state UNION SELECT item_id FROM bookmark WHERE deleted=0",
+        )
         .all() as { item_id: string }[])
         this.publish(item_id);
     });
@@ -158,7 +163,11 @@ export class Items {
   }
   publish(id: string) {
     const item = this.get(id);
-    if (!item || !this.statements.state.get(id)) return;
+    if (
+      !item ||
+      (!this.statements.state.get(id) && !this.statements.bookmarked.get(id))
+    )
+      return;
     const { position, markedAt, resetAt, ranges: stored } = this.state(id);
     const file = this.offered(id);
     const servable = this.config.roots.some((r) => r.id === item.root_id);
