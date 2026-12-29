@@ -63,13 +63,25 @@ extension ScopedDownloads on Downloads {
     }
   }
 
-  /// Returns the number of selected streams deferred for lack of a safe
-  /// smaller-copy estimate. Explicit original downloads use the normal budget.
-  Future<int> prefetchScope(Api api, String itemId, DownloadScope scope, {List<Json>? listing}) async {
-    bool allowed() => !_disposed && api.server == server && _store.belongsTo(api) && consent(scope) == true;
-    if (!allowed()) return 0;
+  /// Reports missing estimates separately from this enqueue's native error.
+  /// [eligible] lets the player withdraw a request while a page is in flight.
+  Future<({int deferred, String? error})> prefetchScope(
+    Api api,
+    String itemId,
+    DownloadScope scope, {
+    List<Json>? listing,
+    bool Function()? eligible,
+  }) async {
+    const empty = (deferred: 0, error: null);
+    bool allowed() =>
+        !_disposed &&
+        (eligible?.call() ?? true) &&
+        api.server == server &&
+        _store.belongsTo(api) &&
+        consent(scope) == true;
+    if (!allowed()) return empty;
     final anchor = _store.resolve(itemId);
-    if (anchor.startsWith('file:')) return 0;
+    if (anchor.startsWith('file:')) return empty;
     var revision = _store.watchRevision;
     var restarted = false;
     final files = <Json>[];
@@ -81,10 +93,10 @@ extension ScopedDownloads on Downloads {
       try {
         page = await api.downloadCandidates(anchor, cursor: cursor);
       } on ApiException catch (e) {
-        if (e.statusCode == 404) return 0;
+        if (e.statusCode == 404) return empty;
         rethrow;
       }
-      if (!allowed() || DownloadScope._read(page['scope'] as Json)._key != scope._key) return 0;
+      if (!allowed() || DownloadScope._read(page['scope'] as Json)._key != scope._key) return empty;
       // Sync can acknowledge an edit before returning the confirmed item.
       // Re-read earlier pages whose flags predate that acknowledgment. If
       // sync is still changing the window, defer until the next playback.
@@ -115,7 +127,7 @@ extension ScopedDownloads on Downloads {
 
       final selected = window.files;
       final total = selected.length;
-      if (total == 0) return 0;
+      if (total == 0) return empty;
       final preferSmaller = scope.kind == 'stream' ? smaller : null;
       if (preferSmaller == true) {
         // A probe can open remote media before Android checks the network.
@@ -136,10 +148,13 @@ extension ScopedDownloads on Downloads {
         }
         selected.removeWhere((file) => (file['copySize'] as int? ?? 0) <= 0);
       }
-      if (selected.isNotEmpty && allowed()) {
-        await command('enqueue', {'automatic': true, 'smaller': ?preferSmaller, 'files': selected});
+      String? failure;
+      if (selected.isNotEmpty) {
+        if (!allowed()) return empty;
+        failure = await _command('enqueue', {'automatic': true, 'smaller': ?preferSmaller, 'files': selected});
+        if (!allowed()) return empty;
       }
-      return total - selected.length;
+      return (deferred: total - selected.length, error: failure);
     }
   }
 

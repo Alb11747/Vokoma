@@ -287,6 +287,13 @@ class Downloads extends ChangeNotifier {
   }
 
   Future<void> command(String action, [Json args = const {}]) async {
+    await _command(action, args);
+  }
+
+  // A listener or another in-flight command can replace the shared error
+  // before the caller resumes. Return this command's own result as well.
+  Future<String?> _command(String action, Json args) async {
+    String? failure;
     try {
       final raw = await SecureTokenStore.channel.invokeMethod<String>(
         action == 'enqueue' ? 'enqueue' : 'command',
@@ -295,12 +302,15 @@ class Downloads extends ChangeNotifier {
       state = jsonDecode(raw!) as Json;
       final skipped = state['skipped'] as int;
       if (!['snapshot', 'ask'].contains(action)) {
-        error = skipped == 0 ? null : '$skipped skipped because they exceed your budget.';
+        failure = skipped == 0 ? null : '$skipped skipped because they exceed your budget.';
+        error = failure;
       }
     } on PlatformException catch (e) {
-      error = e.message ?? 'Downloads unavailable';
+      failure = e.message ?? 'Downloads unavailable';
+      error = failure;
     }
     if (!_disposed) notifyListeners();
+    return failure;
   }
 
   /// [smaller] is remembered for the next downloads; null uses the last choice.
