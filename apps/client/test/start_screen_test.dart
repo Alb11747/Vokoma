@@ -180,6 +180,22 @@ void main() {
     await leave(tester);
   });
 
+  testWidgets('Continue reads a sync that lands after navigation but before the player builds', (tester) async {
+    downloads = [download('i1')];
+    watched('i1');
+    await start(tester, open: false);
+    await tester.tap(find.text('Episode i1'));
+    await tester.idle();
+    expect(tester.state<NavigatorState>(find.byType(Navigator)).canPop(), isTrue);
+    expect(engines, isEmpty);
+
+    answers['/api/sync'] = () => answer([fromServer('i1')]);
+    await running!.sync();
+    await tester.pumpAndSettle();
+    expect(engines.single.calls.first, 'open Episode i1.mkv 600');
+    await leave(tester);
+  });
+
   for (final open in [true, false]) {
     testWidgets('offline ${open ? 'startup' : 'Continue'} uses the saved recording while its archive queues', (
       tester,
