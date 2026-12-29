@@ -18,8 +18,9 @@ class ScopeOffer extends StatefulWidget {
     required this.downloads,
     required this.itemId,
     required this.controller,
-    required this.enabled,
+    required this.eligible,
     this.listing,
+    this.onDownloads,
   });
 
   final Api api;
@@ -27,9 +28,13 @@ class ScopeOffer extends StatefulWidget {
   final String itemId;
   final PlayerController controller;
 
-  /// False in picture-in-picture, without a connection, and while the player
-  /// recovers from a lost one. Nothing is looked up or shown then.
-  final bool enabled;
+  /// False in picture-in-picture, where the network may not be used, and while
+  /// the player recovers from a lost connection. Nothing is looked up or shown
+  /// then. Asked again after every wait, because a rebuild can come later.
+  final bool Function() eligible;
+
+  /// Shows the downloads, to fix what kept them from being queued.
+  final VoidCallback? onDownloads;
 
   /// The folder listing that the video was opened from. It can tell the sizes
   /// of smaller copies without a request.
@@ -54,8 +59,12 @@ class _ScopeOfferState extends State<ScopeOffer> {
   /// What the card asks about.
   DownloadScope? _scope;
 
+  /// Whether the user has just agreed and must hear what went wrong. Otherwise
+  /// a full budget would be reported with every video.
+  bool _confirmed = false;
+
   /// Kept until it may be shown.
-  String? _notice;
+  ({String text, bool failed})? _notice;
 
   @override
   void initState() {
@@ -70,12 +79,19 @@ class _ScopeOfferState extends State<ScopeOffer> {
   }
 
   /// Not under a menu or dialog, nor while the player closes.
-  bool get _mayShow => widget.enabled && (ModalRoute.of(context)?.isCurrent ?? true);
+  bool get _eligible => mounted && widget.eligible() && (ModalRoute.of(context)?.isCurrent ?? true);
+
+  /// Looks up again after more playback, once that is allowed again.
+  void _retryLater() {
+    _asked = false;
+    _last = null;
+    _played = Duration.zero;
+  }
 
   void _onPosition(Duration position) {
     if (_asked) return;
     final controller = widget.controller;
-    if (!_mayShow ||
+    if (!_eligible ||
         !controller.engine.playing ||
         controller.holding ||
         controller.scrubbing ||
@@ -95,6 +111,7 @@ class _ScopeOfferState extends State<ScopeOffer> {
     try {
       final scope = await widget.downloads.downloadScope(widget.api, widget.itemId);
       if (!mounted || scope == null) return;
+      if (!_eligible) return _retryLater();
       switch (widget.downloads.consent(scope)) {
         case true:
           await _prefetch(scope);
@@ -104,93 +121,134 @@ class _ScopeOfferState extends State<ScopeOffer> {
           setState(() => _scope = scope);
       }
     } catch (error) {
-      // The user asked for nothing yet. The next video tries again.
-      debugPrint('Could not look up the next downloads: ${error.runtimeType}');
+      _failed(error);
     }
   }
 
   Future<void> _answer(DownloadScope scope, bool answer) async {
     setState(() => _scope = null);
+    _confirmed = answer;
     try {
       widget.downloads.setConsent(scope, answer);
       if (answer) await _prefetch(scope);
     } catch (error) {
-      debugPrint('Could not queue the next downloads: ${error.runtimeType}');
-      _show('Could not queue downloads of ${scope.label}. Playing one of its videos tries again.');
+      _failed(error);
     }
   }
 
-  Future<void> _prefetch(DownloadScope scope) async {
-    final deferred = await widget.downloads.prefetchScope(widget.api, widget.itemId, scope, listing: widget.listing);
-    if (deferred == 0) return;
-    _show(
-      deferred == 1
-          ? '1 stream was not queued, because no smaller copy is available.'
-          : '$deferred streams were not queued, because no smaller copies are available.',
-    );
+  /// Not worth a message unless the user has just asked for the downloads.
+  void _failed(Object error) {
+    debugPrint('Could not queue the next downloads: ${error.runtimeType}');
+    if (_confirmed) _show('Could not queue the next videos. The next one you play tries again.', failed: true);
+    _confirmed = false;
   }
 
-  void _show(String notice) {
-    if (mounted) setState(() => _notice = notice);
+  Future<void> _prefetch(DownloadScope scope) async {
+    // Once lost, the rest of the lookup stays cancelled, also if a dialog or
+    // picture-in-picture has ended by its next page.
+    var lost = false;
+    bool eligible() => !(lost |= !_eligible);
+    final (:deferred, :error) = await widget.downloads.prefetchScope(
+      widget.api,
+      widget.itemId,
+      scope,
+      listing: widget.listing,
+      eligible: eligible,
+    );
+    if (!mounted) return;
+    if (lost) return _retryLater();
+    final failed = _confirmed && error != null;
+    _confirmed = false;
+    final text = [
+      if (failed) error,
+      if (deferred == 1)
+        '1 stream was not queued, because no smaller copy is available.'
+      else if (deferred > 1)
+        '$deferred streams were not queued, because no smaller copies are available.',
+    ].join('\n');
+    if (text.isNotEmpty) _show(text, failed: failed);
+  }
+
+  void _show(String text, {required bool failed}) {
+    if (mounted) setState(() => _notice = (text: text, failed: failed));
   }
 
   void _showNotice(Duration _) {
     final notice = _notice;
-    if (!mounted || notice == null || !_mayShow) return;
+    if (notice == null || !_eligible) return;
     _notice = null;
-    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(notice)));
+    final show = widget.onDownloads;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(notice.text),
+        // With an action it would otherwise stay until it is used.
+        persist: false,
+        action: notice.failed && show != null ? SnackBarAction(label: 'Downloads', onPressed: show) : null,
+      ),
+    );
   }
 
   @override
   Widget build(BuildContext context) {
-    final mayShow = _mayShow;
+    final mayShow = _eligible;
     if (mayShow && _notice != null) WidgetsBinding.instance.addPostFrameCallback(_showNotice);
     final scope = _scope;
     if (!mayShow || scope == null) return const SizedBox.shrink();
-    return SafeArea(
-      child: Align(
-        alignment: Alignment.topCenter,
-        child: Padding(
-          padding: const EdgeInsets.fromLTRB(16, 56, 16, 0), // Below the title.
-          child: ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: 420),
-            child: Material(
-              color: Colors.black87,
-              borderRadius: BorderRadius.circular(12),
-              child: Padding(
-                padding: const EdgeInsets.fromLTRB(16, 12, 8, 4),
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      'Download the next videos of ${scope.label}?',
-                      maxLines: 2,
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(color: Colors.white),
+    return ScopeQuestion(label: scope.label, onAnswer: (answer) => _answer(scope, answer));
+  }
+}
+
+class ScopeQuestion extends StatelessWidget {
+  const ScopeQuestion({super.key, required this.label, required this.onAnswer});
+
+  final String label;
+  final ValueChanged<bool> onAnswer;
+
+  @override
+  Widget build(BuildContext context) => SafeArea(
+    child: Align(
+      alignment: Alignment.topCenter,
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(16, 8, 16, 8),
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 420),
+          child: Material(
+            color: Colors.black87,
+            borderRadius: BorderRadius.circular(12),
+            // Large text can need more room than the video has beside the chat.
+            child: SingleChildScrollView(
+              padding: const EdgeInsets.fromLTRB(16, 12, 8, 4),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    'Download the next videos of $label?',
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(color: Colors.white),
+                  ),
+                  const Text(
+                    'Only on Wi-Fi and within the storage budget.',
+                    style: TextStyle(color: Colors.white70, fontSize: 12),
+                  ),
+                  Align(
+                    alignment: Alignment.centerRight,
+                    child: Wrap(
+                      children: [
+                        TextButton(onPressed: () => onAnswer(false), child: const Text('No')),
+                        TextButton(onPressed: () => onAnswer(true), child: const Text('Download')),
+                      ],
                     ),
-                    const Text(
-                      'Only on Wi-Fi and within the storage budget.',
-                      style: TextStyle(color: Colors.white70, fontSize: 12),
-                    ),
-                    Align(
-                      alignment: Alignment.centerRight,
-                      child: Wrap(
-                        children: [
-                          TextButton(onPressed: () => _answer(scope, false), child: const Text('No')),
-                          TextButton(onPressed: () => _answer(scope, true), child: const Text('Download')),
-                        ],
-                      ),
-                    ),
-                  ],
-                ),
+                  ),
+                ],
               ),
             ),
           ),
         ),
       ),
-    );
-  }
+    ),
+  );
 }
 
 /// The remembered answers, in the settings.

@@ -577,6 +577,31 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     }
   }
 
+  /// Whether the next downloads may be looked up and offered now. Also with a
+  /// saved copy that uses the network, so the gate decides.
+  bool _mayOffer() =>
+      _opened &&
+      _blocked == null &&
+      _pending == null &&
+      !_recovering &&
+      !_offline &&
+      !_inPip &&
+      _continueAt == null &&
+      _gate.mayLoadExtras;
+
+  /// From a message, which can still be there when the player has closed.
+  void _openDownloads() {
+    if (mounted) {
+      final route = ModalRoute.of(context);
+      if (route != null && route.isActive) {
+        Navigator.of(context)
+          ..popUntil((r) => r == route)
+          ..pop();
+      }
+    }
+    widget.onDownloads?.call();
+  }
+
   Future<void> _enterPip() async {
     if (!await _host!.enterPictureInPicture()) {
       _showError('Picture-in-picture is turned off for Vokoma in the Android settings.');
@@ -778,17 +803,20 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
                 previews: _previews,
                 // On a computer nothing else would tell that there are controls.
                 showControls: !widget.play || !PlayerHost.supported,
+                offer: switch (widget.downloads) {
+                  final downloads? => ScopeOffer(
+                    api: widget.api,
+                    downloads: downloads,
+                    itemId: widget.itemId,
+                    controller: _controller,
+                    listing: widget.listing,
+                    eligible: _mayOffer,
+                    onDownloads: widget.onDownloads == null ? null : _openDownloads,
+                  ),
+                  null => null,
+                },
               ),
             ),
-            if (widget.downloads case final downloads?)
-              ScopeOffer(
-                api: widget.api,
-                downloads: downloads,
-                itemId: widget.itemId,
-                controller: _controller,
-                listing: widget.listing,
-                enabled: _opened && _blocked == null && !_recovering && !_offline && !_inPip && _continueAt == null,
-              ),
             if (_osd != null)
               Positioned(
                 left: 16,

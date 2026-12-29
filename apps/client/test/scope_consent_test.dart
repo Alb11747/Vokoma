@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
@@ -33,6 +34,12 @@ void main() {
 
   /// The server's answer to them.
   late FutureOr<http.Response> Function() answer;
+
+  /// Why Android refuses to queue anything.
+  String? refusal;
+
+  /// How often the player led to the downloads.
+  var shown = 0;
 
   Json page(String kind, {int? copySize}) => {
     'scope': kind == 'stream'
@@ -67,6 +74,8 @@ void main() {
     PlayerSettings.reset();
     commands.clear();
     lookups.clear();
+    refusal = null;
+    shown = 0;
     serve(page('anime'));
     final earlier = PlayerScreen.createEngine;
     PlayerScreen.createEngine = () => engine = FakeEngine()..duration = const Duration(minutes: 24);
@@ -94,6 +103,9 @@ void main() {
     messenger.setMockMethodCallHandler(SecureTokenStore.channel, (call) async {
       final command = jsonDecode(call.arguments as String) as Json;
       if (command['action'] != 'snapshot') commands.add(command);
+      if (refusal case final message? when command['action'] == 'enqueue') {
+        throw PlatformException(code: 'downloads', message: message);
+      }
       return jsonEncode(queue);
     });
     addTearDown(() => messenger.setMockMethodCallHandler(SecureTokenStore.channel, null));
@@ -116,6 +128,8 @@ void main() {
     sync = SyncClient(api, WatchStore.inMemory());
     downloads = Downloads(api.server, sync.store);
   });
+
+  PlayerHostEvents phone(WidgetTester tester) => tester.state(find.byType(PlayerScreen)) as PlayerHostEvents;
 
   Future<void> settle(WidgetTester tester) async {
     for (var i = 0; i < 12; i++) {
@@ -142,14 +156,18 @@ void main() {
         listing: listing,
         play: play,
         requireLocal: requireLocal,
+        onDownloads: () => shown++,
       ),
     );
     await settle(tester);
     expect(find.byType(PlayerScreen), findsOneWidget);
+    // A saved copy needs a free network for anything else.
+    phone(tester).onNetwork(true);
+    await tester.pump();
   }
 
-  /// Two seconds of playback.
-  Future<void> watch(WidgetTester tester) async {
+  /// Two seconds of playback, and then until the controls have hidden.
+  Future<void> watch(WidgetTester tester, {bool hide = true}) async {
     final from = engine.position;
     for (var i = 0; i <= 4; i++) {
       engine
@@ -157,6 +175,9 @@ void main() {
         ..positions.add(engine.position);
     }
     await settle(tester);
+    if (!hide) return;
+    await tester.pump(const Duration(seconds: 4));
+    await tester.pump(const Duration(milliseconds: 200));
   }
 
   void leavePlayer(WidgetTester tester) => tester.state<NavigatorState>(find.byType(Navigator)).pop();
@@ -172,8 +193,6 @@ void main() {
   final question = find.text('Download the next videos of Sky?');
   final yes = find.widgetWithText(TextButton, 'Download');
   final no = find.widgetWithText(TextButton, 'No');
-  PlayerHostEvents phone(WidgetTester tester) => tester.state(find.byType(PlayerScreen)) as PlayerHostEvents;
-
   testWidgets('asks once after real playback, and Yes queues now and the next time', (tester) async {
     await open(tester);
     expect(engine.playing, isTrue);
@@ -317,6 +336,158 @@ void main() {
     await settle(tester);
     expect(question, findsNothing);
     expect(queued(), isEmpty);
+    await close(tester);
+  });
+
+  testWidgets('a saved video on a metered network looks nothing up without the consent for it', (tester) async {
+    await open(tester);
+    phone(tester).onNetwork(false);
+    await tester.pump();
+    await watch(tester);
+    expect(engine.playing, isTrue);
+    expect(lookups, isEmpty);
+    phone(tester).onNetwork(true);
+    await tester.pump();
+    await watch(tester);
+    expect(question, findsOneWidget);
+    phone(tester).onNetwork(false);
+    await tester.pump();
+    expect(question, findsNothing);
+    await close(tester);
+  });
+
+  /// What can begin during a lookup, and how it ends.
+  final interruptions = <String, (void Function(WidgetTester), Future<void> Function(WidgetTester))>{
+    'picture-in-picture': (
+      (tester) => phone(tester).onPictureInPicture(true),
+      (tester) async => phone(tester).onPictureInPicture(false),
+    ),
+    'a metered network': (
+      (tester) => phone(tester).onNetwork(false),
+      (tester) async => phone(tester).onNetwork(true),
+    ),
+    'a dialog': (
+      (tester) => unawaited(
+        showDialog<void>(
+          context: tester.element(find.byType(PlayerScreen)),
+          builder: (_) => const AlertDialog(title: Text('Dialog')),
+        ),
+      ),
+      (tester) async => leavePlayer(tester),
+    ),
+    'recovery': (
+      (tester) => engine.failures.add(engine.uri!),
+      (tester) async {
+        await tester.tap(find.text('Try again'));
+        await settle(tester);
+        await engine.pause();
+        await engine.play();
+      },
+    ),
+  };
+  for (final MapEntry(key: name, value: (begin, end)) in interruptions.entries) {
+    testWidgets('$name during the lookup ends it until more playback', (tester) async {
+      final late = Completer<http.Response>();
+      answer = () => late.future;
+      await open(tester);
+      await watch(tester);
+      expect(lookups, hasLength(1));
+      begin(tester);
+      // The answer comes before the next frame.
+      late.complete(http.Response(jsonEncode(page('anime')), 200));
+      await settle(tester);
+      expect(question, findsNothing);
+      serve(page('anime'));
+      await end(tester);
+      await settle(tester);
+      expect(question, findsNothing);
+      expect(lookups, hasLength(1));
+      await watch(tester);
+      expect(question, findsOneWidget);
+      expect(lookups, hasLength(2));
+      await close(tester);
+    });
+
+    testWidgets('$name between two pages queues nothing until more playback', (tester) async {
+      await open(tester);
+      await watch(tester);
+      final late = Completer<http.Response>();
+      final first = {...page('anime'), 'nextCursor': 'more'};
+      first['candidates'] = [(first['candidates'] as List).first];
+      final second = page('anime');
+      second['candidates'] = [(second['candidates'] as List).last];
+      answer = () =>
+          lookups.last.queryParameters['cursor'] == null ? http.Response(jsonEncode(first), 200) : late.future;
+      await tester.tap(yes);
+      await settle(tester);
+      expect(lookups.last.queryParameters['cursor'], 'more');
+      begin(tester);
+      late.complete(http.Response(jsonEncode(second), 200));
+      await settle(tester);
+      expect(queued(), isEmpty);
+      serve(page('anime'));
+      await end(tester);
+      await settle(tester);
+      expect(queued(), isEmpty);
+      await watch(tester);
+      expect(question, findsNothing, reason: 'the answer is remembered');
+      expect(queued(), ['f2']);
+      await close(tester);
+    });
+  }
+
+  for (final native in [true, false]) {
+    testWidgets('after Download, ${native ? 'an error of Android' : 'a full budget'} is shown and leads to Downloads', (
+      tester,
+    ) async {
+      await open(tester);
+      await watch(tester);
+      if (native) {
+        refusal = 'Storage is unavailable';
+      } else {
+        queue['skipped'] = 1;
+      }
+      await tester.tap(yes);
+      await settle(tester);
+      expect(find.textContaining(native ? 'Storage is unavailable' : 'exceed your budget'), findsOneWidget);
+      expect(engine.playing, isTrue);
+      await tester.tap(find.widgetWithText(SnackBarAction, 'Downloads'));
+      await settle(tester);
+      expect(find.byType(PlayerScreen), findsNothing);
+      expect(shown, 1);
+
+      // Without a new answer it does not come up with every video.
+      await open(tester);
+      await watch(tester, hide: false);
+      expect(queued(), ['f2', 'f2']);
+      expect(find.byType(SnackBar), findsNothing);
+      await close(tester);
+    });
+  }
+
+  testWidgets('a server error after Download is shown', (tester) async {
+    await open(tester);
+    await watch(tester);
+    answer = () => http.Response('{}', 500);
+    await tester.tap(yes);
+    await settle(tester);
+    expect(find.textContaining('Could not queue the next videos'), findsOneWidget);
+    expect(engine.playing, isTrue);
+    await close(tester);
+  });
+
+  testWidgets('the question makes room for the controls', (tester) async {
+    await open(tester);
+    await watch(tester);
+    expect(question, findsOneWidget);
+    await tester.tapAt(tester.getCenter(find.byType(PlayerScreen)));
+    await tester.pump(const Duration(milliseconds: 400));
+    expect(find.byTooltip('Back'), findsOneWidget);
+    expect(question, findsNothing);
+    await tester.pump(const Duration(seconds: 4));
+    await tester.pump(const Duration(milliseconds: 200));
+    expect(find.byTooltip('Back'), findsNothing);
+    expect(question, findsOneWidget);
     await close(tester);
   });
 

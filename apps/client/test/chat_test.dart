@@ -7,6 +7,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:vokoma/api/api.dart';
+import 'package:vokoma/features/downloads/scope_consent.dart';
 import 'package:vokoma/features/player/chat/chat_layout.dart';
 import 'package:vokoma/features/player/chat/heatmap.dart';
 import 'package:vokoma/features/player/chat/message.dart';
@@ -144,6 +145,8 @@ void main() {
     bool pip = false,
     bool desktop = false,
     Widget? overlay,
+    Widget? offer,
+    bool showControls = true,
   }) async {
     t.view.devicePixelRatio = 1;
     t.view.physicalSize = tall;
@@ -169,7 +172,8 @@ void main() {
               inPictureInPicture: pip,
               onPictureInPicture: () {},
               onRotate: (_) {},
-              showControls: true,
+              showControls: showControls,
+              offer: offer,
               chatButton: button,
               heatmap: map,
             ),
@@ -535,5 +539,18 @@ void main() {
     expect(find.text('Continue at 12:00'), findsOneWidget);
     expect(offer.bottom, lessThan(t.getTopLeft(find.byType(ListView)).dy));
     expect(t.getRect(find.byType(TouchPlayer)).contains(offer.center), isTrue);
+  });
+
+  testWidgets('portrait download question sits inside the video above chat and leaves room for controls', (t) async {
+    final question = ScopeQuestion(label: 'A channel with quite a long name for one line', onAnswer: (_) {});
+    await show(t, offer: question, showControls: false);
+    final card = t.getRect(find.descendant(of: find.byType(ScopeQuestion), matching: find.byType(Material)).first);
+    expect(card.bottom, lessThan(t.getTopLeft(find.byType(ListView)).dy));
+    expect(t.getRect(find.byType(TouchPlayer)).expandToInclude(card), t.getRect(find.byType(TouchPlayer)));
+    expect(find.byTooltip('Back'), findsNothing);
+    await t.tapAt(card.bottomCenter + const Offset(0, 16));
+    await t.pump(const Duration(milliseconds: 400));
+    expect(find.byTooltip('Back'), findsOneWidget);
+    expect(find.byType(ScopeQuestion), findsNothing);
   });
 }

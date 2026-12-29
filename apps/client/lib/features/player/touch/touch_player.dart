@@ -41,6 +41,7 @@ class TouchPlayer extends StatefulWidget {
     this.onBookmarks,
     this.previews,
     this.showControls = false,
+    this.offer,
   });
 
   final PlayerController controller;
@@ -77,6 +78,10 @@ class TouchPlayer extends StatefulWidget {
 
   /// Start with the controls on screen, for a video that opens paused.
   final bool showControls;
+
+  /// A question at the top of the video. It is out of sight while controls or
+  /// labels need the room, which a video beside the chat has only once.
+  final Widget? offer;
 
   static const hideAfter = Duration(seconds: 4);
 
@@ -369,6 +374,12 @@ class _TouchPlayerState extends State<TouchPlayer> implements TouchActions {
                 ),
               ),
           ],
+          if (widget.offer case final offer?)
+            Visibility(
+              visible: !bare && !_controls && !_holding && _jump == null && (section == null || !_sectionIsNew),
+              maintainState: true,
+              child: offer,
+            ),
         ],
       );
       if (!_desktop) return layers;
