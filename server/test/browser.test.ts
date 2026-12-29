@@ -4,6 +4,7 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { after, before, test } from "node:test";
+import { setImmediate } from "node:timers/promises";
 import argon2 from "argon2";
 import { buildApp } from "../src/app.js";
 import { configSchema } from "../src/config.js";
@@ -214,6 +215,42 @@ test("bad credentials and failed device creation preserve the current session", 
     assert.deepEqual((await current()).json(), { deviceId });
   } finally {
     db.exec("DROP TRIGGER fail_login");
+  }
+});
+
+test("browser logout clears the cookie before delayed copy cleanup finishes", async (t) => {
+  const { cookie } = await signIn();
+  const started = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  const sweep = t.mock.method(Copies.prototype, "sweep", () => {
+    started.resolve();
+    return resume.promise;
+  });
+  const pending = app.inject({
+    method: "POST",
+    url: logout,
+    headers: { cookie, origin },
+  });
+  try {
+    // Once the sweep starts, allow injection to deliver the completed
+    // response. A handler waiting on the sweep would still be blocked.
+    const response = await Promise.race([
+      pending,
+      started.promise.then(() => setImmediate()),
+    ]);
+    assert.ok(response);
+    assert.equal(response.statusCode, 204);
+    assert.match(
+      String(response.headers["set-cookie"]),
+      /^__Host-vokoma=; Max-Age=0;/,
+    );
+    assert.equal(sweep.mock.callCount(), 1);
+    const replay = await app.inject({ url: session, headers: { cookie } });
+    assert.equal(replay.statusCode, 401);
+    await signIn();
+  } finally {
+    resume.resolve();
+    await pending;
   }
 });
 

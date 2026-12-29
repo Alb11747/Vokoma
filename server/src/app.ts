@@ -349,13 +349,26 @@ export async function buildApp(
   );
   app.post(
     "/api/auth/logout",
-    { preHandler: secured, schema: { response: { 204: z.null(), ...errors } } },
+    {
+      preHandler: secured,
+      schema: { response: { 204: z.null(), ...errors } },
+      // Send cookie clearance before slow file cleanup can delay it past
+      // a later sign-in. Once sent, report cleanup failures in the log.
+      onResponse: async (req, reply) => {
+        if (reply.statusCode !== 204 || req.headers.authorization !== undefined)
+          return;
+        try {
+          await copies.sweep();
+        } catch (err) {
+          req.log.error({ err }, "Copy cleanup after browser logout failed");
+        }
+      },
+    },
     async (req, reply) => {
       auth.revoke(req.deviceId);
       if (req.headers.authorization === undefined)
         reply.header("Set-Cookie", sessionCookie(""));
-      // Stops a copy that only this device wanted.
-      await copies.sweep();
+      else await copies.sweep();
       reply.code(204).send(null);
     },
   );
