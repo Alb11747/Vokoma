@@ -86,7 +86,7 @@ class _WebPlayerScreenState extends State<WebPlayerScreen> {
       _engine.errorStream.listen(_report),
       _engine.playingStream.listen((_) => _wake()),
       _engine.positionStream.listen((position) {
-        if (_opened && _engine.state != EngineState.idle) _resumeAt = position;
+        if (_opened && _engine.state != EngineState.idle && _engine.failure == null) _resumeAt = position;
       }),
       _engine.stateStream.listen((_) {
         // A failure after opening comes only as an error and this state.
@@ -141,13 +141,15 @@ class _WebPlayerScreenState extends State<WebPlayerScreen> {
     // Opening also completes when the file failed, maybe before
     // [PlayerEngine.failedStream] says so.
     if (_engine.state == EngineState.idle) return _failed(attempt);
-    _closeWatch ??= widget.watch.opened(_controller, widget.file, widget.place);
+    _closeWatch = widget.watch.opened(_controller, widget.file, widget.place);
     setState(() => _opened = true);
   }
 
   Future<void> _failed(int attempt) async {
     if (attempt != _attempt || _failure != null) return;
     ScaffoldMessenger.of(context).clearSnackBars();
+    _closeWatch?.call();
+    _closeWatch = null;
     final reason = _engine.failure;
     setState(() {
       _opened = false;
@@ -263,7 +265,9 @@ class _WebPlayerScreenState extends State<WebPlayerScreen> {
             _FailurePanel(failure: failure, onRetry: _retry, onGetApp: widget.page.openAppDownloads)
           else ...[
             if (!_opened || _engine.state == EngineState.buffering)
-              const IgnorePointer(child: Center(child: CircularProgressIndicator(color: Colors.white))),
+              const IgnorePointer(
+                child: Center(child: CircularProgressIndicator(color: Colors.white)),
+              ),
             // Keeps its state while hidden, or a choice in an open speed menu
             // would be lost.
             Visibility(visible: _controls, maintainState: true, child: _overlay()),

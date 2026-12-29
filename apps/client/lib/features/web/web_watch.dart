@@ -1,29 +1,167 @@
+import 'dart:async';
+
 import 'package:flutter/foundation.dart';
 
 import '../../api/library.dart';
+import '../../engine/browser_engine.dart';
 import '../../engine/player_engine.dart';
+import '../../sync/sync_client.dart';
 import '../../sync/watch_state.dart';
+import '../../sync/watch_store.dart';
 import '../player/player_controller.dart';
+import '../player/watch_recorder.dart';
 
-/// Where watch state joins the web app. This one keeps nothing: every video
-/// starts at its beginning. Storage and sync for the browser extend it, and
-/// `main_web.dart` passes theirs to `WebApp`.
+/// One browser session. When storage is unavailable the library and player
+/// still work, with an explicit warning and a way to retry.
 class WebWatch {
-  const WebWatch();
+  WebWatch({String? warning}) : warning = ValueNotifier(warning);
 
-  /// The files that a folder has now.
+  final ValueNotifier<String?> warning;
+
   void listed(MediaPlace place, Iterable<FileEntry> files) {}
-
-  /// Where [file] opens. An error counts as the beginning.
   Future<Duration> startOf(FileEntry file, MediaPlace place) async => Duration.zero;
 
-  /// [file] is open in [controller]. What this returns is called once when the
-  /// player closes, before the engine does. A player that fails later and is
-  /// tried again does not call this again. From the failure until then the
-  /// engine is [EngineState.idle] and its position is 0, which must not be
-  /// saved.
+  /// Each successful opening owns a recorder until failure or player exit.
   VoidCallback? opened(PlayerController controller, FileEntry file, MediaPlace place) => null;
-
-  /// Sends what the server does not have yet. Signing out waits for it.
+  void active(bool value) {}
   Future<void> beforeSignOut() async {}
+  Future<void> close() async {}
+}
+
+/// The browser owns the database and its lifetime lock until the release callback completes.
+class SyncedWebWatch extends WebWatch {
+  SyncedWebWatch(this._sync, {required Future<void> Function() flush, required Future<void> Function() release})
+    : _flush = flush,
+      _release = release {
+    _store.addListener(_changed);
+    _sync.result.addListener(_status);
+  }
+
+  final SyncClient _sync;
+  WatchStore get _store => _sync.store;
+  final Future<void> Function() _flush;
+  final Future<void> Function() _release;
+  Future<SyncResult?>? _initial;
+  Future<void> _pending = Future.value();
+  Future<void>? _closing;
+  bool _closed = false;
+  bool _storageFailed = false;
+  WatchRecorder? _recorder;
+
+  void _storageError(Object error) {
+    debugPrint('Browser watch storage failed: ${error.runtimeType}');
+    _storageFailed = true;
+    warning.value = 'Watch history may not be saved on this device.';
+  }
+
+  void _status() {
+    if (_storageFailed) return;
+    warning.value = _sync.result.value == SyncResult.ok ? null : 'Watch history could not sync. Changes stay here.';
+  }
+
+  // SQLite writes are synchronous. IndexedDB persists them asynchronously.
+  // Queue a fresh flush even when another transaction is in flight.
+  Future<void> _persist() => _pending = _pending.then((_) => _flush()).catchError(_storageError);
+
+  void _changed() {
+    if (!_closed) unawaited(_persist());
+  }
+
+  @override
+  void listed(MediaPlace place, Iterable<FileEntry> files) {
+    if (_closed) return;
+    try {
+      if (_store.learn(place, files)) unawaited(_sync.sync());
+    } catch (error) {
+      _storageError(error);
+    }
+  }
+
+  String _id(FileEntry file) =>
+      file.itemId ?? _store.itemOfFile(file.fileId)?.itemId ?? WatchStore.provisionalId(file.fileId);
+
+  @override
+  Future<Duration> startOf(FileEntry file, MediaPlace place) async {
+    if (_closed) return Duration.zero;
+    await (_initial ??= _sync.sync()).timeout(const Duration(seconds: 2), onTimeout: () => SyncResult.failed);
+    if (_closed) return Duration.zero;
+    try {
+      final id = _id(file);
+      _store.remember(id, file, place);
+      _changed();
+      return _store.item(id)?.resumeAt ?? Duration.zero;
+    } catch (error) {
+      _storageError(error);
+      return Duration.zero;
+    }
+  }
+
+  @override
+  VoidCallback? opened(PlayerController controller, FileEntry file, MediaPlace place) {
+    if (_closed) return null;
+    _detach();
+    final engine = controller.engine as BrowserEngine;
+    try {
+      final recorder = _recorder = WatchRecorder(
+        controller,
+        _sync,
+        _id(file),
+        onError: _storageError,
+        // Failure resets the element before the screen hears about it.
+        // An intentional seek to zero while paused must still be saved.
+        canRecord: () => engine.state != EngineState.idle && engine.failure == null,
+      );
+      recorder.start();
+      return () {
+        if (_recorder == recorder) _detach();
+      };
+    } catch (error) {
+      _storageError(error);
+      return null;
+    }
+  }
+
+  void _detach() {
+    _recorder?.dispose();
+    _recorder = null;
+  }
+
+  @override
+  void active(bool value) {
+    if (_closed) return;
+    // Start only after the app accepts this session. A late storage open
+    // after disposal must release the lock without sending the outbox.
+    _sync.active = value;
+    if (value) _initial ??= _sync.settled;
+    if (!value) {
+      _recorder?.saveAndSend();
+      _changed();
+    }
+  }
+
+  @override
+  Future<void> beforeSignOut() async {
+    if (_closed) return;
+    _recorder?.save();
+    await _persist();
+    if (_closed) return;
+    await _sync.sync();
+    if (!_closed) await _persist();
+  }
+
+  @override
+  Future<void> close() => _closing ??= _close();
+
+  Future<void> _close() async {
+    _closed = true;
+    _sync.result.removeListener(_status);
+    _store.removeListener(_changed);
+    _sync.close();
+    try {
+      _detach();
+      await _persist();
+    } finally {
+      await _release();
+    }
+  }
 }

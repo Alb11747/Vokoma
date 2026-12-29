@@ -20,12 +20,14 @@ class WebLibraryScreen extends StatefulWidget {
     required this.api,
     required this.page,
     required this.watch,
+    required this.retryWatch,
     required this.createEngine,
   });
 
   final WebApi api;
   final WebPage page;
   final WebWatch watch;
+  final VoidCallback retryWatch;
   final BrowserEngine Function() createEngine;
 
   @override
@@ -98,9 +100,13 @@ class _WebLibraryScreenState extends State<WebLibraryScreen> {
   Future<void> _signOut() async {
     setState(() => _signingOut = true);
     try {
-      await widget.watch.beforeSignOut();
+      await widget.watch.beforeSignOut().timeout(
+        const Duration(seconds: 3),
+        onTimeout: () {
+          debugPrint('Watch sync did not finish before sign-out.');
+        },
+      );
       await widget.api.logout();
-      widget.page.openSignIn();
     } on SessionExpiredException {
       // The sign-in page is already on its way.
     } catch (error) {
@@ -108,9 +114,8 @@ class _WebLibraryScreenState extends State<WebLibraryScreen> {
       debugPrint('Could not sign out: ${error.runtimeType}');
       if (!mounted) return;
       setState(() => _signingOut = false);
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(const SnackBar(content: Text('Couldn’t confirm sign-out. Try again.')));
+      ScaffoldMessenger.of(context)
+          .showSnackBar(const SnackBar(content: Text('Couldn’t confirm sign-out. Try again.')));
     }
   }
 
@@ -130,6 +135,20 @@ class _WebLibraryScreenState extends State<WebLibraryScreen> {
             IconButton(tooltip: 'Reload', icon: const Icon(Icons.refresh), onPressed: _reload),
             IconButton(tooltip: 'Sign out', icon: const Icon(Icons.logout), onPressed: _signingOut ? null : _signOut),
           ],
+        ),
+        bottomNavigationBar: ValueListenableBuilder(
+          valueListenable: widget.watch.warning,
+          builder: (context, warning, _) => warning == null
+              ? const SizedBox.shrink()
+              : SafeArea(
+                  child: ListTile(
+                    title: Text(warning),
+                    trailing: TextButton(
+                      onPressed: _signingOut ? null : widget.retryWatch,
+                      child: const Text('Retry history'),
+                    ),
+                  ),
+                ),
         ),
         body: FutureBuilder<Object>(
           future: _load,

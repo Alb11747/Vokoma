@@ -1,7 +1,11 @@
+import 'dart:async';
+import 'dart:convert';
+
 import 'package:http/http.dart' as http;
 
 import 'library.dart';
 import 'response.dart';
+import 'sync_api.dart';
 
 export 'library.dart';
 export 'response.dart';
@@ -11,7 +15,7 @@ export 'response.dart';
 /// The browser adds the session cookie itself, and scripts cannot read it. So
 /// nothing here holds, stores or sends a credential, and nothing may add an
 /// `Authorization` header: the server refuses a request that has both.
-class WebApi {
+class WebApi implements SyncApi {
   /// [page] is the address of the page. Only its origin is used.
   WebApi(Uri page, this._http) : _origin = Uri.parse(page.origin);
 
@@ -23,13 +27,47 @@ class WebApi {
   bool _signedOut = false;
 
   /// `GET /api/auth/session`: the id that the server knows this browser by.
-  Future<String> session() async => (await _getJson(['auth', 'session']))['deviceId'] as String;
+  Future<String> session() async {
+    final id = (await _getJson(['auth', 'session']))['deviceId'] as String;
+    if (id.isEmpty) throw const FormatException('Missing browser device.');
+    if ((_deviceId ??= id) != id) _expired();
+    return id;
+  }
+
+  // A different tab can replace the origin cookie. Never relabel this
+  // tab's changes, or sign out a replacement session.
+  String? _deviceId;
+
+  @override
+  Future<Map<String, dynamic>> sync(Map<String, Object?> Function() body, {required Duration timeout}) async =>
+      decodeResponse(await _post(['sync'], timeout, body: body));
+
+  Future<http.Response> _post(List<String> path, Duration timeout, {Map<String, Object?> Function()? body}) async {
+    final id = _deviceId;
+    if (_signedOut) throw const SessionExpiredException();
+    if (id == null) throw StateError('Browser session not initialized.');
+    final abort = Completer<void>();
+    final request = http.AbortableRequest('POST', _uri(path), abortTrigger: abort.future);
+    request.headers['X-Vokoma-Device'] = id;
+    if (body != null) {
+      request.headers['Content-Type'] = 'application/json';
+      request.bodyBytes = utf8.encode(jsonEncode(body()));
+    }
+    return _send(request).timeout(
+      timeout,
+      onTimeout: () {
+        abort.complete();
+        throw TimeoutException('Browser request timed out.');
+      },
+    );
+  }
 
   /// `POST /api/auth/logout`. Only the server can delete the cookie, so after
   /// an error the browser may still be signed in.
   Future<void> logout() async {
-    final response = await _send('POST', ['auth', 'logout']);
+    final response = await _post(['auth', 'logout'], const Duration(seconds: 8));
     if (response.statusCode != 204) decodeResponse(response);
+    _endSession();
   }
 
   Future<List<MediaRoot>> roots() async {
@@ -47,18 +85,27 @@ class WebApi {
   /// Whether the server can send the file now. A media element does not say
   /// why it failed, so this tells a missing file from an unsupported one.
   Future<bool> contentAvailable(String fileId) async =>
-      (await _send('HEAD', ['files', fileId, 'content'])).statusCode == 200;
+      (await _send(http.Request('HEAD', contentUri(fileId)))).statusCode == 200;
 
   Future<Map<String, dynamic>> _getJson(List<String> path, {Map<String, String>? query}) async =>
-      decodeResponse(await _send('GET', path, query: query));
+      decodeResponse(await _send(http.Request('GET', _uri(path, query: query))));
 
-  Future<http.Response> _send(String method, List<String> path, {Map<String, String>? query}) async {
-    final response = await http.Response.fromStream(await _http.send(http.Request(method, _uri(path, query: query))));
-    if (response.statusCode != 401) return response;
+  Future<http.Response> _send(http.BaseRequest request) async {
+    if (_signedOut) throw const SessionExpiredException();
+    final response = await http.Response.fromStream(await _http.send(request));
+    if (_signedOut || response.statusCode == 401) _expired();
+    return response;
+  }
+
+  void _endSession() {
     if (!_signedOut) {
       _signedOut = true;
       onSignedOut?.call();
     }
+  }
+
+  Never _expired() {
+    _endSession();
     throw const SessionExpiredException();
   }
 

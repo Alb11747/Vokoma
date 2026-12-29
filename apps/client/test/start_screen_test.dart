@@ -19,7 +19,7 @@ import 'package:vokoma/main_native.dart';
 import 'package:vokoma/platform/player_host.dart';
 import 'package:vokoma/sync/sync_client.dart';
 import 'package:vokoma/sync/watch_state.dart';
-import 'package:vokoma/sync/watch_store.dart';
+import 'package:vokoma/sync/native_watch_store.dart';
 import 'package:vokoma/updates/update_service.dart';
 
 import 'fake_engine.dart';
@@ -53,7 +53,7 @@ void main() {
     requested.clear();
     probes.clear();
     engines.clear();
-    store = WatchStore.inMemory();
+    store = NativeWatchStore.inMemory();
     PlayerScreen.createEngine = () {
       final engine = FakeEngine()
         ..duration = const Duration(minutes: 24)
@@ -1122,7 +1122,7 @@ void main() {
           store: MemoryTokenStore(),
           initialApi: api,
           updatesChecked: Completer<void>().future,
-          openWatchStore: (api) => stores[api.username] ??= WatchStore.inMemory(),
+          openWatchStore: (api) => stores[api.username] ??= NativeWatchStore.inMemory(),
         ),
       );
       await tester.pump(const Duration(milliseconds: 100));

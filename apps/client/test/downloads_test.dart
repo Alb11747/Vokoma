@@ -11,7 +11,7 @@ import 'package:vokoma/features/browser/browser_screen.dart';
 import 'package:vokoma/api/token_store.dart';
 import 'package:vokoma/features/downloads/downloads.dart';
 import 'package:vokoma/sync/sync_client.dart';
-import 'package:vokoma/sync/watch_store.dart';
+import 'package:vokoma/sync/native_watch_store.dart';
 import 'package:vokoma/updates/update_service.dart';
 
 import 'fake_server.dart';
@@ -51,7 +51,7 @@ void main() {
       ..session = StoredSession(server: Uri.https('media.example'), refreshToken: 'r', deviceId: 'd');
     final api = (await Api.restore(store))!;
     addTearDown(api.close);
-    final sync = SyncClient(api, WatchStore.inMemory());
+    final sync = SyncClient(api, NativeWatchStore.inMemory());
     final downloads = Downloads(api.server, sync.store);
     addTearDown(downloads.dispose);
     final pending = Completer<String>();
@@ -118,7 +118,7 @@ void main() {
       MaterialApp(
         home: BrowserScreen(
           api: api,
-          sync: SyncClient(api, WatchStore.inMemory()),
+          sync: SyncClient(api, NativeWatchStore.inMemory()),
           onSignedOut: (_) => fail("unexpected logout"),
         ),
       ),
@@ -214,7 +214,7 @@ void main() {
       addTearDown(() => messenger.setMockMethodCallHandler(SecureTokenStore.channel, null));
       await tester.pumpWidget(
         MaterialApp(
-          home: BrowserScreen(api: api, sync: SyncClient(api, WatchStore.inMemory()), onSignedOut: (_) {}),
+          home: BrowserScreen(api: api, sync: SyncClient(api, NativeWatchStore.inMemory()), onSignedOut: (_) {}),
         ),
       );
       await tester.pumpAndSettle();

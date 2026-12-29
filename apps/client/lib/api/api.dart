@@ -7,6 +7,7 @@ import 'package:http/http.dart' as http;
 
 import 'library.dart';
 import 'response.dart';
+import 'sync_api.dart';
 import 'token_store.dart';
 
 export 'library.dart';
@@ -20,7 +21,7 @@ export 'response.dart';
 /// Tokens: the access token lives in memory only; the refresh token and
 /// device id are kept in the platform keystore through [TokenStore]. Tokens
 /// are only ever sent in the `Authorization` header and never logged.
-class Api {
+class Api implements SyncApi {
   Api._(this.server, this._store, this._http, this._session);
 
   /// Refresh this long before the access token expires, so a request started
@@ -241,6 +242,7 @@ class Api {
   /// `POST /api/sync`. [body] is called for every attempt, because it holds the
   /// time of sending. After [timeout] the request is aborted, so it cannot
   /// arrive after a later one.
+  @override
   Future<Map<String, dynamic>> sync(Map<String, Object?> Function() body, {required Duration timeout}) async {
     final uri = _apiUri(server, ['sync']);
     final expired = Completer<void>();

@@ -11,7 +11,7 @@ import 'package:vokoma/features/player/player_screen.dart';
 import 'package:vokoma/features/player/player_settings.dart';
 import 'package:vokoma/features/player/touch/player_menu.dart';
 import 'package:vokoma/sync/sync_client.dart';
-import 'package:vokoma/sync/watch_store.dart';
+import 'package:vokoma/sync/native_watch_store.dart';
 
 import 'fake_engine.dart';
 import 'fake_server.dart';
@@ -171,7 +171,7 @@ void main() {
         ..session = StoredSession(server: Uri.https('media.example'), refreshToken: 'r', deviceId: 'd', username: 'u'),
       client: MockClient((_) async => throw http.ClientException('offline')),
     );
-    final sync = SyncClient(api!, WatchStore.inMemory());
+    final sync = SyncClient(api!, NativeWatchStore.inMemory());
     await tester.pumpWidget(
       MaterialApp(
         home: PlayerScreen(

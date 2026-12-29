@@ -67,6 +67,13 @@ class FailingEngine extends FakeEngine implements BrowserEngine {
 class FakeWatch extends WebWatch {
   final calls = <String>[];
   FailingEngine? engine;
+  final lifecycle = <String>[];
+
+  @override
+  void active(bool value) => lifecycle.add('active $value');
+
+  @override
+  Future<void> close() async => lifecycle.add('closed');
 
   @override
   void listed(MediaPlace place, Iterable<FileEntry> files) =>
@@ -163,13 +170,64 @@ void main() {
     return engines.single;
   }
 
+  test('a replacement cookie cannot redirect queued writes or log out its new owner', () async {
+    var id = 'first';
+    var redirects = 0;
+    final api = WebApi(
+      Uri.parse('https://example.invalid/'),
+      MockClient((request) async {
+        requests.add(request);
+        return json({'deviceId': id});
+      }),
+    )..onSignedOut = () => redirects++;
+    expect(await api.session(), 'first');
+    id = 'replacement';
+    await expectLater(api.session(), throwsA(isA<SessionExpiredException>()));
+    await expectLater(api.sync(() => {}, timeout: const Duration(seconds: 1)), throwsA(isA<SessionExpiredException>()));
+    await expectLater(api.logout(), throwsA(isA<SessionExpiredException>()));
+    expect(requests.map((r) => r.method), ['GET', 'GET']);
+    expect(redirects, 1);
+  });
+
+  testWidgets('late storage is released without starting sync after disposal', (tester) async {
+    final opening = Completer<WebWatch>();
+    final api = WebApi(Uri.parse('https://example.invalid/'), MockClient((_) async => json({'deviceId': 'first'})));
+    await tester.pumpWidget(
+      WebApp(api: api, page: page, createEngine: FailingEngine.new, createWatch: (_) => opening.future),
+    );
+    await tester.pump();
+    await tester.pumpWidget(const SizedBox.shrink());
+    opening.complete(watch);
+    await tester.pump();
+    expect(watch.lifecycle, ['closed']);
+  });
+
+  testWidgets('blocked history shows a retry and still allows playback', (tester) async {
+    watch.warning.value = 'History unavailable';
+    await start(tester);
+    expect(find.text('History unavailable'), findsOneWidget);
+    await tester.tap(find.text('Retry history'));
+    await tester.pumpAndSettle();
+    expect(requests.where((r) => r.url.path == '/api/auth/session'), hasLength(2));
+    for (final name in ['Shows', 'A & B', 'Episode 1.mp4']) {
+      await tester.tap(find.text(name));
+      await tester.pumpAndSettle();
+    }
+    expect(engines.single.uri.toString(), content);
+  });
+
   testWidgets('without a session only the sign-in page opens', (tester) async {
     answers['GET /api/auth/session'] = () => json({
       'error': {'code': 'unauthorized', 'message': 'No session'},
     }, 401);
     final client = MockClient((request) async => answers['${request.method} ${request.url.path}']!());
     await tester.pumpWidget(
-      WebApp(api: WebApi(Uri.parse('https://example.invalid/'), client), page: page, createEngine: FailingEngine.new),
+      WebApp(
+        api: WebApi(Uri.parse('https://example.invalid/'), client),
+        page: page,
+        createEngine: FailingEngine.new,
+        createWatch: (_) => watch,
+      ),
     );
     // Not pumpAndSettle: the progress indicator turns until the page changes.
     await tester.pump();
@@ -339,7 +397,7 @@ void main() {
     await tester.pumpAndSettle();
     expect(engine.calls.last, 'open null 70');
     expect(find.text('1:10 / 2:00'), findsOneWidget);
-    expect(watch.calls.where((c) => c.startsWith('opened')), hasLength(1));
+    expect(watch.calls.sublist(watch.calls.length - 3), ['opened at 42', 'closed false', 'opened at 70']);
   });
 
   testWidgets('a video that fails because the session ended leads to signing in', (tester) async {
@@ -362,6 +420,7 @@ void main() {
     answers['POST /api/auth/logout'] = working;
     await tester.tap(find.byTooltip('Sign out'));
     await tester.pumpAndSettle();
+    expect(requests.last.headers['X-Vokoma-Device'], 'browser-1');
     expect(watch.calls, ['flush', 'flush']);
     expect(page.calls, ['sign in']);
   });

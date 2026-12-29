@@ -5,7 +5,7 @@ import 'package:sqlite3/sqlite3.dart';
 import 'package:vokoma/api/api.dart';
 import 'package:vokoma/features/player/tracks.dart';
 import 'package:vokoma/sync/watch_state.dart';
-import 'package:vokoma/sync/watch_store.dart';
+import 'package:vokoma/sync/native_watch_store.dart';
 
 import 'fake_server.dart';
 
@@ -23,7 +23,7 @@ void main() {
   var now = 1000;
   setUp(() {
     now = 1000;
-    store = WatchStore.inMemory()..now = () => now;
+    store = NativeWatchStore.inMemory()..now = () => now;
   });
 
   void progress(String id, int positionMs, {List<(int, int)> seen = const []}) => store.saveProgress(
@@ -130,16 +130,16 @@ void main() {
   test('a damaged database is reported each time', () {
     final folder = Directory.systemTemp.createTempSync('vokoma-store');
     addTearDown(() {
-      WatchStore.closeAll();
+      NativeWatchStore.closeAll();
       folder.deleteSync(recursive: true);
     });
-    WatchStore open() => WatchStore.open(folder, server: Uri.https('damaged.example'), username: null);
+    WatchStore open() => NativeWatchStore.open(folder, server: Uri.https('damaged.example'), username: null);
     // Finds out the name of the file.
     open();
     final name = folder.listSync().singleWhere((f) => f.path.endsWith('.sqlite')).uri.pathSegments.last;
     final other = Directory('${folder.path}/other')..createSync();
     File('${other.path}/$name').writeAsStringSync('not a database' * 100);
-    WatchStore openOther() => WatchStore.open(other, server: Uri.https('damaged.example'), username: null);
+    WatchStore openOther() => NativeWatchStore.open(other, server: Uri.https('damaged.example'), username: null);
     expect(openOther, throwsA(isA<SqliteException>()));
     expect(openOther, throwsA(isA<SqliteException>()));
   });
@@ -243,10 +243,11 @@ void main() {
   test('every user of every server has a database of their own, which survives a restart', () {
     final folder = Directory.systemTemp.createTempSync('vokoma-store');
     addTearDown(() {
-      WatchStore.closeAll();
+      NativeWatchStore.closeAll();
       folder.deleteSync(recursive: true);
     });
-    WatchStore open(String host, String? user) => WatchStore.open(folder, server: Uri.https(host), username: user);
+    WatchStore open(String host, String? user) =>
+        NativeWatchStore.open(folder, server: Uri.https(host), username: user);
     open('a.example', 'one').mark('i1', watched: true);
     expect(open('a.example', 'two').hasUnsent, isFalse);
     expect(open('b.example', 'one').hasUnsent, isFalse);

@@ -11,13 +11,15 @@ import 'watch_tracker.dart';
 /// Saves where the user is and what was seen while a file is open, and decides
 /// when to send it.
 class WatchRecorder {
-  WatchRecorder(this._controller, this._sync, this.itemId, {this.onError, WatchTracker? tracker})
+  WatchRecorder(this._controller, this._sync, this.itemId, {this.onError, this.canRecord, WatchTracker? tracker})
     : _tracker = tracker ?? WatchTracker() {
     final engine = _controller.engine;
+    // Read before subscribing so a storage error cannot strand listeners.
+    _showRanges();
     _controller.onSeek = _onSeek;
     _subscriptions = [
       engine.positionStream.listen((position) {
-        if (!_recording) return;
+        if (!_live) return;
         _tracker.position(position, playing: engine.playing, speed: engine.speed);
         // The position still moves a little after a pause, and with frame
         // steps. Saved only when the app is left, maybe hours later, it would
@@ -28,7 +30,6 @@ class WatchRecorder {
       engine.playingStream.listen(_onPlaying),
     ];
     _sync.store.addListener(_showRanges);
-    _showRanges();
   }
 
   static const saveEvery = Duration(seconds: 5);
@@ -56,6 +57,8 @@ class WatchRecorder {
   Timer? _save;
   Timer? _send;
   bool _recording = false;
+  final bool Function()? canRecord;
+  bool get _live => _recording && (canRecord?.call() ?? true);
 
   /// Whether the user did anything. Only opening a video, as the app does on
   /// its start, must not make it the last one played.
@@ -87,7 +90,7 @@ class WatchRecorder {
   }
 
   void _onPlaying(bool playing) {
-    if (!_recording) return;
+    if (!_live) return;
     _tracker.playingChanged();
     if (playing) {
       _touched = true;
@@ -100,7 +103,7 @@ class WatchRecorder {
   }
 
   void _onSeek(Duration from, Duration to, {required bool scrubbing}) {
-    if (!_recording) return;
+    if (!_live) return;
     _touched = true;
     scrubbing ? _tracker.scrub() : _tracker.jump(from, to);
     // While the finger moves nothing is saved: the user may still go back.
@@ -114,7 +117,7 @@ class WatchRecorder {
     _settle = Timer(settleTime, () {
       if (_controller.seekTarget.value != null) {
         _saveSoon();
-      } else if (_recording) {
+      } else if (_live) {
         save();
         if (_sync.store.hasUnsent) unawaited(_sync.sync());
       }
@@ -122,7 +125,7 @@ class WatchRecorder {
   }
 
   void save({Duration? at}) {
-    if (!_recording || !_touched || _controller.scrubbing) return;
+    if (!_live || !_touched || _controller.scrubbing) return;
     final position = at ?? _controller.position;
     final seen = [..._unsaved, ..._tracker.take()];
     if (seen.isEmpty && position == _saved) return;
