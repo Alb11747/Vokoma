@@ -131,3 +131,31 @@ test("series identifies extras and specials without inventing season or episode 
   }
   assert.deepEqual(anime("Sky/OVA.mkv"), { key, title: "Sky", special: "ova" });
 });
+
+test("filename releases separate mixed editions without changing the title", () => {
+  const one = anime("Mixed/[One] Sky - 01.mkv")!;
+  assert.equal(one.title, "Sky");
+  assert.equal(one.key, anime("Mixed/[One] Sky - 02 [720p].ts")!.key);
+  for (const other of ["[Two] Sky", "Sky", "[One] River"]) {
+    assert.notEqual(one.key, anime(`Mixed/${other} - 02.mkv`)!.key);
+  }
+  assert.notEqual(
+    anime("[One] Sky/[Two] Sky - 02.mkv")!.key,
+    anime("[One] Sky/01.mkv")!.key,
+  );
+  assert.equal(anime("Mixed/[1080p].mkv"), undefined);
+});
+
+test("release tags before and after episode markers survive metadata cleanup", () => {
+  const one = anime("Mixed/Sky [One] - 01.mkv")!;
+  assert.notEqual(one.key, anime("Mixed/Sky [Two] - 02.mkv")!.key);
+  assert.notEqual(one.key, anime("Mixed/Sky - 02 [Two].mkv")!.key);
+  for (const name of [
+    "[One] Sky [02v2] [BEEFC0DE]",
+    "Sky - 03 [One] [BD 1080p HEVC 10bit FLAC] [HDR10+]",
+    "Sky [One] [S02E04] [WEB-DL] [1920x1080] [H.264] [Dual Audio]",
+    "Sky [OVA1] [One] [720p] [12345678]",
+  ]) {
+    assert.equal(anime(`Mixed/${name}.mkv`)!.key, one.key, name);
+  }
+});

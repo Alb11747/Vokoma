@@ -65,15 +65,64 @@ function titleBefore(name: string, index?: number) {
   return name.slice(0, index).replace(/[ –—-]+$/, "");
 }
 
-/** A listing hint only. No sibling lookups, probes or persistent item identity. */
+// Tags anywhere in the stem may identify an edition. Ignore a metadata
+// block only when all its tokens are technical, so "[One 1080p]" still
+// distinguishes a release from "[Two 1080p]".
+const technicalToken =
+  /^(?:\d{3,4}[pi]|\d{3,4}x\d{3,4}|[a-f\d]{8}|BD(?:Rip)?|Blu-?ray|WEB(?:-?(?:DL|Rip))?|DVD|(?:Dual|Multi)-Audio|[xh]\.?26[45]|HEVC|AV[1C]|Hi10P|(?:8|10|12)-?bit|HDR(?:10)?\+?|SDR|AAC|FLAC|Opus|DTS|AC3|EAC3|[257]\.1)$/i;
+
+function releaseTags(name: string) {
+  const tags: string[] = [];
+  for (const match of name.matchAll(/\[([^\]]+)\]/g)) {
+    const tag = match[1]!.trim();
+    if (
+      !tag ||
+      seasonOnly.test(tag) ||
+      numbered.exec(tag)?.[0] === tag ||
+      specialPattern.exec(tag)?.[0] === tag ||
+      /^\d{1,4}(?:\.\d+)?(?:v\d+)?$/i.test(tag) ||
+      tag
+        .replace(/\b(Dual|Multi) Audio\b/gi, "$1-Audio")
+        .split(/[\s_+,/]+/)
+        .filter(Boolean)
+        .every((part) => technicalToken.test(part))
+    )
+      continue;
+    tags.push(tag);
+  }
+  return tags;
+}
+
 export function parseSeries(
   rootId: string,
   kind: LibraryKind,
   path: string,
 ): Series | undefined {
+  const slash = path.lastIndexOf("/");
+  return seriesForItem({
+    root_id: rootId,
+    kind,
+    folder: path.substring(0, slash),
+    name: path.slice(slash + 1).replace(/\.[^.]+$/, ""),
+  });
+}
+
+/** Indexed stems survive both missing files and archive extension changes. */
+export function seriesForItem({
+  root_id: rootId,
+  kind,
+  folder,
+  name,
+}: {
+  root_id: string;
+  kind: LibraryKind;
+  folder: string;
+  name: string;
+}): Series | undefined {
   if (kind === "stream") return;
-  const parents = path.split("/");
-  const file = clean(parents.pop()!.replace(/\.[^.]+$/, ""));
+  const parents = folder ? folder.split("/") : [];
+  const file = clean(name);
+  if (!file) return;
   let season: number | undefined;
   let special: Special | undefined;
 
@@ -142,8 +191,15 @@ export function parseSeries(
 
   // A shared folder can contain multiple shows or movies. Include the
   // parsed title even below a release directory. JSON frames the parts.
+  const tags = releaseTags(name);
+  const parentTags = releaseTags(parents.at(-1) ?? "");
+  const distinct =
+    tags.every((tag, i) => tag === parentTags[i]) &&
+    tags.length === parentTags.length
+      ? []
+      : tags;
   const key = createHash("sha256")
-    .update(JSON.stringify([rootId, parents, title.toLowerCase()]))
+    .update(JSON.stringify([rootId, parents, title.toLowerCase(), ...distinct]))
     .digest("base64url");
   return {
     key,

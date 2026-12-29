@@ -171,6 +171,7 @@ test("apply publishes missing and archived items exactly once without creating o
     more: false,
     ignored: [],
     trackPrefs: [],
+    seriesTrackPrefs: [],
     items: items.map((row) => JSON.parse(String(row.published))),
     bookmarks: bookmarks.map((row) => ({ ...row, deleted: false })),
   });
