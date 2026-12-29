@@ -9,6 +9,7 @@ import '../../../engine/player_engine.dart';
 import '../../../format.dart';
 import '../../../platform/player_host.dart';
 import '../../../sync/watch_state.dart';
+import '../../../sync/watch_store.dart';
 import '../chapters.dart';
 import '../player_controller.dart';
 import '../player_settings.dart';
@@ -36,6 +37,8 @@ class TouchPlayer extends StatefulWidget {
     this.chatButton,
     this.heatmap = const [],
     this.watched,
+    this.bookmarks,
+    this.onBookmarks,
     this.previews,
     this.showControls = false,
   });
@@ -61,6 +64,12 @@ class TouchPlayer extends StatefulWidget {
 
   /// What was seen of the video, for the seek bar.
   final ValueListenable<List<WatchRange>>? watched;
+
+  /// Marked on the seek bar.
+  final ValueListenable<List<Bookmark>>? bookmarks;
+
+  /// Shows the list of [bookmarks]. Null until the video is open.
+  final VoidCallback? onBookmarks;
 
   /// The images above the seek bar.
   final Previews? previews;
@@ -427,6 +436,12 @@ class _TouchPlayerState extends State<TouchPlayer> implements TouchActions {
         child: IgnorePointer(child: Text(widget.title, maxLines: 1, overflow: TextOverflow.ellipsis)),
       ),
       ?widget.chatButton,
+      if (widget.onBookmarks case final show?)
+        IconButton(
+          icon: const Icon(Icons.bookmarks_outlined, color: Colors.white),
+          tooltip: 'Bookmarks',
+          onPressed: show,
+        ),
       if (widget.onPictureInPicture case final enter?)
         IconButton(
           icon: const Icon(Icons.picture_in_picture_alt, color: Colors.white),
@@ -476,7 +491,7 @@ class _TouchPlayerState extends State<TouchPlayer> implements TouchActions {
   );
 
   Widget _bottom(bool full) => ListenableBuilder(
-    listenable: Listenable.merge([_controller.seekTarget, widget.watched]),
+    listenable: Listenable.merge([_controller.seekTarget, widget.watched, widget.bookmarks]),
     builder: (context, _) => StreamBuilder<Duration>(
       stream: _engine.positionStream,
       builder: (context, _) {
@@ -490,6 +505,7 @@ class _TouchPlayerState extends State<TouchPlayer> implements TouchActions {
               duration: _engine.duration,
               chapters: _engine.chapters,
               watched: widget.watched?.value ?? const [],
+              bookmarks: widget.bookmarks?.value ?? const [],
               heatmap: widget.heatmap,
               previews: widget.previews,
               shape: _engine.videoSize?.aspectRatio,
