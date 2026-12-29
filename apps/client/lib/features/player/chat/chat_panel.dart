@@ -189,8 +189,12 @@ class _ChatPanelState extends State<ChatPanel> {
     final request = _request = Completer<void>();
     final end = _pendingEnd = _to + 60000;
     try {
-      final page = await widget.api.chatMessages(widget.fileId, _to, end, request.future);
-      if (request.isCompleted) return;
+      // Stop the deadline on cancellation even if the transport ignores abort.
+      final page = await Future.any<List<Map<String, dynamic>>?>([
+        widget.api.chatMessages(widget.fileId, _to, end, request.future),
+        request.future.then((_) => null),
+      ]).timeout(const Duration(seconds: 15));
+      if (page == null || request.isCompleted) return;
       _request = null;
       _pageRetries = 0;
       if (_failed) setState(() => _failed = false);
@@ -205,6 +209,7 @@ class _ChatPanelState extends State<ChatPanel> {
       _update();
     } catch (error) {
       if (request.isCompleted) return;
+      if (error is TimeoutException) request.complete();
       debugPrint('Chat range failed: ${error.runtimeType}');
       _request = null;
       if (_visible == 0) {
