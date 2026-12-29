@@ -75,6 +75,16 @@ export const migrations: readonly ((db: DatabaseSync) => void)[] = [
     CREATE TABLE chat(item_id TEXT PRIMARY KEY REFERENCES item(id),job_id TEXT UNIQUE NOT NULL REFERENCES job(id) ON DELETE CASCADE, used_at INTEGER NOT NULL, result TEXT) WITHOUT ROWID;`),
   (db) =>
     db.exec("ALTER TABLE chat ADD COLUMN retry_ms INTEGER NOT NULL DEFAULT 0"),
+  (db) =>
+    db.exec(`CREATE TABLE bookmark (
+      id TEXT PRIMARY KEY, item_id TEXT NOT NULL REFERENCES item(id),
+      position_ms INTEGER NOT NULL CHECK(position_ms>=0),
+      name TEXT NOT NULL CHECK(length(name)<=256),
+      subfolder TEXT CHECK(length(subfolder) BETWEEN 1 AND 128),
+      deleted INTEGER NOT NULL CHECK(deleted IN (0,1)),
+      at INTEGER NOT NULL, device_id TEXT NOT NULL, seq INTEGER NOT NULL UNIQUE
+    ) WITHOUT ROWID;
+    CREATE INDEX bookmark_item ON bookmark(item_id) WHERE deleted=0;`),
 ];
 
 export function openDatabase(path: string, steps = migrations) {

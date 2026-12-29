@@ -6651,6 +6651,59 @@
                             "type": {
                               "type": "string",
                               "enum": [
+                                "bookmark"
+                              ]
+                            },
+                            "itemId": {
+                              "type": "string",
+                              "maxLength": 64
+                            },
+                            "at": {
+                              "type": "integer",
+                              "minimum": 0,
+                              "maximum": 8640000000000000
+                            },
+                            "bookmarkId": {
+                              "type": "string",
+                              "format": "uuid",
+                              "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+                            },
+                            "positionMs": {
+                              "type": "integer",
+                              "minimum": 0,
+                              "maximum": 9007199254740991
+                            },
+                            "name": {
+                              "type": "string",
+                              "maxLength": 256
+                            },
+                            "subfolder": {
+                              "nullable": true,
+                              "type": "string",
+                              "minLength": 1,
+                              "maxLength": 128
+                            },
+                            "deleted": {
+                              "type": "boolean"
+                            }
+                          },
+                          "required": [
+                            "type",
+                            "itemId",
+                            "at",
+                            "bookmarkId",
+                            "positionMs",
+                            "name",
+                            "subfolder",
+                            "deleted"
+                          ]
+                        },
+                        {
+                          "type": "object",
+                          "properties": {
+                            "type": {
+                              "type": "string",
+                              "enum": [
                                 "trackPref"
                               ]
                             },
@@ -6886,6 +6939,61 @@
                         "additionalProperties": false
                       }
                     },
+                    "bookmarks": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "itemId": {
+                            "type": "string",
+                            "maxLength": 64
+                          },
+                          "at": {
+                            "type": "integer",
+                            "minimum": 0,
+                            "maximum": 8640000000000000
+                          },
+                          "bookmarkId": {
+                            "type": "string",
+                            "format": "uuid",
+                            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+                          },
+                          "positionMs": {
+                            "type": "integer",
+                            "minimum": 0,
+                            "maximum": 9007199254740991
+                          },
+                          "name": {
+                            "type": "string",
+                            "maxLength": 256
+                          },
+                          "subfolder": {
+                            "nullable": true,
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": 128
+                          },
+                          "deleted": {
+                            "type": "boolean"
+                          },
+                          "deviceId": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "itemId",
+                          "at",
+                          "bookmarkId",
+                          "positionMs",
+                          "name",
+                          "subfolder",
+                          "deleted",
+                          "deviceId"
+                        ],
+                        "additionalProperties": false
+                      },
+                      "description": "Present even on empty pages. Use the item's kind for the top-level folder: Streams for stream, Anime otherwise."
+                    },
                     "trackPrefs": {
                       "type": "array",
                       "items": {
@@ -6986,6 +7094,7 @@
                     "cursor",
                     "more",
                     "items",
+                    "bookmarks",
                     "trackPrefs",
                     "ignored"
                   ],
