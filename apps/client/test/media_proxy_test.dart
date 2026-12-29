@@ -104,4 +104,98 @@ void main() {
     expect((await get(proxy.uriFor('f1'), headers: proxy.playerHeaders)).statusCode, 502);
     expect((proxy.broken, proxy.received), (true, body.length));
   });
+
+  group('with the ends of the file kept', () {
+    const size = 2 * 1024 * 1024, tail = size - 256 * 1024;
+    late MediaProxy keeping;
+
+    setUp(() async {
+      server
+        ..content = Uint8List.fromList(List.generate(size, (i) => i * 7 % 251))
+        ..etag = '"one"';
+      keeping = await MediaProxy.start(api, keepEndsOf: size, startsLater: true);
+    });
+    tearDown(() => keeping.close());
+
+    Future<HttpClientResponse> read(int start, [int? end]) =>
+        get(keeping.uriFor('f1'), headers: {...keeping.playerHeaders, 'range': 'bytes=$start-${end ?? ''}'});
+    List<String?> asked() => [
+      for (final r in server.requests)
+        if (r.uri.path.endsWith('/content')) r.range,
+    ];
+
+    /// Reads [count] bytes from the beginning and hangs up, like the player.
+    Future<void> peek(int count) async {
+      final socket = await (await read(0)).detachSocket();
+      var got = 0;
+      await for (final chunk in socket) {
+        got += chunk.length;
+        if (got >= count) break;
+      }
+      socket.destroy();
+    }
+
+    test('the end comes along with the beginning and is not asked for again', () async {
+      await peek(100000);
+      for (final start in [size - 250000, size - 940]) {
+        final r = await read(start);
+        expect((r.statusCode, r.contentLength), (206, size - start));
+        expect(r.headers.value('content-range'), 'bytes $start-${size - 1}/$size');
+        expect(await bytesOf(r), server.content.sublist(start));
+      }
+      expect(asked(), unorderedEquals(['bytes=0-', 'bytes=$tail-${size - 1}']));
+    });
+
+    test('the beginning is read again from memory, and more only if the player stays', () async {
+      await peek(100000);
+      await peek(1000);
+      // The next request says that the player has gone on.
+      expect(await bytesOf(await read(1500000, 1500099)), server.content.sublist(1500000, 1500100));
+      await Future<void>.delayed(const Duration(milliseconds: 500));
+      expect(asked().where((r) => !r!.startsWith('bytes=$tail')), ['bytes=0-', 'bytes=1500000-1500099']);
+
+      expect(await bytesOf(await read(0)), server.content);
+      final upstream = asked().last!;
+      expect(int.parse(RegExp(r'\d+').firstMatch(upstream)![0]!), greaterThanOrEqualTo(100000));
+      expect(keeping.broken, isFalse);
+    });
+
+    test('nothing is asked for before the player asks', () async {
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+      expect(asked(), isEmpty);
+    });
+
+    test('another version of the file ends the use of the old one', () async {
+      await peek(100000);
+      await bytesOf(await read(size - 940));
+      server
+        ..content = Uint8List.fromList(List.generate(size, (i) => i * 3 % 251))
+        ..etag = '"two"';
+      // The beginning cannot be joined to the new file.
+      final joined = await read(0);
+      await expectLater(bytesOf(joined), throwsA(isA<HttpException>()));
+      expect(await bytesOf(await read(size - 940)), server.content.sublist(size - 940));
+      expect((await bytesOf(await read(0))).length, size);
+    });
+
+    test('without a strong ETag, or with another size, everything is forwarded', () async {
+      for (final change in [
+        () => server.etag = null,
+        () => server.etag = 'W/"weak"',
+        () => server
+          ..etag = '"one"'
+          ..content = Uint8List(size + 1),
+      ]) {
+        change();
+        server.requests.clear();
+        final proxy = await MediaProxy.start(api, keepEndsOf: size);
+        Future<List<int>> read(int start) async =>
+            bytesOf(await get(proxy.uriFor('f1'), headers: {...proxy.playerHeaders, 'range': 'bytes=$start-'}));
+        await read(0);
+        expect((await read(size - 940)).length, server.content.length - size + 940);
+        expect(asked().last, 'bytes=${size - 940}-');
+        await proxy.close();
+      }
+    });
+  });
 }

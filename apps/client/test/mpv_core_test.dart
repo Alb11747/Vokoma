@@ -400,4 +400,87 @@ void main() {
     skip: _missing() != null,
     timeout: const Timeout(Duration(seconds: 30)),
   );
+
+  // The sound file only stands in for a recording: what matters here is what
+  // the player is told. The jumps themselves are checked on Windows.
+  testWidgets(
+    'the steps of a direct seek look like one seek',
+    (tester) async {
+      MpvEngine.debugDirect = true;
+      addTearDown(() => MpvEngine.debugDirect = null);
+      final engine = await _engine(tester);
+      await tester.runAsync(() async {
+        final bytes = _wav(seconds: 1200);
+        final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+        server.listen((request) async {
+          final from = int.parse(RegExp(r'bytes=(\d+)-').firstMatch(request.headers.value('range') ?? 'bytes=0-')![1]!);
+          final response = request.response
+            ..statusCode = HttpStatus.partialContent
+            ..bufferOutput = false
+            ..contentLength = bytes.length - from
+            ..headers.set('accept-ranges', 'bytes')
+            ..headers.set('content-range', 'bytes $from-${bytes.length - 1}/${bytes.length}');
+          try {
+            for (var at = from; at < bytes.length; at += 100000) {
+              response.add(Uint8List.sublistView(bytes, at, at + 100000 > bytes.length ? bytes.length : at + 100000));
+              await response.flush();
+              await Future<void>.delayed(const Duration(milliseconds: 50));
+            }
+            await response.close();
+          } on Object {
+            // mpv has hung up, as it does at every seek.
+          }
+        });
+        await engine.setProperty('ao', 'null');
+        final positions = <Duration>[];
+        final playing = <bool>[];
+        engine.positionStream.listen(positions.add);
+        engine.playingStream.listen(playing.add);
+
+        // As the player does it: open, choose the tracks, play.
+        await engine.open(
+          Uri.http('127.0.0.1:${server.port}', '/a'),
+          fileName: 'a.ts',
+          play: false,
+          start: const Duration(milliseconds: 600500),
+        );
+        positions.clear();
+        if (engine.tracks.isEmpty) await engine.tracksStream.firstWhere((t) => t.isNotEmpty);
+        await engine.play();
+        expect(engine.playing, isTrue);
+        await engine.positionStream.first.timeout(const Duration(seconds: 10));
+        await Future<void>.delayed(const Duration(milliseconds: 300));
+        expect(positions.first.inMilliseconds, closeTo(600500, 100));
+        expect(playing.toSet(), {true});
+
+        // A far one while playing, which the user pauses on the way.
+        await engine.seekAndSettle(const Duration(seconds: 100));
+        positions.clear();
+        final seek = engine.seekAndSettle(const Duration(seconds: 1000), mode: SeekMode.exact);
+        await Future<void>.delayed(Duration.zero);
+        await engine.pause();
+        await seek.timeout(const Duration(seconds: 10));
+        await Future<void>.delayed(const Duration(milliseconds: 300));
+        expect(engine.playing, isFalse);
+        expect((await engine.currentPosition()).inMilliseconds, closeTo(1000000, 100));
+        // Nothing but the way it still played, and the target.
+        expect(positions.where((p) => p.inSeconds > 105 && p.inSeconds < 999), isEmpty);
+        expect(await engine.getProperty('hr-seek-demuxer-offset'), startsWith('3'));
+
+        // Another file ends the steps, and nothing of them is left.
+        final gone = engine.seekAndSettle(const Duration(seconds: 300), mode: SeekMode.exact);
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+        await engine.open(Uri.http('127.0.0.1:${server.port}', '/b'), fileName: 'b.wav', play: false);
+        await gone.timeout(const Duration(seconds: 10));
+        await Future<void>.delayed(const Duration(milliseconds: 500));
+        expect((engine.playing, (await engine.currentPosition()).inMilliseconds), (false, 0));
+        await engine.play();
+        await engine.positionStream.firstWhere((p) => p > Duration.zero).timeout(const Duration(seconds: 5));
+        await engine.dispose();
+        await server.close(force: true);
+      });
+    },
+    skip: _missing() != null,
+    timeout: const Timeout(Duration(seconds: 60)),
+  );
 }

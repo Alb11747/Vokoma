@@ -1,0 +1,91 @@
+# Runs the Windows acceptance check on an unsigned build of a pull request that
+# changes the engine, before anything is released. The check of the published,
+# signed build is windows-acceptance.yml and does not depend on this.
+name: Windows candidate
+
+on:
+  pull_request:
+    paths:
+      - apps/client/lib/engine/**
+      - apps/client/lib/api/media_proxy.dart
+      - apps/client/lib/features/player/player_screen.dart
+      - .github/workflows/windows-candidate.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-candidate-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # The Windows image has no ffmpeg.
+  media:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg fonts-dejavu-core
+      - run: bash tools/windows-acceptance/media.sh "$RUNNER_TEMP/acceptance.ts"
+      # Only the generated video. Nothing recorded from a screen is uploaded.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: windows-candidate-generated-video
+          path: ${{ runner.temp }}/acceptance.ts
+          retention-days: 1
+          if-no-files-found: error
+
+  windows:
+    needs: media
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      RELEASE_DIR: ${{ github.workspace }}/apps/client/build/windows/x64/runner/Release
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2
+        with:
+          channel: stable
+          flutter-version-file: apps/client/pubspec.yaml
+          cache: true
+      - name: Build the unsigned candidate
+        working-directory: apps/client
+        run: |
+          flutter pub get --enforce-lockfile
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          flutter build windows --release
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: windows-candidate-generated-video
+          path: ${{ runner.temp }}/media
+      - uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1 # v5
+        with:
+          dotnet-version: '8.0.x'
+      - name: Build the driver
+        run: dotnet build tools/windows-acceptance/Acceptance.csproj -c Release -o "$env:RUNNER_TEMP/driver"
+      - name: Restrict the app to the IPv4 loopback fixture
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exe = (Resolve-Path "$env:RELEASE_DIR/vokoma.exe").Path
+          if (Get-NetFirewallProfile -PolicyStore ActiveStore | Where-Object Enabled -ne 'True') {
+            throw 'Windows Firewall must be active before launching the app'
+          }
+          $name = "VokomaCandidate-$env:GITHUB_RUN_ID"
+          New-NetFirewallRule -Name $name -DisplayName $name -Program $exe -Profile Any `
+            -Direction Outbound -Action Block -Enabled True `
+            -RemoteAddress '0.0.0.0-127.0.0.0','127.0.0.2-255.255.255.255','::/1','8000::/1' | Out-Null
+          $rule = Get-NetFirewallRule -PolicyStore ActiveStore -Name $name
+          if ($rule.Enabled -ne 'True' -or $rule.Action -ne 'Block' -or $rule.Direction -ne 'Outbound') {
+            throw 'App isolation rule is inactive'
+          }
+      - name: Play, seek, chat, progress and picture-in-picture
+        shell: bash
+        timeout-minutes: 12
+        run: |
+          "$RUNNER_TEMP/driver/Acceptance.exe" run "$RELEASE_DIR" "$RUNNER_TEMP/media/acceptance.ts"

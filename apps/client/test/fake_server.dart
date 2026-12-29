@@ -25,6 +25,9 @@ class FakeServer {
   /// The bytes of file `f1`.
   Uint8List content = Uint8List.fromList(List.generate(256 * 1024, (i) => i % 251));
 
+  /// The version of [content], sent as its ETag. Null like an older server.
+  String? etag;
+
   final validAccess = <String>{};
   String? validRefresh;
   int refreshCalls = 0;
@@ -35,8 +38,8 @@ class FakeServer {
   // new refresh token (and a new access token) until that one is used.
   String? _previousRefresh;
 
-  /// Every request: method, full URI, Authorization and Accept-Encoding.
-  final requests = <({String method, Uri uri, String? auth, String? acceptEncoding})>[];
+  /// Every request: method, full URI, Authorization, Accept-Encoding and Range.
+  final requests = <({String method, Uri uri, String? auth, String? acceptEncoding, String? range})>[];
 
   /// Every sync request that arrived, with its body.
   final syncRequests = <Map<String, dynamic>>[];
@@ -106,6 +109,7 @@ class FakeServer {
       uri: request.uri,
       auth: auth,
       acceptEncoding: request.headers.value('accept-encoding'),
+      range: request.headers.value('range'),
     ));
     final path = request.uri.path;
     final res = request.response;
@@ -282,7 +286,11 @@ class FakeServer {
   Future<void> _content(HttpRequest request) async {
     final res = request.response;
     var start = 0, end = content.length - 1;
-    final range = RegExp(r'^bytes=(\d+)-(\d*)$').firstMatch(request.headers.value('range') ?? '');
+    final condition = request.headers.value('if-range');
+    final range = condition != null && condition != etag
+        ? null
+        : RegExp(r'^bytes=(\d+)-(\d*)$').firstMatch(request.headers.value('range') ?? '');
+    if (etag case final etag?) res.headers.set('etag', etag);
     res.headers.set('accept-ranges', 'bytes');
     res.headers.contentType = ContentType.binary;
     if (range != null) {
