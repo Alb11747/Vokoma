@@ -4,6 +4,7 @@ import 'dart:collection';
 import 'package:flutter/foundation.dart';
 
 import '../../engine/player_engine.dart';
+import 'auto_speed.dart';
 import 'hotkeys.dart';
 import 'loudness.dart';
 import 'tracks.dart';
@@ -12,11 +13,12 @@ import 'tracks.dart';
 /// frame steps and touch seeks, holding, and track choices. Window actions
 /// (fullscreen, leaving) belong to the screen.
 class PlayerController {
-  PlayerController(this.engine, {TrackPreference? tracks, this.onTracksChosen, this._maxSpeed = topSpeed})
+  PlayerController(this.engine, {TrackPreference? tracks, this.onTracksChosen, this._maxSpeed = topSpeed, this.auto})
     : trackPreference = tracks ?? TrackPreference() {
     _positions = engine.positionStream.listen((position) {
       // A 0 can also be left from before the engine went to the start position.
       if (position > Duration.zero || _openedAt == Duration.zero) _openedAt = null;
+      _followAuto(position);
     });
   }
 
@@ -91,15 +93,68 @@ class PlayerController {
   set maxSpeed(double speed) {
     _maxSpeed = speed;
     // [previousSpeed] and the speed after a hold are limited when they return.
-    if (engine.speed > speed) unawaited(setSpeed(speed));
+    if (engine.speed > speed) unawaited(_applySpeed(speed));
   }
 
-  /// Plays at [speed] as far as it is allowed, and returns the speed used.
+  /// Plays at the [speed] that the user chose, as far as it is allowed, and
+  /// returns the speed used. The choice ends auto speed.
+  Future<double> setSpeed(double speed) {
+    auto?.enabled = false;
+    return _applySpeed(speed);
+  }
+
+  /// The speed asked for last. The engine may still report an older one.
+  double? _requestedSpeed;
+
   /// Every change of the speed goes through here.
-  Future<double> setSpeed(double speed) async {
-    final allowed = _clampSpeed(speed);
+  Future<double> _applySpeed(double speed) async {
+    final allowed = _requestedSpeed = _clampSpeed(speed);
     await engine.setSpeed(allowed);
     return allowed;
+  }
+
+  /// Decides the speed while the user has turned it on. Null where it is not
+  /// offered: only streams have it.
+  final AutoSpeed? auto;
+
+  /// Whether auto speed is turned on. It can still have nothing to go by; then
+  /// the speed stays as it is.
+  bool get autoSpeed => auto?.enabled ?? false;
+  set autoSpeed(bool on) => _changeAuto((auto) => auto.enabled = on);
+
+  /// Tells [auto] what is known about the open file, also when that is nothing
+  /// (any more). The times are those of the engine, so for a broadcast they
+  /// are inside the active part. When another part is opened, call this with
+  /// what is known of that part; [opened] then starts anew.
+  void setSpeedSignals({List<List<SpeedWindow>>? silenceByTrack, List<SpeedWindow>? chatSpikes}) {
+    // Told repeatedly. The same again must not slow down a silence.
+    if (auto case final auto?) {
+      final drove = auto.driving;
+      if (auto.use(silenceByTrack: silenceByTrack, chatSpikes: chatSpikes)) _restartAuto(drove);
+    }
+  }
+
+  void _changeAuto(void Function(AutoSpeed auto) change) {
+    if (auto case final auto?) {
+      final drove = auto.driving;
+      change(auto);
+      _restartAuto(drove);
+    }
+  }
+
+  /// Ends a speed that no longer fits the place, track or file. [drove] is
+  /// whether auto speed had set it; what the user chose stays.
+  void _restartAuto(bool drove) {
+    auto?.restart();
+    if (drove && _held == null && (_requestedSpeed ?? engine.speed) != 1) unawaited(_applySpeed(1));
+  }
+
+  /// Takes the engine's own position: the target of a seek, which the
+  /// controller's says at once, is not a place that plays yet.
+  void _followAuto(Duration position) {
+    if (_held != null || scrubbing || _seeking != null || _openedAt != null || _suspendedAt != null) return;
+    final speed = auto?.speedAt(position, maxSpeed: maxSpeed);
+    if (speed != null && speed != (_requestedSpeed ?? engine.speed)) unawaited(_applySpeed(speed));
   }
 
   final _steps = Queue<bool>();
@@ -147,8 +202,11 @@ class PlayerController {
         return speedLabel(await setSpeed(passesNormal ? 1 : next));
       case ToggleNormalSpeed():
         final current = engine.speed;
+        final automatic = auto?.driving ?? false;
+        auto?.enabled = false;
         if (current != 1.0) {
-          previousSpeed = current;
+          // Only a speed that the user chose is worth returning to.
+          if (!automatic) previousSpeed = current;
           return speedLabel(await setSpeed(1));
         }
         final previous = previousSpeed;
@@ -209,6 +267,8 @@ class PlayerController {
   void opened(Duration start) {
     _suspendedAt = null;
     _openedAt = start;
+    _requestedSpeed = null;
+    _restartAuto(auto?.driving ?? false);
   }
 
   bool get scrubbing => _scrubResumes != null;
@@ -233,6 +293,7 @@ class PlayerController {
     if (_openedAt != null) _openedAt = target;
     _nextSeek = (position: target, mode: mode);
     seekTarget.value = target;
+    _restartAuto(auto?.driving ?? false);
     _seeking ??= _drainSeeks();
   }
 
@@ -292,8 +353,9 @@ class PlayerController {
 
   void holdStart(double speed) {
     if (_held != null || engine.state == EngineState.ended) return;
-    _held = (speed: engine.speed, playing: engine.playing);
-    unawaited(setSpeed(speed));
+    // Auto speed goes on from normal speed after the hold.
+    _held = (speed: (auto?.driving ?? false) ? 1.0 : engine.speed, playing: engine.playing);
+    unawaited(_applySpeed(speed));
     if (!engine.playing) unawaited(engine.play());
   }
 
@@ -301,7 +363,8 @@ class PlayerController {
     final held = _held;
     if (held == null) return;
     _held = null;
-    unawaited(setSpeed(held.speed));
+    auto?.restart();
+    unawaited(_applySpeed(held.speed));
     if (!held.playing) unawaited(engine.pause());
   }
 
@@ -361,6 +424,7 @@ class PlayerController {
   /// both applies, so neither is heard with the gain of a quieter one.
   Future<void> selectAudio(String id) async {
     final index = engine.tracks.where((t) => t.kind == TrackKind.audio).toList().indexWhere((t) => t.id == id);
+    _changeAuto((auto) => auto.track = index);
     final known = loudness;
     final gain = gainFor(known != null && index >= 0 && index < known.length ? known[index] : null);
     if (gain < _gain) await _setGain(gain);

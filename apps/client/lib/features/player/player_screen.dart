@@ -15,6 +15,7 @@ import '../../sync/sync_client.dart';
 import '../../sync/watch_state.dart';
 import '../downloads/downloads.dart';
 import '../downloads/scope_consent.dart';
+import 'auto_speed.dart';
 import 'bookmarks.dart';
 import 'chat/chat_layout.dart';
 import 'connection_watch.dart';
@@ -111,6 +112,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     },
     onTracksChosen: _saveTracks,
     maxSpeed: widget.settings.maxSpeed,
+    auto: widget.place?.kind == 'stream' ? AutoSpeed(enabled: widget.settings.autoSpeed) : null,
   );
   late final _recorder = WatchRecorder(
     _controller,
@@ -222,6 +224,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     if (AppWindow.supported) _subscriptions.add(AppWindow.pipExits.listen(_onPipExited));
     _previews.addListener(_onPreviews);
     _controller.loudness = _previews.loudness;
+    _updateSpeedSignals();
     unawaited(_start());
   }
 
@@ -265,12 +268,23 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     if (_continueAt != null) setState(() => _continueAt = null);
   }
 
+  /// From the chat itself, which can be ready long after the previews.
+  List<SpeedWindow>? _chatSpikes;
+
+  /// A broadcast has to forget [_chatSpikes] and call this when [_previews]
+  /// becomes that of another part, before `PlayerController.opened`.
+  void _updateSpeedSignals() => _controller.setSpeedSignals(
+    silenceByTrack: _previews.silenceByTrack,
+    chatSpikes: _chatSpikes ?? _previews.chatSpikes,
+  );
+
   bool _heard = false;
 
   /// The loudness can arrive minutes after a video was opened for the first
   /// time. Once anything was played, it is not even kept: choosing another
   /// track or opening the file again after a lost connection would apply it.
   void _onPreviews() {
+    _updateSpeedSignals();
     if (_heard || _controller.loudness != null || _previews.loudness == null) return;
     _controller.loudness = _previews.loudness;
     final audio = selected(_engine.tracks, TrackKind.audio)?.id;
@@ -780,6 +794,10 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
               pip: _inPip,
               desktop: !PlayerHost.supported,
               overlay: offer,
+              onSpikes: (spikes) {
+                _chatSpikes = spikes;
+                _updateSpeedSignals();
+              },
               video: (button, heatmap) => TouchPlayer(
                 chatButton: button,
                 heatmap: heatmap,

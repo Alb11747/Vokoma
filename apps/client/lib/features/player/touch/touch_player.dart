@@ -288,6 +288,12 @@ class _TouchPlayerState extends State<TouchPlayer> implements TouchActions {
         unawaited(_controller.setNight(night));
         unawaited(widget.settings.setNightMode(night));
       },
+      onAutoSpeed: _controller.auto == null
+          ? null
+          : (on) {
+              _controller.autoSpeed = on;
+              unawaited(widget.settings.setAutoSpeed(on));
+            },
       pipOpacity: _desktop && widget.onPictureInPicture != null ? widget.settings.pipOpacity : null,
       onPipOpacity: (opacity) => unawaited(widget.settings.setPipOpacity(opacity)),
     ),

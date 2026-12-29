@@ -103,6 +103,11 @@ class PlayerSettings extends ChangeNotifier {
   bool get nightMode => _prefs.getBool('player.nightMode') ?? false;
   Future<void> setNightMode(bool on) => _save(_prefs.setBool('player.nightMode', on));
 
+  /// Whether auto speed was last turned on in the player. A speed chosen by
+  /// hand ends it only for the open video.
+  bool get autoSpeed => _prefs.getBool('player.autoSpeed') ?? false;
+  Future<void> setAutoSpeed(bool on) => _save(_prefs.setBool('player.autoSpeed', on));
+
   /// How solid the picture-in-picture window on Windows is.
   double get pipOpacity => (_prefs.getDouble('player.pipOpacity') ?? 0.8).clamp(minPipOpacity, 1.0);
   Future<void> setPipOpacity(double opacity) => _save(_prefs.setDouble('player.pipOpacity', opacity));
