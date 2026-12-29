@@ -35,8 +35,8 @@ debug key; do not distribute it. Release builds use the existing CI keystore sec
 lib/api/          Server API client, token storage, and the loopback media proxy
 lib/engine/       PlayerEngine and MpvEngine — the only code that touches mpv/media_kit
 lib/sync/         Watch state: the local database, merging, and the exchange with the server
-lib/features/     login, browser (with the start screen), downloads, benchmark, player (touch interface in player/touch)
-lib/platform/     Calls into the native runners (Windows fullscreen, PlayerHost.kt on Android)
+lib/features/     login, browser (with the start screen), bookmarks (of all videos), downloads, benchmark, player (touch interface in player/touch)
+lib/platform/     Calls into the native runners (window modes on Windows, PlayerHost.kt on Android)
 windows/          Runner; libmpv.cmake pins the bundled libmpv
 test/             Unit tests, with a fake server in test/fake_server.dart
 ```
@@ -82,6 +82,10 @@ seeks and back steps land on the right frame; see `hrSeekDemuxerOffsetFor` in
 
 **Recorded chat.** On Android, stream recordings use the same network permission as previews. Chat appears below the video in portrait and starts hidden in landscape. The button remembers each choice separately. The heatmap uses five-second counts even with the panel closed. While the panel follows playback it requests one minute at a time, keeps two minutes and updates at most four times per second during playback. Scrolling up freezes the list and stops prefetch until “Back to now” or a seek. Images use the authenticated server route. There is no offline chat.
 
+**Bookmarks.** `PlayerBookmarks` holds the bookmarks of the open video and follows `WatchStore`. `B` or Add takes the place at that moment and asks for a name and a subfolder; nothing is stored before Save. When the player has to close the editor because the network was lost or became metered, it opens it again with the same text once the video goes on. The panel lists only the open video. The small triangles below the seek bar are the same bookmarks.
+
+`BookmarksScreen` lists the bookmarks of all videos, opened from the start screen: the folders Anime and Streams, then the user's subfolders. A bookmark whose video this device does not know yet is under "Unknown videos" until a sync brings it. Opening one goes through `playFile` like everything else, with the bookmark as the start instead of the place the user left. Bookmarks are changed only in the player.
+
 **Preview images.** `Previews` asks the server for the images and the loudness when a file is opened, and every 20 s while the server is still making them. While the finger moves, it loads the sheet under it, one at a time, and keeps the last six. Until it is there, the last picture of this drag stays, dimmed, or an empty box is shown. Each drag also asks again if the server had no images yet. Whatever goes wrong, the seek bar shows only the time, as with an older server. A download brings the images along as `<video>.jpgs`, and the server's answer in its queue entry.
 
 **Loudness.** `gainFor` turns the loudness of an audio track into a fixed gain. `PlayerController.selectAudio` sets it with the track; around the change the lower gain of both applies. The player waits up to half a second for the loudness before the first sound. What arrives later counts from the next opening, unless nothing was played yet. In `MpvEngine`, Windows uses mpv's `af` filters. The libmpv for Android has no limiter, so there `SoundEffect.kt` attaches Android's `DynamicsProcessing` to an audio session of its own, and mpv plays through `audiotrack` instead of `opensles` to join it. If the phone cannot do that (before Android 9), if the effect fails, or if mpv falls back to `opensles` by itself, playback goes on and the app only turns loud videos down with mpv's volume.
@@ -113,6 +117,12 @@ The player then says that there is no connection and closes the proxy. It opens 
 **Subtitles on Android.** libass finds no system fonts there, so subtitles without embedded fonts were invisible. The engine links the system's Roboto into a folder of its own for libass. Roboto has no Japanese characters, so Japanese text needs embedded fonts.
 
 **Metered networks.** `PlayerHost.kt` reports the default network with the same test as Wi-Fi-only downloads (`allowed` in `DownloadQueue.kt`), so Ethernet also counts as metered. When streaming is not allowed, the player closes the media proxy, because a paused mpv keeps reading ahead, and opens the file again at the same place once it is allowed. On Android the read-ahead is 64 MB in memory. media_kit's default is a disk cache without a limit, which copied a whole 312 MB test file within about two minutes. Windows still uses that default.
+
+**Picture-in-picture on Windows.** The app's window is normal, fullscreen or picture-in-picture, never two at once. `AppWindow.setMode` asks for a mode, and `flutter_window.cpp` does the rest. It saves the normal window (place, styles, always-on-top) when leaving it and goes through it on every change. It also restores it when a change fails and when the player closes. If restoring itself fails, the window counts as still being in the old mode: the saved window and the exit button stay, it no longer returns to letting clicks through, and Esc or the button tries again. So leaving picture-in-picture always leads to the normal window, also if it was entered from fullscreen.
+
+The small window is borderless and always on top, and clicks go to what is behind it. Its opacity is in the ⋮ menu. While Ctrl and the left Alt key are held it is solid: drag it anywhere, or resize it at its edges. The right Alt key does not count, because AltGr looks like Ctrl+Alt. The "Exit PiP" button always takes clicks, also while another app has the focus. With the keyboard, switch to Vokoma and press Esc.
+
+A window that lets clicks through gets no input, so a timer asks Windows 20 times per second whether the two keys are down, only in this mode. There is no keyboard hook. While an app that runs as administrator has the focus, Windows may not report the keys; the button still works. The Flutter view covers the whole window, so it is subclassed in this mode to pass the hit test on to the window, which Windows then moves and resizes itself.
 
 **Emulator.** On an emulator without the needed OpenGL support mpv shows no picture (`eglCreateContext` errors in logcat), and opening a file again in the same player, as after a lost connection, always fails: mpv gives up a file that it loads with a video output that does not work. The first file escapes that only because media_kit sets the output after loading it. To test such flows there, pass `vo: 'null'` to `VideoControllerConfiguration` in a local build.
 

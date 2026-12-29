@@ -16,6 +16,24 @@ void main() {
     expect(actionFor(right, shift: true, ctrl: true), isNull);
   });
 
+  test('audio and section keys require exact modifiers and do not repeat', () {
+    expect(actionFor(K.keyA), isA<ToggleAudioLanguage>());
+    expect(actionFor(K.keyA, shift: true), isA<CycleAudio>());
+    expect((actionFor(K.pageUp, shift: true) as SeekSection).forward, isFalse);
+    expect((actionFor(K.pageDown, shift: true) as SeekSection).forward, isTrue);
+    expect(actionFor(K.pageUp), isNull);
+    expect(actionFor(K.pageDown), isNull);
+    expect(actionFor(K.keyA)!.repeats, isFalse);
+    for (final key in [K.keyA, K.pageUp, K.pageDown]) {
+      expect(actionFor(key, shift: true)!.repeats, isFalse);
+      for (final shift in [false, true]) {
+        expect(actionFor(key, shift: shift, ctrl: true), isNull);
+        expect(actionFor(key, shift: shift, alt: true), isNull);
+        expect(actionFor(key, shift: shift, meta: true), isNull);
+      }
+    }
+  });
+
   test('plain keys', () {
     expect(actionFor(K.space), isA<TogglePlay>());
     expect(actionFor(K.comma), const StepFrame(forward: false));
@@ -24,6 +42,7 @@ void main() {
     expect(actionFor(K.bracketRight), const ChangeSpeed(0.1));
     expect(actionFor(K.slash), isA<ToggleNormalSpeed>());
     expect(actionFor(K.keyF), isA<ToggleFullscreen>());
+    expect(actionFor(K.keyB), isA<AddBookmark>());
     expect(actionFor(K.escape), isA<Back>());
   });
 
@@ -50,6 +69,7 @@ void main() {
   test('modified plain keys do nothing', () {
     expect(actionFor(K.space, ctrl: true), isNull);
     expect(actionFor(K.keyF, ctrl: true), isNull);
+    expect(actionFor(K.keyB, shift: true), isNull);
     expect(actionFor(K.comma, alt: true), isNull);
     expect(actionFor(K.escape, ctrl: true), isNull);
     expect(actionFor(K.escape, alt: true), isNull);
@@ -73,7 +93,7 @@ void main() {
     expect(actionFor(right)!.repeats, isTrue);
     expect(actionFor(K.comma)!.repeats, isTrue);
     expect(actionFor(K.bracketRight)!.repeats, isTrue);
-    for (final key in [K.space, K.slash, K.keyF, K.escape]) {
+    for (final key in [K.space, K.slash, K.keyF, K.keyB, K.escape]) {
       expect(actionFor(key)!.repeats, isFalse, reason: key.debugName);
     }
     expect(actionFor(K.keyM, shift: true)!.repeats, isFalse);

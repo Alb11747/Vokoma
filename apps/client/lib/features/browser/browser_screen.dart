@@ -13,6 +13,7 @@ import '../../format.dart';
 import '../benchmark/benchmark_screen.dart';
 import '../benchmark/benchmark_section.dart';
 import '../benchmark/results.dart';
+import '../bookmarks/bookmarks_screen.dart';
 import '../downloads/downloads.dart';
 import '../downloads/downloads_screen.dart';
 import '../player/player_settings.dart';
@@ -161,7 +162,8 @@ class _BrowserScreenState extends State<BrowserScreen> {
 
   bool _isSaved(WatchItem item) => _copyOf(item)?['status'] == 'completed';
 
-  Future<void> _openItem(WatchItem item, {bool play = true}) async {
+  /// [at] is where to start instead of where the user left it.
+  Future<void> _openItem(WatchItem item, {bool play = true, Duration? at}) async {
     final copy = _copyOf(item);
     final file = item.file ?? (copy == null ? null : asFile({...copy, 'itemId': item.itemId}));
     if (file == null) {
@@ -179,9 +181,34 @@ class _BrowserScreenState extends State<BrowserScreen> {
       place: item.place,
       requireLocal: item.file == null,
       play: play,
+      start: at,
       onDownloads: _onDownloads,
     );
   }
+
+  /// A download can still lead to a video that the server has not sent yet.
+  static WatchItem _itemOf(Bookmark bookmark) => bookmark.item ?? WatchItem(itemId: bookmark.itemId, name: '');
+
+  Future<void> _openBookmark(Bookmark bookmark) async {
+    if (bookmark.item == null && _copyOf(_itemOf(bookmark)) == null) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('This video is not known on this device yet. Try again after the next sync.')),
+      );
+      return;
+    }
+    await _openItem(_itemOf(bookmark), at: Duration(milliseconds: bookmark.positionMs));
+  }
+
+  void _showBookmarks() => Navigator.of(context).push(
+    MaterialPageRoute<void>(
+      builder: (_) => BookmarksScreen(
+        store: _store,
+        downloads: _downloads,
+        isSaved: (bookmark) => _isSaved(_itemOf(bookmark)),
+        onOpen: _openBookmark,
+      ),
+    ),
+  );
 
   @override
   void dispose() {
@@ -424,6 +451,12 @@ class _BrowserScreenState extends State<BrowserScreen> {
             ],
           );
         },
+      ),
+      ListTile(
+        leading: const Icon(Icons.bookmarks_outlined),
+        title: const Text('Bookmarks'),
+        subtitle: const Text('In all videos'),
+        onTap: _showBookmarks,
       ),
       const _Heading('Library'),
       _loaded((data) => _rootList(data as List<MediaRoot>)),

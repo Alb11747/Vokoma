@@ -2,17 +2,19 @@ import 'dart:async';
 import 'dart:math';
 import 'dart:ui' as ui;
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 
 import '../../../engine/player_engine.dart';
 import '../../../format.dart';
 import '../../../sync/watch_state.dart';
+import '../../../sync/watch_store.dart';
 import '../chapters.dart';
 import '../chat/heatmap.dart';
 import '../previews.dart';
 
-/// The seek bar, with the file's chapters as gaps and watched parts brighter.
-/// While a finger moves on it or the mouse is over it, the time and a preview
+/// The seek bar, with the file's chapters as gaps, watched parts brighter and
+/// bookmarks marked below it. While a finger moves on it or the mouse is over it, the time and a preview
 /// image are above it.
 class SeekBar extends StatefulWidget {
   const SeekBar({
@@ -21,6 +23,7 @@ class SeekBar extends StatefulWidget {
     required this.duration,
     required this.chapters,
     this.watched = const [],
+    this.bookmarks = const [],
     this.heatmap = const [],
     this.previews,
     this.shape,
@@ -34,6 +37,7 @@ class SeekBar extends StatefulWidget {
   final Duration duration;
   final List<Chapter> chapters;
   final List<WatchRange> watched;
+  final List<Bookmark> bookmarks;
   final List<double> heatmap;
 
   final Previews? previews;
@@ -66,6 +70,14 @@ class _SeekBarState extends State<SeekBar> {
     final position = _drag, onEnd = widget.onEnd;
     if (position != null) scheduleMicrotask(() => onEnd(position));
     super.dispose();
+  }
+
+  /// The name of the bookmark at [shown], as near as a mouse can point.
+  String? _bookmarkAt(Duration shown, double width) {
+    final near = widget.duration * (6 / width);
+    int distance(Bookmark b) => (b.positionMs - shown.inMilliseconds).abs();
+    final named = widget.bookmarks.where((b) => b.name.isNotEmpty && distance(b) <= near.inMilliseconds);
+    return named.isEmpty ? null : named.reduce((a, b) => distance(b) < distance(a) ? b : a).name;
   }
 
   void _end() {
@@ -144,10 +156,16 @@ class _SeekBarState extends State<SeekBar> {
                             if (c.start > Duration.zero && c.start < total)
                               c.start.inMicroseconds / total.inMicroseconds,
                       ],
+                      marks: [
+                        if (enabled)
+                          for (final b in widget.bookmarks)
+                            if (b.positionMs <= total.inMilliseconds) b.positionMs / total.inMilliseconds,
+                      ],
                       watched: enabled ? widget.watched : const [],
                       durationMs: total.inMilliseconds,
                       active: _drag != null,
                       color: Theme.of(context).colorScheme.primary,
+                      markColor: Theme.of(context).colorScheme.tertiary,
                     ),
                   ),
                   if (shown != null && enabled)
@@ -159,7 +177,7 @@ class _SeekBarState extends State<SeekBar> {
                         alignment: Alignment((shown.inMicroseconds / total.inMicroseconds).clamp(0.0, 1.0) * 2 - 1, 0),
                         child: _Preview(
                           position: shown,
-                          chapter: chapterAt(widget.chapters, shown)?.title,
+                          label: _bookmarkAt(shown, width) ?? chapterAt(widget.chapters, shown)?.title,
                           previews: widget.previews,
                           shape: widget.shape,
                         ),
@@ -176,10 +194,12 @@ class _SeekBarState extends State<SeekBar> {
 }
 
 class _Preview extends StatefulWidget {
-  const _Preview({required this.position, this.chapter, this.previews, this.shape});
+  const _Preview({required this.position, this.label, this.previews, this.shape});
 
   final Duration position;
-  final String? chapter;
+
+  /// The name of the bookmark or chapter there.
+  final String? label;
   final Previews? previews;
   final double? shape;
 
@@ -221,7 +241,7 @@ class _PreviewState extends State<_Preview> {
     final label = Padding(
       padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
       child: Text(
-        [formatDuration(widget.position), if (widget.chapter?.isNotEmpty ?? false) widget.chapter!].join('  '),
+        [formatDuration(widget.position), if (widget.label?.isNotEmpty ?? false) widget.label!].join('  '),
         maxLines: 1,
         overflow: TextOverflow.ellipsis,
         style: const TextStyle(color: Colors.white, fontFeatures: [FontFeature.tabularFigures()]),
@@ -296,18 +316,24 @@ class _BarPainter extends CustomPainter {
   _BarPainter({
     required this.fraction,
     required this.gaps,
+    required this.marks,
     required this.watched,
     required this.durationMs,
     required this.active,
     required this.color,
+    required this.markColor,
   });
 
   final double fraction;
   final List<double> gaps;
+
+  /// The bookmarks.
+  final List<double> marks;
   final List<WatchRange> watched;
   final int durationMs;
   final bool active;
   final Color color;
+  final Color markColor;
 
   @override
   void paint(Canvas canvas, Size size) {
@@ -334,6 +360,14 @@ class _BarPainter extends CustomPainter {
         segment(start > played ? start : played, end, Colors.white.withValues(alpha: alpha * 0.8));
       }
     }
+    // Below the bar, where neither the handle nor the chat activity hides them.
+    for (final mark in marks) {
+      final x = mark * size.width;
+      canvas.drawPath(
+        Path()..addPolygon([Offset(x, y + 6), Offset(x + 4, y + 14), Offset(x - 4, y + 14)], true),
+        Paint()..color = markColor,
+      );
+    }
     canvas.drawCircle(Offset(played, y), active ? 10 : 7, Paint()..color = color);
   }
 
@@ -344,5 +378,7 @@ class _BarPainter extends CustomPainter {
       old.durationMs != durationMs ||
       old.active != active ||
       old.color != color ||
+      old.markColor != markColor ||
+      !listEquals(old.marks, marks) ||
       old.gaps.length != gaps.length;
 }
