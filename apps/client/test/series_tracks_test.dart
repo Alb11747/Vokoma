@@ -8,7 +8,7 @@ import 'package:vokoma/features/downloads/downloads.dart';
 import 'package:vokoma/features/player/player_controller.dart';
 import 'package:vokoma/features/player/tracks.dart';
 import 'package:vokoma/sync/watch_state.dart';
-import 'package:vokoma/sync/watch_store.dart';
+import 'package:vokoma/sync/native_watch_store.dart';
 
 import 'fake_engine.dart';
 import 'fake_server.dart';
@@ -46,7 +46,7 @@ void main() {
   late WatchStore store;
   late Directory directory;
   void open() {
-    store = WatchStore.open(directory, server: Uri.https('media.example'), username: null)..now = () => 100;
+    store = NativeWatchStore.open(directory, server: Uri.https('media.example'), username: null)..now = () => 100;
   }
 
   setUp(() {
@@ -55,7 +55,7 @@ void main() {
     store.remember('i', file, place);
   });
   tearDown(() {
-    WatchStore.closeAll();
+    NativeWatchStore.closeAll();
     directory.deleteSync(recursive: true);
   });
 
@@ -133,7 +133,7 @@ void main() {
     receive(page(6, language: 'en'));
     save('ja');
     receive(page(7, more: true), store.unsent().ids);
-    WatchStore.closeAll();
+    NativeWatchStore.closeAll();
     open();
     expect(store.cursor, 7);
     expect(store.hasUnsent, isTrue);
@@ -178,7 +178,7 @@ void main() {
     expect(store.database.userVersion, 2);
     expect(store.database.select('SELECT * FROM change'), isEmpty);
     store.database.execute("UPDATE meta SET value=5 WHERE key='cursor'");
-    WatchStore.closeAll();
+    NativeWatchStore.closeAll();
     open();
     expect(store.unsent().changes, isEmpty);
     expect(read(), 'ja');
@@ -281,7 +281,7 @@ void main() {
     receive(page(10));
     expect(store.cursor, 0);
     receive(page(2, more: true, items: [evidence('another', newKey)]));
-    WatchStore.closeAll();
+    NativeWatchStore.closeAll();
     open();
     expect(store.unsent().changes, isEmpty);
     expect(read(), 'ja');
@@ -308,7 +308,7 @@ void main() {
       ),
       isFalse,
     );
-    WatchStore.closeAll();
+    NativeWatchStore.closeAll();
     open();
     expect(store.hasUnsent, isFalse);
     expect(store.unsent().changes, isEmpty);
@@ -379,7 +379,7 @@ void main() {
         ],
       store.unsent().ids,
     );
-    WatchStore.closeAll();
+    NativeWatchStore.closeAll();
     open();
     expect(read(), 'ja');
     expect(store.hasUnsent, isFalse);

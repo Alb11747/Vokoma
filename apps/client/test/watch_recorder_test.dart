@@ -10,7 +10,7 @@ import 'package:vokoma/features/player/watch_recorder.dart';
 import 'package:vokoma/features/player/watch_tracker.dart';
 import 'package:vokoma/sync/sync_client.dart';
 import 'package:vokoma/sync/watch_state.dart';
-import 'package:vokoma/sync/watch_store.dart';
+import 'package:vokoma/sync/native_watch_store.dart';
 
 import 'fake_engine.dart';
 import 'fake_server.dart';
@@ -23,7 +23,7 @@ void main() {
       ..session = StoredSession(server: Uri.https('media.example'), refreshToken: 'r', deviceId: 'd');
     Api.restore(session, client: MockClient((_) async => throw http.ClientException('offline'))).then((a) => api = a!);
     async.flushMicrotasks();
-    final video = _Video(async, _CountingSync(api, WatchStore.inMemory()));
+    final video = _Video(async, _CountingSync(api, NativeWatchStore.inMemory()));
     body(async, video);
     video.recorder.dispose();
     video.controller.dispose();

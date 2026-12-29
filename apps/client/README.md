@@ -37,9 +37,15 @@ debug key; do not distribute it. Release builds use the existing CI keystore sec
 `lib/main.dart` selects `main_native.dart` on Windows and Android and `main_web.dart` in a browser. The web workflow checks the release build, storage and playback in Chrome. The build script uses local Flutter resources and verifies SQLite WASM against a pinned SHA-256 before staging it in both the build and test directories. Update that pin with the locked sqlite3 version.
 
 - Import `engine/web_engine.dart` only in browser code. Pass `WebEngine()` to `PlayerController` and mount one bounded `engine.buildView()` per engine. Use `BoxFit.cover` for crop. Subscribe to `errorStream` and `failedStream` before opening a file. Dispose the engine on exit.
-- `api/web_api.dart` is the browser transport: session, roots, folders and signing out. The HttpOnly session cookie is the only credential, so it never sends or stores one. A 401 on any request opens the sign-in page. Watch sync still needs an equivalent of `Api.sync` there.
-- `features/web/` has the library and the player. `WebWatch` is where watch storage and sync join: it gives the start position and hears about listed files, the open player and signing out. The default keeps nothing. Pass another one as `createWatch` in `main_web.dart`.
-- To reuse `WatchStore`, separate its file opening and connection cache from its SQL and use sqlite3's `CommonDatabase` for the latter. Browser SQLite needs a WASM module and persistent storage before startup. `SyncClient` currently takes the concrete native `Api` and `WatchStore`.
+- `api/web_api.dart` binds sync and logout to the first device ID returned by the session endpoint. Both requests include `X-Vokoma-Device`. The server must reject a different device with HTTP 401. The HttpOnly cookie remains the only credential. A 401 ends the tab's sync and returns to sign-in once.
+
+### Browser watch history
+
+Serve the sqlite3.dart **3.9.4** release's `sqlite3.wasm` at `/sqlite3.wasm` with type `application/wasm`. Use the matching pinned build for the client and Chrome fixtures. With the file staged at `test/sqlite3.wasm`, run `flutter test --platform chrome test/web_watch_chrome.dart`. The fixture uses generated device IDs and an HTTP test client.
+
+`SyncedWebWatch` reuses the native SQL, outbox, paged sync and watch recorder. Native setup keeps the connection cache and WAL. In a secure browser context an exclusive Web Lock protects one IndexedDB snapshot per origin and device through the final flush. Another tab or unavailable storage leaves playback available with a warning and Retry history. Storage startup waits up to five seconds. Opening a video waits up to two seconds for initial sync, then uses the local item position.
+
+Writes flush serially and hiding the page requests another save and flush. Sudden tab closure, storage eviction or quota exhaustion can lose changes. Sign-out waits up to three seconds for history before requesting logout. Unsent edits remain in that device's database after expiration. A new device ID gets its own database and cannot replay those edits. The browser does not download media for offline use.
 
 ### Signing in
 

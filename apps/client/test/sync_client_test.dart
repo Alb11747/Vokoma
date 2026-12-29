@@ -8,7 +8,7 @@ import 'package:vokoma/api/api.dart';
 import 'package:vokoma/api/token_store.dart';
 import 'package:vokoma/sync/sync_client.dart';
 import 'package:vokoma/sync/watch_state.dart';
-import 'package:vokoma/sync/watch_store.dart';
+import 'package:vokoma/sync/native_watch_store.dart';
 
 import 'fake_server.dart';
 
@@ -34,7 +34,7 @@ void main() {
       platform: 'test',
       store: MemoryTokenStore(),
     );
-    final client = SyncClient(api, WatchStore.inMemory());
+    final client = SyncClient(api, NativeWatchStore.inMemory());
     clients.add(client);
     return client;
   }
@@ -189,7 +189,7 @@ void main() {
         ).then((a) => api = a!),
       );
       async.flushMicrotasks();
-      final client = SyncClient(api, WatchStore.inMemory());
+      final client = SyncClient(api, NativeWatchStore.inMemory());
       unawaited(client.sync());
       async.elapse(const Duration(minutes: 10));
       expect(calls, 1, reason: 'nothing to send');

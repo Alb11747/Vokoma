@@ -11,7 +11,7 @@ import 'engine/mpv_engine.dart';
 import 'features/browser/browser_screen.dart';
 import 'features/login/login_screen.dart';
 import 'sync/sync_client.dart';
-import 'sync/watch_store.dart';
+import 'sync/native_watch_store.dart';
 import 'updates/update_service.dart';
 
 Future<void> main() async {
@@ -39,7 +39,7 @@ Future<void> main() async {
       store: store,
       initialApi: api,
       initialError: restoreError,
-      openWatchStore: (api) => WatchStore.open(folder, server: api.server, username: api.username),
+      openWatchStore: (api) => NativeWatchStore.open(folder, server: api.server, username: api.username),
       updatesChecked: UpdateService.instance.startupChecked,
     ),
   );
@@ -97,7 +97,7 @@ class _VokomaAppState extends State<VokomaApp> with WidgetsBindingObserver {
     } catch (error) {
       // Watching must stay possible. The server still gets everything while
       // there is a connection.
-      store = WatchStore.inMemory();
+      store = NativeWatchStore.inMemory();
       WidgetsBinding.instance.addPostFrameCallback((_) {
         final context = _navigator.currentContext;
         if (context == null || !context.mounted) return;

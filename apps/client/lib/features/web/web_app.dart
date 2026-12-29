@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 
 import '../../api/web_api.dart';
@@ -15,7 +17,7 @@ class WebApp extends StatefulWidget {
     required this.api,
     required this.page,
     required this.createEngine,
-    this.createWatch = _noWatch,
+    required this.createWatch,
   });
 
   final WebApi api;
@@ -23,27 +25,69 @@ class WebApp extends StatefulWidget {
   final BrowserEngine Function() createEngine;
 
   /// Called once the session is known, with the device id from the server.
-  final WebWatch Function(String deviceId) createWatch;
-
-  static WebWatch _noWatch(String deviceId) => const WebWatch();
+  final FutureOr<WebWatch> Function(String deviceId) createWatch;
 
   @override
   State<WebApp> createState() => _WebAppState();
 }
 
-class _WebAppState extends State<WebApp> {
+class _WebAppState extends State<WebApp> with WidgetsBindingObserver {
+  WebWatch? _current;
+  bool _ended = false;
   late Future<WebWatch> _watch;
 
   @override
   void initState() {
     super.initState();
-    widget.api.onSignedOut = widget.page.openSignIn;
+    WidgetsBinding.instance.addObserver(this);
+    widget.api.onSignedOut = () => unawaited(_signedOut());
     _start();
   }
 
   void _start() {
     // The builder below shows an error. It can come before that listens.
-    _watch = widget.api.session().then(widget.createWatch)..ignore();
+    _watch = _initialize()..ignore();
+  }
+
+  Future<WebWatch> _initialize() async {
+    final previous = _current;
+    _current = null;
+    if (previous != null) await previous.close();
+    final id = await widget.api.session();
+    if (!mounted || _ended) throw const SessionExpiredException();
+    final watch = await widget.createWatch(id);
+    if (!mounted || _ended) {
+      await watch.close();
+      throw const SessionExpiredException();
+    }
+    _current = watch;
+    watch.active(WidgetsBinding.instance.lifecycleState != AppLifecycleState.hidden);
+    return watch;
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.hidden) _current?.active(false);
+    if (state == AppLifecycleState.resumed) _current?.active(true);
+  }
+
+  Future<void> _signedOut() async {
+    _ended = true;
+    try {
+      await _current?.close().timeout(const Duration(seconds: 2));
+    } catch (error) {
+      debugPrint('Could not finish saving watch history: ${error.runtimeType}');
+    } finally {
+      if (mounted) widget.page.openSignIn();
+    }
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    widget.api.onSignedOut = null;
+    unawaited(_current?.close());
+    super.dispose();
   }
 
   @override
@@ -61,6 +105,7 @@ class _WebAppState extends State<WebApp> {
               api: widget.api,
               page: widget.page,
               watch: watch,
+              retryWatch: () => setState(_start),
               createEngine: widget.createEngine,
             );
           }
