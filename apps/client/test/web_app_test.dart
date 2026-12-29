@@ -7,6 +7,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:vokoma/api/web_api.dart';
+import 'package:vokoma/engine/browser_engine.dart';
 import 'package:vokoma/engine/player_engine.dart';
 import 'package:vokoma/features/player/player_controller.dart';
 import 'package:vokoma/features/web/web_app.dart';
@@ -33,8 +34,10 @@ class FakePage implements WebPage {
 }
 
 /// Like `WebEngine`, it has nothing open any more after a failure.
-class FailingEngine extends FakeEngine {
+class FailingEngine extends FakeEngine implements BrowserEngine {
   bool failed = false;
+  @override
+  PlaybackFailure? failure;
 
   @override
   EngineState get state => failed ? EngineState.idle : super.state;
@@ -138,6 +141,7 @@ void main() {
         createEngine: () {
           final engine = watch.engine = FailingEngine()..duration = const Duration(minutes: 2);
           engine.failed = engineFails;
+          if (engineFails) engine.failure = PlaybackFailure.format;
           engines.add(engine);
           return engine;
         },
@@ -165,7 +169,7 @@ void main() {
     }, 401);
     final client = MockClient((request) async => answers['${request.method} ${request.url.path}']!());
     await tester.pumpWidget(
-      WebApp(api: WebApi(Uri.parse('https://example.invalid/'), client), page: page, createEngine: FakeEngine.new),
+      WebApp(api: WebApi(Uri.parse('https://example.invalid/'), client), page: page, createEngine: FailingEngine.new),
     );
     // Not pumpAndSettle: the progress indicator turns until the page changes.
     await tester.pump();
@@ -258,6 +262,7 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text("This browser can't play this video"), findsNothing);
 
+    engine.failure = PlaybackFailure.format;
     engine.errors.add('No supported source');
     await tester.pump();
     engine.failures.add(engine.uri!);
@@ -297,14 +302,36 @@ void main() {
     expect(watch.calls.where((c) => c.startsWith('opened')), isEmpty);
   });
 
+  for (final (reason, title) in [
+    (PlaybackFailure.timeout, 'The video took too long to load'),
+    (PlaybackFailure.transfer, 'Loading was interrupted'),
+    (null, 'Loading was interrupted'),
+  ]) {
+    testWidgets('a file that the server has is not called unsupported after ${reason?.name}', (tester) async {
+      final engine = await openVideo(tester);
+      engine
+        ..failure = reason
+        ..failures.add(engine.uri!);
+      await tester.pumpAndSettle();
+      expect(requests.last.method, 'HEAD');
+      expect(find.text(title), findsOneWidget);
+      expect(find.text('Get the Vokoma app'), findsNothing);
+
+      await tester.tap(find.text('Try again'));
+      await tester.pumpAndSettle();
+      expect(engine.calls, ['open null 42', 'open null 42']);
+    });
+  }
+
   testWidgets('goes on from the same place after playback stopped', (tester) async {
     final engine = await openVideo(tester);
     engine
       ..position = const Duration(seconds: 70)
       ..positions.add(const Duration(seconds: 70))
+      ..failure = PlaybackFailure.transfer
       ..stop();
     await tester.pumpAndSettle();
-    expect(find.text('Playback stopped'), findsOneWidget);
+    expect(find.text('Loading was interrupted'), findsOneWidget);
     expect(find.text('Get the Vokoma app'), findsNothing);
 
     engine.failed = false;
@@ -329,7 +356,7 @@ void main() {
     await start(tester);
     await tester.tap(find.byTooltip('Sign out'));
     await tester.pumpAndSettle();
-    expect(find.textContaining('This browser is still signed in.'), findsOneWidget);
+    expect(find.text('Couldn’t confirm sign-out. Try again.'), findsOneWidget);
     expect(page.calls, isEmpty);
 
     answers['POST /api/auth/logout'] = working;

@@ -45,12 +45,16 @@
         cursor: pointer;
       }
       :focus-visible { outline: 2px solid #81d5ca; outline-offset: 2px; }
-      p { color: #bec9c6; font-size: 14px; }
+      /* The server redirects to #invalid or #limited. */
+      .message { display: none; margin: 0 0 16px; color: #ffb4ab; }
+      .message:target { display: block; }
     </style>
   </head>
   <body>
     <main>
       <h1>Vokoma</h1>
+      <p class="message" id="invalid" role="alert">That user name or password didn’t work. Try again.</p>
+      <p class="message" id="limited" role="alert">Too many attempts. Wait a minute, then try again.</p>
       <!-- No script on this page. The browser sends the form itself, so password
            managers work and the app never sees the password. The server takes
            exactly these two fields, and needs the Origin header: never set a
@@ -64,7 +68,6 @@
         </label>
         <button type="submit">Sign in</button>
       </form>
-      <p>If an error appears after signing in, go back and try again. After several wrong attempts, wait a minute first.</p>
     </main>
   </body>
 </html>

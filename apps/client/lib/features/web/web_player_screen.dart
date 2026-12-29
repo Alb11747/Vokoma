@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../../api/web_api.dart';
+import '../../engine/browser_engine.dart';
 import '../../engine/player_engine.dart';
 import '../../format.dart';
 import '../../platform/web_page.dart';
@@ -13,7 +14,7 @@ import '../player/player_controller.dart';
 import 'web_watch.dart';
 
 /// Why there is no picture.
-enum _Failure { checking, unsupported, unavailable, connection, stopped }
+enum _Failure { checking, unsupported, unavailable, connection, timeout, interrupted }
 
 /// Plays a file as it is on the server, with the controls on top of the video.
 /// It opens paused, because a browser refuses to start sound without a click
@@ -35,7 +36,7 @@ class WebPlayerScreen extends StatefulWidget {
   final WebApi api;
   final WebPage page;
   final WebWatch watch;
-  final PlayerEngine Function() createEngine;
+  final BrowserEngine Function() createEngine;
   final FileEntry file;
   final MediaPlace place;
 
@@ -52,7 +53,7 @@ class WebPlayerScreen extends StatefulWidget {
 }
 
 class _WebPlayerScreenState extends State<WebPlayerScreen> {
-  late final PlayerEngine _engine = widget.createEngine();
+  late final BrowserEngine _engine = widget.createEngine();
   late final PlayerController _controller = PlayerController(_engine);
 
   // One widget for as long as the player is open. Another one could recreate
@@ -89,7 +90,7 @@ class _WebPlayerScreenState extends State<WebPlayerScreen> {
       }),
       _engine.stateStream.listen((_) {
         // A failure after opening comes only as an error and this state.
-        if (_opened && _engine.state == EngineState.idle) unawaited(_failed(_attempt, stopped: true));
+        if (_opened && _engine.state == EngineState.idle) unawaited(_failed(_attempt));
         _update();
       }),
       for (final changes in [_engine.durationStream, _engine.mutedStream, _engine.speedStream])
@@ -144,10 +145,10 @@ class _WebPlayerScreenState extends State<WebPlayerScreen> {
     setState(() => _opened = true);
   }
 
-  /// [stopped] is for a video that did open before.
-  Future<void> _failed(int attempt, {bool stopped = false}) async {
+  Future<void> _failed(int attempt) async {
     if (attempt != _attempt || _failure != null) return;
     ScaffoldMessenger.of(context).clearSnackBars();
+    final reason = _engine.failure;
     setState(() {
       _opened = false;
       _failure = _Failure.checking;
@@ -157,9 +158,13 @@ class _WebPlayerScreenState extends State<WebPlayerScreen> {
       final available = await widget.api.contentAvailable(widget.file.fileId).timeout(WebPlayerScreen.checkTimeout);
       failure = !available
           ? _Failure.unavailable
-          : stopped
-          ? _Failure.stopped
-          : _Failure.unsupported;
+          : switch (reason) {
+              // Only the browser can say this. That the server has the file
+              // does not show what was wrong.
+              PlaybackFailure.format => _Failure.unsupported,
+              PlaybackFailure.timeout => _Failure.timeout,
+              PlaybackFailure.transfer || null => _Failure.interrupted,
+            };
     } on SessionExpiredException {
       return; // The sign-in page is already on its way.
     } catch (error) {
@@ -421,7 +426,11 @@ class _FailurePanel extends StatelessWidget {
         'This video is not available',
         'It is no longer on the server, or its disk is not available right now.',
       ),
-      _Failure.stopped => ('Playback stopped', 'The video could not go on. Try again from the same place.'),
+      _Failure.timeout => (
+        'The video took too long to load',
+        'The connection or the server may be slow. Try again, and press Play while it loads.',
+      ),
+      _Failure.interrupted => ('Loading was interrupted', 'The video did not arrive completely. Try again.'),
       _Failure.connection => ('No connection to the server', 'Check the connection, then try again.'),
     };
     return Material(

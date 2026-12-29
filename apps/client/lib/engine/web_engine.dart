@@ -5,11 +5,12 @@ import 'package:flutter/rendering.dart' show PlatformViewHitTestBehavior;
 import 'package:flutter/widgets.dart';
 import 'package:web/web.dart' as web;
 
+import 'browser_engine.dart';
 import 'player_engine.dart';
 
 /// Browser playback of the original response. The server must accept the
 /// same-origin session cookie on every range request. No script reads it.
-class WebEngine implements PlayerEngine {
+class WebEngine implements BrowserEngine {
   final _surface = ValueNotifier<web.HTMLVideoElement?>(null);
   final _events = StreamController<_Snapshot>.broadcast();
   final _errors = StreamController<({int generation, Uri? failed, String message})>.broadcast();
@@ -18,6 +19,10 @@ class WebEngine implements PlayerEngine {
   bool _disposed = false;
   double _speed = 1;
   bool _muted = false;
+
+  @override
+  PlaybackFailure? get failure => _failure;
+  PlaybackFailure? _failure;
 
   @override
   Future<void> open(
@@ -41,6 +46,7 @@ class WebEngine implements PlayerEngine {
     }
 
     _generation++;
+    _failure = null;
     _source?.close();
     final source = _source = _Source(uri, start);
     final video = source.video
@@ -54,7 +60,11 @@ class WebEngine implements PlayerEngine {
     source.listen((event) => _onEvent(source, event.type));
     _surface.value = video;
     source.timeout = Timer(const Duration(seconds: 30), () {
-      _fail(source, 'Video did not load. Check the connection and session, or try the native app.');
+      _fail(
+        source,
+        PlaybackFailure.timeout,
+        'Video did not load. Check the connection and session, or try the native app.',
+      );
     });
     video.src = url.href;
     _emit();
@@ -68,11 +78,20 @@ class WebEngine implements PlayerEngine {
     if (source != _source) return;
     final video = source.video;
     if (event == 'error') {
-      _fail(source, switch (video.error?.code) {
-        2 => 'Video transfer failed. Check the connection and sign in again if necessary.',
-        3 => 'This browser could not decode the video. Try the native app.',
-        _ => 'Video unavailable or unsupported in this browser. Check your session or try the native app.',
-      });
+      final (failure, message) = switch (video.error?.code) {
+        3 => (PlaybackFailure.format, 'This browser could not decode the video. Try the native app.'),
+        // Browsers also use this when the first request fails. The player asks
+        // the server for the file before it blames the format.
+        4 => (
+          PlaybackFailure.format,
+          'Video unavailable or unsupported in this browser. Check your session or try the native app.',
+        ),
+        _ => (
+          PlaybackFailure.transfer,
+          'Video transfer failed. Check the connection and sign in again if necessary.',
+        ),
+      };
+      _fail(source, failure, message);
       return;
     }
     if (event == 'loadedmetadata') {
@@ -84,7 +103,7 @@ class WebEngine implements PlayerEngine {
     if (event == 'seeked' && !video.seeking) source.seeked = true;
     if (source.metadataLoaded && !video.seeking && video.readyState >= web.HTMLMediaElement.HAVE_CURRENT_DATA) {
       if (video.videoWidth == 0 || video.videoHeight == 0) {
-        _fail(source, 'No playable video track in this browser. Try the native app.');
+        _fail(source, PlaybackFailure.format, 'No playable video track in this browser. Try the native app.');
         return;
       }
       if (!source.opened.isCompleted) {
@@ -96,8 +115,9 @@ class WebEngine implements PlayerEngine {
     _emit();
   }
 
-  void _fail(_Source source, String message) {
+  void _fail(_Source source, PlaybackFailure failure, String message) {
     if (source != _source) return;
+    _failure = failure;
     final failed = source.opened.isCompleted ? null : source.uri;
     _generation++;
     _source = null;

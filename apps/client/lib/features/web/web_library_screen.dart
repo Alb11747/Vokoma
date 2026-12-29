@@ -4,7 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:http/http.dart' as http;
 
 import '../../api/web_api.dart';
-import '../../engine/player_engine.dart';
+import '../../engine/browser_engine.dart';
 import '../../format.dart';
 import '../../platform/web_page.dart';
 import '../../sync/watch_state.dart';
@@ -26,7 +26,7 @@ class WebLibraryScreen extends StatefulWidget {
   final WebApi api;
   final WebPage page;
   final WebWatch watch;
-  final PlayerEngine Function() createEngine;
+  final BrowserEngine Function() createEngine;
 
   @override
   State<WebLibraryScreen> createState() => _WebLibraryScreenState();
@@ -104,11 +104,13 @@ class _WebLibraryScreenState extends State<WebLibraryScreen> {
     } on SessionExpiredException {
       // The sign-in page is already on its way.
     } catch (error) {
+      // The server can have ended the session even if its answer was lost.
+      debugPrint('Could not sign out: ${error.runtimeType}');
       if (!mounted) return;
       setState(() => _signingOut = false);
       ScaffoldMessenger.of(
         context,
-      ).showSnackBar(SnackBar(content: Text('This browser is still signed in. ${WebErrorView.describe(error)}')));
+      ).showSnackBar(const SnackBar(content: Text('Couldn’t confirm sign-out. Try again.')));
     }
   }
 

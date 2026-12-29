@@ -4,6 +4,7 @@ import 'dart:ui_web' as ui_web;
 import 'package:fake_async/fake_async.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:vokoma/engine/browser_engine.dart';
 import 'package:vokoma/engine/player_engine.dart';
 import 'package:vokoma/engine/web_engine.dart';
 import 'package:web/web.dart' as web;
@@ -12,7 +13,7 @@ void main() {
   // Flutter's Chrome runner serves files in test/ at the origin root.
   final fixture = Uri.base.resolve('/engine_fixture.webm');
   final invalid = Uri.base.resolve('/engine_invalid.webm');
-  late PlayerEngine engine;
+  late BrowserEngine engine;
 
   setUp(() => engine = WebEngine());
   tearDown(() => engine.dispose());
@@ -112,11 +113,25 @@ void main() {
     await engine.open(invalid, play: false);
     await Future<void>.delayed(Duration.zero);
     expect(failures, [invalid]);
+    expect(engine.failure, PlaybackFailure.format);
     expect(errors.single, contains('native app'));
     expect(engine.state, EngineState.idle);
     await engine.open(fixture, play: false);
     expect(engine.state, EngineState.paused);
+    expect(engine.failure, isNull);
     expect(failures, [invalid]);
+  });
+
+  test('a video that does not load in time is not called unsupported', () async {
+    // The deadline passes before Chrome can deliver any media event.
+    FakeAsync().run((clock) {
+      unawaited(engine.open(fixture, play: false));
+      clock.elapse(const Duration(seconds: 30));
+    });
+    expect(engine.state, EngineState.idle);
+    expect(engine.failure, PlaybackFailure.timeout);
+    await engine.open(fixture, play: false);
+    expect(engine.failure, isNull);
   });
 
   test('replacement and disposal settle outstanding operations without stale failures', () async {

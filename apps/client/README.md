@@ -42,13 +42,13 @@ debug key; do not distribute it. Release builds use the existing CI keystore sec
 
 ### Signing in
 
-`web/login.html` is a plain form without any script, so password managers work and the app never sees the password. It posts `username` and `password` to `/api/auth/login`, which redirects to `/`. The proxy must serve the build and the API on one origin, at its root, without a `no-referrer` policy, which would hide the Origin header from the server. After a wrong password the browser shows the server's JSON error, and the user goes back to the form. Changing that needs a redirect from the server.
+`web/login.html` is a plain form without any script, so password managers work and the app never sees the password. It posts `username` and `password` to `/api/auth/login`, which redirects to `/`. The proxy must serve the build and the API on one origin, at its root, without a `no-referrer` policy, which would hide the Origin header from the server. After a refused sign-in the server is to redirect to `/login.html#invalid` or, after too many attempts, `/login.html#limited`. Each shows a fixed message through CSS `:target`.
 
 ### Browser playback
 
 Pass the same-origin `/api/files/{fileId}/content` URI to `open` without headers, user information, query or fragment. The server must authorize range requests with its HttpOnly cookie. The browser sends same-origin cookies even with the media element's anonymous CORS setting. The runner restricts media to the page origin. No loopback proxy is involved.
 
-`open` settles when the first frame is available, loading fails, the source changes or the engine closes. Initial failure reports the original URI and a message. A later network failure reports only a message. A blocked autoplay request leaves playback available through a Play gesture. For resume, use `play: false` and supply `start`.
+`open` settles when the first frame is available, loading fails, the source changes or the engine closes. Initial failure reports the original URI and a message. A later failure reports only a message. `failure` in `engine/browser_engine.dart` tells a format problem from a broken transfer and a timeout. A blocked autoplay request leaves playback available through a Play gesture. For resume, use `play: false` and supply `start`.
 
 Playback depends on the browser's container and codec support. There is no conversion or track picker. Chapters, audio filters and demuxer settings are unavailable. All seek modes use the browser's time seek. A step pauses and seeks by 1/30 second in either direction, so it can repeat or skip a frame.
 

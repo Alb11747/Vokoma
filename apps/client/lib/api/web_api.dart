@@ -26,7 +26,7 @@ class WebApi {
   Future<String> session() async => (await _getJson(['auth', 'session']))['deviceId'] as String;
 
   /// `POST /api/auth/logout`. Only the server can delete the cookie, so after
-  /// an error the browser is still signed in.
+  /// an error the browser may still be signed in.
   Future<void> logout() async {
     final response = await _send('POST', ['auth', 'logout']);
     if (response.statusCode != 204) decodeResponse(response);

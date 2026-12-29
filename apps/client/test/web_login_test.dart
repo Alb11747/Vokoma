@@ -18,6 +18,14 @@ void main() {
     expect(page, contains('type="text" autocomplete="username"'));
   });
 
+  test('the server can show a fixed message through the fragment', () {
+    for (final id in ['invalid', 'limited']) {
+      expect(RegExp('<p class="message" id="$id" role="alert">[^<]+</p>').allMatches(page), hasLength(1));
+    }
+    expect(page, contains('.message { display: none;'));
+    expect(page, contains('.message:target { display: block; }'));
+  });
+
   test('no script can read the password, and the Origin header is sent', () {
     expect(page, contains("default-src 'none'"));
     expect(page, isNot(contains('<script')));

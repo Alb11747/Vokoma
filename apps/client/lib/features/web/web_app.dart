@@ -1,7 +1,7 @@
 import 'package:flutter/material.dart';
 
 import '../../api/web_api.dart';
-import '../../engine/player_engine.dart';
+import '../../engine/browser_engine.dart';
 import '../../platform/web_page.dart';
 import 'web_library_screen.dart';
 import 'web_watch.dart';
@@ -20,7 +20,7 @@ class WebApp extends StatefulWidget {
 
   final WebApi api;
   final WebPage page;
-  final PlayerEngine Function() createEngine;
+  final BrowserEngine Function() createEngine;
 
   /// Called once the session is known, with the device id from the server.
   final WebWatch Function(String deviceId) createWatch;
