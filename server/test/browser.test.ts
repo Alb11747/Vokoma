@@ -8,6 +8,8 @@ import argon2 from "argon2";
 import { buildApp } from "../src/app.js";
 import { configSchema } from "../src/config.js";
 import { openDatabase } from "../src/db.js";
+import { Files } from "../src/library/files.js";
+import { Copies } from "../src/media/copies.js";
 
 const origin = "https://example.invalid";
 const login = "/api/auth/login";
@@ -46,11 +48,11 @@ after(async () => {
   if (scratch) await rm(scratch, { recursive: true, force: true });
 });
 
-async function signIn() {
+async function signIn(previous?: string) {
   const response = await app.inject({
     method: "POST",
     url: login,
-    headers: { ...form, origin },
+    headers: { ...form, origin, ...(previous && { cookie: previous }) },
     payload,
   });
   assert.equal(response.statusCode, 303);
@@ -169,7 +171,99 @@ test("origin and credential checks precede renewal or mutation", async () => {
   assert.equal(replay.statusCode, 401);
 });
 
-test("range and HEAD requests renew a stable session, expiry and CLI revocation stop it", async () => {
+test("browser metadata blocks JSON login even without a cookie", async () => {
+  for (const headers of [
+    { origin },
+    { origin: "null" },
+    { origin: origin + ".invalid" },
+    { "sec-fetch-site": "same-origin" },
+    { "sec-fetch-mode": "cors" },
+  ]) {
+    const response = await app.inject({
+      method: "POST",
+      url: login,
+      headers,
+      payload: native,
+    });
+    assert.equal(response.statusCode, 403);
+    assert.equal(response.headers["set-cookie"], undefined);
+    assert.doesNotMatch(response.body, /fixture|accessToken|refreshToken/);
+  }
+});
+
+test("bad credentials and failed device creation preserve the current session", async () => {
+  const { cookie, deviceId } = await signIn();
+  const attempt = (body: string) =>
+    app.inject({
+      method: "POST",
+      url: login,
+      headers: { ...form, origin, cookie },
+      payload: body,
+    });
+  const wrong = await attempt("username=fixture&password=wrong");
+  assert.equal(wrong.statusCode, 401);
+  assert.equal(wrong.headers["set-cookie"], undefined);
+  const current = () => app.inject({ url: session, headers: { cookie } });
+  assert.deepEqual((await current()).json(), { deviceId });
+  db.exec(`CREATE TRIGGER fail_login BEFORE INSERT ON device
+           BEGIN SELECT RAISE(ABORT, 'fixture insertion failure'); END`);
+  try {
+    const failed = await attempt(payload);
+    assert.equal(failed.statusCode, 500);
+    assert.equal(failed.headers["set-cookie"], undefined);
+    assert.deepEqual((await current()).json(), { deviceId });
+  } finally {
+    db.exec("DROP TRIGGER fail_login");
+  }
+});
+
+test("re-login retires only the presented device before a delayed response renews", async (t) => {
+  const old = await signIn();
+  const other = await signIn();
+  const sweep = t.mock.method(Copies.prototype, "sweep");
+  const started = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  const list = Files.prototype.list;
+  t.mock.method(Files.prototype, "list", async function (
+    this: Files,
+    root: string,
+    folder: string,
+  ) {
+    started.resolve();
+    await resume.promise;
+    return list.call(this, root, folder);
+  });
+  db.prepare("UPDATE device SET refresh_expires=? WHERE id=?").run(
+    Date.now() + 60_000,
+    old.deviceId,
+  );
+  const pending = app.inject({
+    url: "/api/roots/media/entries",
+    headers: { cookie: old.cookie },
+  });
+  await Promise.race([
+    started.promise,
+    pending.then(() => assert.fail("Listing did not reach the barrier")),
+  ]);
+  try {
+    const replacement = await signIn(old.cookie);
+    assert.notEqual(replacement.deviceId, old.deviceId);
+    assert.notEqual(replacement.cookie, old.cookie);
+    assert.ok(sweep.mock.callCount() > 0);
+    const read = (cookie: string) =>
+      app.inject({ url: session, headers: { cookie } });
+    assert.equal((await read(old.cookie)).statusCode, 401);
+    assert.equal((await read(other.cookie)).statusCode, 200);
+    assert.equal((await read(replacement.cookie)).statusCode, 200);
+  } finally {
+    resume.resolve();
+  }
+  const delayed = await pending;
+  assert.equal(delayed.statusCode, 200);
+  assert.equal(delayed.headers["set-cookie"], undefined);
+});
+
+test("range and HEAD requests renew a stable session, expiry and CLI revocation stop it", async (t) => {
   const { cookie, deviceId, issued } = await signIn();
   const list = await app.inject({
     url: "/api/roots/media/entries",
@@ -179,6 +273,7 @@ test("range and HEAD requests renew a stable session, expiry and CLI revocation 
   const expire = db.prepare("UPDATE device SET refresh_expires=? WHERE id=?");
   expire.run(Date.now() + 60_000, deviceId);
   const start = Date.now();
+  t.mock.timers.enable({ apis: ["Date"], now: start });
   const [head, part, beyond] = await Promise.all(
     [
       { method: "HEAD", range: "bytes=0-1" },
@@ -194,15 +289,26 @@ test("range and HEAD requests renew a stable session, expiry and CLI revocation 
   assert.equal(part!.body, "234");
   assert.equal(beyond!.statusCode, 416);
   assert.equal(beyond!.headers["content-range"], "bytes */10");
-  for (const response of [head!, part!, beyond!]) {
-    assert.equal(String(response.headers["set-cookie"]), issued);
+  const burst = [head!, part!, beyond!];
+  for (const response of burst)
     assert.equal(response.headers["cache-control"], "private, no-store");
-  }
+  assert.deepEqual(
+    burst
+      .filter((response) => response.headers["set-cookie"])
+      .map((response) => String(response.headers["set-cookie"])),
+    [issued],
+  );
+  t.mock.timers.tick(1000);
+  const next = await app.inject({
+    url,
+    headers: { cookie, range: "bytes=0-1" },
+  });
+  assert.equal(next.statusCode, 206);
+  assert.equal(String(next.headers["set-cookie"]), issued);
   const row = db
     .prepare("SELECT refresh_expires FROM device WHERE id=?")
     .get(deviceId) as { refresh_expires: number };
-  assert.ok(row.refresh_expires >= start + year);
-  assert.ok(row.refresh_expires <= Date.now() + year);
+  assert.equal(row.refresh_expires, Date.now() + year);
   expire.run(Date.now(), deviceId);
   const denied = await app.inject({ url, headers: { cookie } });
   assert.equal(denied.statusCode, 401);

@@ -253,10 +253,7 @@ export async function buildApp(
   );
   app.decorateRequest("deviceId", "");
   app.decorateRequest("receivedAt", 0);
-  const secured = async (
-    request: import("fastify").FastifyRequest,
-    reply: import("fastify").FastifyReply,
-  ) => {
+  const secured = async (request: import("fastify").FastifyRequest) => {
     const token = browserToken(request);
     if (token === undefined) {
       request.deviceId = await auth.authorize(request.headers.authorization);
@@ -264,8 +261,15 @@ export async function buildApp(
     }
     checkOrigin(request, config.browserOrigin);
     request.deviceId = auth.authorizeBrowser(token);
-    reply.header("Set-Cookie", sessionCookie(token));
   };
+  app.addHook("onSend", async (request, reply, payload) => {
+    if (request.deviceId && !reply.hasHeader("Set-Cookie")) {
+      const token = browserToken(request);
+      if (token && auth.renewBrowser(request.deviceId))
+        reply.header("Set-Cookie", sessionCookie(token));
+    }
+    return payload;
+  });
   app.get(
     "/api/server",
     {
@@ -296,8 +300,19 @@ export async function buildApp(
       if (req.browserLogin) checkOrigin(req, config.browserOrigin);
       else if (token !== undefined)
         throw new HttpError(401, "unauthorized", "Multiple credentials");
-      const result = await auth.login(req.body, req.ip, req.browserLogin);
+      else if (
+        req.headers.origin !== undefined ||
+        Object.keys(req.headers).some((name) => name.startsWith("sec-fetch-"))
+      )
+        throw new HttpError(403, "forbidden", "Browser login requires a form");
+      const result = await auth.login(req.body, req.ip, req.browserLogin, token);
       if (!("cookie" in result)) return result;
+      // Replacement has committed. A cleanup error must not strand the
+      // browser without its new credential. The worker also sweeps on wake.
+      if (result.replaced)
+        await copies.sweep().catch((err) => {
+          req.log.error({ err }, "Copy cleanup after browser login failed");
+        });
       reply.header("Set-Cookie", sessionCookie(result.cookie));
       return reply.redirect("/", 303);
     },
@@ -337,11 +352,8 @@ export async function buildApp(
     { preHandler: secured, schema: { response: { 204: z.null(), ...errors } } },
     async (req, reply) => {
       auth.revoke(req.deviceId);
-      if (req.headers.authorization === undefined) {
-        // Fastify appends Set-Cookie headers. Replace the renewal on logout.
-        reply.removeHeader("Set-Cookie");
+      if (req.headers.authorization === undefined)
         reply.header("Set-Cookie", sessionCookie(""));
-      }
       // Stops a copy that only this device wanted.
       await copies.sweep();
       reply.code(204).send(null);

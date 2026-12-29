@@ -2,7 +2,7 @@ import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto";
 import argon2 from "argon2";
 import { SignJWT, jwtVerify } from "jose";
 import type { Config } from "./config.js";
-import type { Database } from "./db.js";
+import { transaction, type Database } from "./db.js";
 import { HttpError } from "./errors.js";
 import { concurrencyLimit } from "./concurrency.js";
 const hash = (token: string) =>
@@ -58,38 +58,62 @@ export class Auth {
     },
     ip: string,
     browser: boolean,
+    previous?: string,
   ) {
     await this.checkPassword(input, ip);
     const id = randomUUID();
     const token = randomBytes(32).toString("base64url");
-    this.db
-      .prepare(
-        "INSERT INTO device(id,name,platform,refresh_hash,refresh_expires) VALUES (?,?,?,?,?)",
-      )
-      .run(
+    const insert = this.db.prepare(
+      "INSERT INTO device(id,name,platform,refresh_hash,refresh_expires) VALUES (?,?,?,?,?)",
+    );
+    if (!browser) {
+      insert.run(id, input.deviceName, input.platform, hash(token), never);
+      return this.tokens(id, token);
+    }
+    // Only retire the presented device, after verifying the password. If
+    // insertion fails, rollback leaves all tabs signed into the old device.
+    const replaced = transaction(this.db, () => {
+      const retired = previous
+        ? this.db
+            .prepare(
+              "UPDATE device SET revoked=1 WHERE refresh_hash=? AND revoked=0",
+            )
+            .run(browserHash(previous)).changes
+        : 0;
+      insert.run(
         id,
         input.deviceName,
         input.platform,
-        browser ? browserHash(token) : hash(token),
-        browser ? Date.now() + browserSeconds * 1000 : never,
+        browserHash(token),
+        Date.now() + browserSeconds * 1000,
       );
-    return browser ? { cookie: token } : this.tokens(id, token);
+      return Boolean(retired);
+    });
+    return { cookie: token, replaced };
   }
   authorizeBrowser(token: string) {
-    const now = Date.now();
-    // Check and extend atomically. Concurrent tabs and media ranges all
-    // continue using the same opaque credential, in any response order.
     const row = this.db
       .prepare(
-        `UPDATE device SET refresh_expires=?
-         WHERE refresh_hash=? AND revoked=0 AND refresh_expires>? RETURNING id`,
+        `SELECT id FROM device
+         WHERE refresh_hash=? AND revoked=0 AND refresh_expires>?`,
       )
-      .get(now + browserSeconds * 1000, browserHash(token), now) as
-      | { id: string }
-      | undefined;
+      .get(browserHash(token), Date.now()) as { id: string } | undefined;
     if (!row)
       throw new HttpError(401, "invalid_token", "Invalid browser session");
     return row.id;
+  }
+  renewBrowser(id: string) {
+    // Recheck at response time: another tab may have signed out or replaced
+    // this device. Coalesce bursts of ranges at Max-Age's one-second precision.
+    const now = Date.now();
+    const expires = now + browserSeconds * 1000;
+    return this.db
+      .prepare(
+        `UPDATE device SET refresh_expires=?
+         WHERE id=? AND revoked=0 AND refresh_hash GLOB 'web:*'
+           AND refresh_expires>? AND refresh_expires<=?`,
+      )
+      .run(expires, id, now, expires - 1000).changes;
   }
   async tokens(id: string, refreshToken: string) {
     const accessToken = await new SignJWT({})
