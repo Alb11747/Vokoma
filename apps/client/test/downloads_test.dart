@@ -111,6 +111,66 @@ void main() {
     expect(queued, ['three', 'two']);
   });
 
+  testWidgets('replaced variants count by episode only in the opted-in folder', (tester) async {
+    const place = MediaPlace('root', 'folder', kind: 'anime');
+    const old = FileEntry(
+      'Sky - 02.mkv',
+      fileId: 'old',
+      itemId: 'old-item',
+      sizeBytes: 10,
+      series: SeriesInfo(title: 'Sky', key: 'show', season: 1, episode: 2),
+    );
+    final key = folderKey(place);
+    final store = WatchStore.inMemory();
+    final downloads = Downloads(Uri.https('media.example'), store);
+    addTearDown(downloads.dispose);
+    final files = [episode('one', 1), episode('two-v2', 2), episode('three', 3), episode('four', 4)];
+    final saved = {...describeFile(old, place), 'status': 'completed'};
+    downloads.state = {
+      'folders': {key: files},
+      'items': [saved],
+      'count': 2,
+      'skipped': 0,
+    };
+    final queued = <List<String>>[];
+    final messenger = tester.binding.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(SecureTokenStore.channel, (call) async {
+      final args = jsonDecode(call.arguments as String) as Json;
+      queued.add([for (final row in args['files'] as List) row['id'] as String]);
+      return jsonEncode(downloads.state);
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(SecureTokenStore.channel, null));
+
+    await downloads.prefetch(key, after: 'one');
+    expect(queued.single, ['three']);
+    downloads.state['items'] = [
+      {...saved, 'folder': 'elsewhere'},
+      {...saved, 'rootId': 'other'},
+      episode('different', 2, key: 'other')..addAll({'rootId': 'root', 'folder': 'folder'}),
+      episode('later', 2, season: 2)..addAll({'rootId': 'root', 'folder': 'folder'}),
+    ];
+    await downloads.prefetch(key, after: 'one');
+    expect(queued.last, ['two-v2', 'three']);
+
+    // Older downloads can have only a file id and a previously learned listing.
+    store.learn(place, [old], wanted: {'old'});
+    downloads.state['items'] = [
+      {'id': 'old', 'status': 'completed'},
+    ];
+    await downloads.prefetch(key, after: 'one');
+    expect(queued.last, ['three']);
+
+    downloads.state['items'] = [];
+    store.remember('old-item', old, place);
+    store.mark('old-item', watched: true);
+    await downloads.prefetch(key, after: 'one');
+    expect(queued.last, ['three', 'four']);
+    store.mark('old-item', watched: false);
+    await downloads.prefetch(key, after: 'one');
+    expect(queued.last, ['two-v2', 'three']);
+    expect(queued, hasLength(5));
+  });
+
   test('completed exact downloads win, then completed item copies, then the exact queue row', () {
     final exact = <String, dynamic>{'status': 'completed'};
     final item = <String, dynamic>{'status': 'completed'};
