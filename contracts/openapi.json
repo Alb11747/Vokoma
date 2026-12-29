@@ -1223,6 +1223,43 @@
                               "durationMs": {
                                 "type": "number"
                               },
+                              "series": {
+                                "type": "object",
+                                "properties": {
+                                  "key": {
+                                    "type": "string",
+                                    "description": "Opaque grouping key scoped to the library root and release path."
+                                  },
+                                  "title": {
+                                    "type": "string"
+                                  },
+                                  "season": {
+                                    "type": "integer",
+                                    "minimum": 0,
+                                    "maximum": 9007199254740991
+                                  },
+                                  "episode": {
+                                    "type": "number",
+                                    "minimum": 0
+                                  },
+                                  "special": {
+                                    "type": "string",
+                                    "enum": [
+                                      "ova",
+                                      "ona",
+                                      "special",
+                                      "extra",
+                                      "opening",
+                                      "ending"
+                                    ]
+                                  }
+                                },
+                                "required": [
+                                  "key",
+                                  "title"
+                                ],
+                                "additionalProperties": false
+                              },
                               "smallerCopyBytes": {
                                 "description": "Estimated size of a smaller copy, if the server can make one. The server may not have read the file yet; its metadata is certain.",
                                 "type": "number"

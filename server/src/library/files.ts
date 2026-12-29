@@ -9,7 +9,8 @@ import { transaction, type Database } from "../db.js";
 import { concurrencyLimit } from "../concurrency.js";
 import { HttpError } from "../errors.js";
 import { isMedia, type Items } from "./items.js";
-import type { Metadata } from "../schemas.js";
+import { parseSeries } from "./series.js";
+import type { Metadata, Series } from "../schemas.js";
 import { smallerCopyBytes } from "../media/copies.js";
 const collator = new Intl.Collator("en", {
   numeric: true,
@@ -36,6 +37,7 @@ type Entry =
       sizeBytes: number;
       durationMs?: number;
       smallerCopyBytes?: number;
+      series?: Series;
     };
 export class Files {
   private find;
@@ -211,7 +213,9 @@ export class Files {
           this.offersCopies && likely
             ? smallerCopyBytes(kind, file.size, cached)
             : null;
+        const series = parseSeries(rootId, kind, file.path);
         entries.push({
+          ...(series && { series }),
           name: file.name,
           type: "file",
           fileId: id,

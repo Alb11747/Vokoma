@@ -106,6 +106,20 @@ export const previewsSchema = z.object({
     ),
 });
 export type PreviewsStatus = z.infer<typeof previewsSchema>;
+const seriesSchema = z.object({
+  key: z
+    .string()
+    .describe(
+      "Opaque grouping key scoped to the library root and release path.",
+    ),
+  title: z.string(),
+  season: z.number().int().nonnegative().optional(),
+  episode: z.number().nonnegative().optional(),
+  special: z
+    .enum(["ova", "ona", "special", "extra", "opening", "ending"])
+    .optional(),
+});
+export type Series = z.infer<typeof seriesSchema>;
 export const listingSchema = z.object({
   path: z.string(),
   entries: z.array(
@@ -118,6 +132,7 @@ export const listingSchema = z.object({
         itemId: z.string(),
         sizeBytes: z.number(),
         durationMs: z.number().optional(),
+        series: seriesSchema.optional(),
         smallerCopyBytes: z
           .number()
           .optional()
