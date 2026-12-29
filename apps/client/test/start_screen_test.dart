@@ -198,6 +198,41 @@ void main() {
     await leave(tester);
   });
 
+  for (final seek in [false, true]) {
+    testWidgets('reconsiders the newest remote pause after slow startup, local seek: $seek', (tester) async {
+      downloads = [download('i1')];
+      answers['/api/sync'] = () => answer([fromServer('i1')]);
+      PlayerScreen.createEngine = () {
+        final engine = FakeEngine()..opens = false;
+        engines.add(engine);
+        return engine;
+      };
+      await start(tester);
+      final engine = engines.single;
+      final at = store.item('i1')!.position!.at;
+      for (final minutes in [11, 12]) {
+        final response = answer([fromServer('i1')]);
+        response['items'].single['position'] = {'at': at + minutes, 'positionMs': minutes * 60000, 'deviceId': 'other'};
+        answers['/api/sync'] = () => response;
+        await running!.sync();
+      }
+      await tester.pump();
+      expect(find.textContaining('Continue at '), findsNothing);
+      if (seek) {
+        (tester.state(player) as PlayerHostEvents).onSeekRequested(forward: true);
+        engine.finishSeek();
+        await tester.pump();
+      }
+      engine.tracks = [const MediaTrack(id: '1', kind: TrackKind.video)];
+      engine.tracksOpened.add(engine.tracks);
+      await tester.pumpAndSettle();
+      expect(find.text('Continue at 12:00'), seek ? findsNothing : findsOneWidget);
+      expect(engine.playing, isFalse);
+      expect(engine.calls.where((c) => c.startsWith('settle')), hasLength(seek ? 1 : 0));
+      await leave(tester);
+    });
+  }
+
   testWidgets('only a new remote pause offers a jump, and the jump stays paused', (tester) async {
     downloads = [download('i1')];
     answers['/api/sync'] = () => answer([fromServer('i1')]);
