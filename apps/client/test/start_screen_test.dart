@@ -41,6 +41,7 @@ void main() {
   /// The server's answers by path; a missing one is a lost connection.
   final answers = <String, FutureOr<Object?> Function()>{};
   final requested = <String>[];
+  final probes = <http.Request>[];
 
   setUp(() {
     SharedPreferences.setMockInitialValues({});
@@ -50,6 +51,7 @@ void main() {
     reportsStart = true;
     answers.clear();
     requested.clear();
+    probes.clear();
     engines.clear();
     store = WatchStore.inMemory();
     PlayerScreen.createEngine = () {
@@ -86,9 +88,11 @@ void main() {
           );
         }
         requested.add(path);
+        if (path.endsWith('/content')) probes.add(request);
         final answer = answers[path];
         if (answer == null) throw http.ClientException('offline');
         final body = await answer();
+        if (body is http.Response) return body;
         return body == null ? http.Response('', 404) : http.Response(jsonEncode(body), 200);
       }),
     );
@@ -176,6 +180,43 @@ void main() {
     await leave(tester);
   });
 
+  testWidgets('Continue reads a sync that lands after navigation but before the player builds', (tester) async {
+    downloads = [download('i1')];
+    watched('i1');
+    await start(tester, open: false);
+    await tester.tap(find.text('Episode i1'));
+    await tester.idle();
+    expect(tester.state<NavigatorState>(find.byType(Navigator)).canPop(), isTrue);
+    expect(engines, isEmpty);
+
+    answers['/api/sync'] = () => answer([fromServer('i1')]);
+    await running!.sync();
+    await tester.pumpAndSettle();
+    expect(engines.single.calls.first, 'open Episode i1.mkv 600');
+    await leave(tester);
+  });
+
+  for (final open in [true, false]) {
+    testWidgets('offline ${open ? 'startup' : 'Continue'} uses the saved recording while its archive queues', (
+      tester,
+    ) async {
+      watched('i1');
+      downloads = [
+        {...download('i1'), 'id': 'original', 'name': 'Episode i1.ts', 'path': '/videos/Episode i1.ts'},
+        {...download('i1'), 'status': 'queued', 'bytes': 0}..remove('path'),
+      ];
+      await start(tester, unmetered: null, open: open);
+      if (!open) {
+        await tester.tap(find.text('Episode i1'));
+        await tester.pumpAndSettle();
+      }
+      expect(engines.single.uri, Uri.file('/videos/Episode i1.ts'));
+      expect(engines.single.calls.first, 'open Episode i1.ts 300');
+      expect(engines.single.playing, !open);
+      await leave(tester);
+    });
+  }
+
   testWidgets('the app opens the last video paused, at the place from the other device', (tester) async {
     watched('i1');
     answers['/api/sync'] = () => answer([fromServer('i2')]);
@@ -193,6 +234,41 @@ void main() {
     expect(find.text('Continue'), findsOneWidget);
     await leave(tester);
   });
+
+  for (final seek in [false, true]) {
+    testWidgets('reconsiders the newest remote pause after slow startup, local seek: $seek', (tester) async {
+      downloads = [download('i1')];
+      answers['/api/sync'] = () => answer([fromServer('i1')]);
+      PlayerScreen.createEngine = () {
+        final engine = FakeEngine()..opens = false;
+        engines.add(engine);
+        return engine;
+      };
+      await start(tester);
+      final engine = engines.single;
+      final at = store.item('i1')!.position!.at;
+      for (final minutes in [11, 12]) {
+        final response = answer([fromServer('i1')]);
+        response['items'].single['position'] = {'at': at + minutes, 'positionMs': minutes * 60000, 'deviceId': 'other'};
+        answers['/api/sync'] = () => response;
+        await running!.sync();
+      }
+      await tester.pump();
+      expect(find.textContaining('Continue at '), findsNothing);
+      if (seek) {
+        (tester.state(player) as PlayerHostEvents).onSeekRequested(forward: true);
+        engine.finishSeek();
+        await tester.pump();
+      }
+      engine.tracks = [const MediaTrack(id: '1', kind: TrackKind.video)];
+      engine.tracksOpened.add(engine.tracks);
+      await tester.pumpAndSettle();
+      expect(find.text('Continue at 12:00'), seek ? findsNothing : findsOneWidget);
+      expect(engine.playing, isFalse);
+      expect(engine.calls.where((c) => c.startsWith('settle')), hasLength(seek ? 1 : 0));
+      await leave(tester);
+    });
+  }
 
   testWidgets('only a new remote pause offers a jump, and the jump stays paused', (tester) async {
     downloads = [download('i1')];
@@ -718,7 +794,7 @@ void main() {
     });
 
     testWidgets('says that a file cannot be played, and does not try by itself', (tester) async {
-      answers['/api/files/f-i1'] = () => <String, Object?>{};
+      answers['/api/files/f-i1/content'] = () => http.Response('', 200);
       PlayerScreen.createEngine = () {
         final engine = FakeEngine()..opens = false;
         engines.add(engine);
@@ -769,8 +845,40 @@ void main() {
       await io(tester);
     });
 
+    for (final playing in [true, false]) {
+      testWidgets('waits for content after a far seek, playing: $playing', (tester) async {
+        answers['/api/files/f-i1'] = () => <String, Object?>{};
+        var status = 503;
+        answers['/api/files/f-i1/content'] = () => http.Response('', status);
+        final engine = await stream(tester);
+        if (!playing) await engine.pause();
+        for (var i = 0; i < 12; i++) {
+          phone(tester).onSeekRequested(forward: true);
+        }
+        engine.failures.add(engine.uri!);
+        await tester.pump();
+        await tester.pump(const Duration(seconds: 5));
+        expect(opened(), 1);
+        expect(probes.length, greaterThanOrEqualTo(2));
+        for (final request in probes) {
+          expect(request.method, 'HEAD');
+          expect(request.url, Uri.https('media.example', '/api/files/f-i1/content'));
+          expect(request.headers['Authorization'], 'Bearer a');
+        }
+        status = 200;
+        await tester.pump(const Duration(seconds: 5));
+        await io(tester);
+        expect(opened(), 2);
+        expect(engine.calls.lastWhere((c) => c.startsWith('open')), 'open Episode i1.mkv 420');
+        expect(engine.playing, playing);
+        engine.finishSeek();
+        await leave(tester);
+        await io(tester);
+      });
+    }
+
     testWidgets('and silent, is opened again once and not in a loop', (tester) async {
-      answers['/api/files/f-i1'] = () => <String, Object?>{};
+      answers['/api/files/f-i1/content'] = () => http.Response('', 200);
       await stream(tester);
       await tester.pump(const Duration(seconds: 1));
       for (var i = 0; i < 15; i++) {

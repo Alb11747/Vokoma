@@ -375,6 +375,26 @@ class DownloadsTest {
         }
     }
 
+    @Test fun unavailableRecordingWaitsForTheNextRun() {
+        val queue = DownloadQueue(JSONObject(), temp.root, { null }, { true }) {}
+        val files = JSONArray()
+        for (id in listOf("a", "b")) files.put(JSONObject().put("id", id).put("name", "$id.ts").put("size", 6))
+        queue.command(JSONObject().put("action", "enqueue").put("files", files))
+        val first = queue.claim()!!
+        val part = File("${queue.file(first)}.part")
+        part.writeText("abc")
+        queue.release(first)
+        val deferred = setOf(first)
+        val second = queue.claim(deferred)!!
+        assertEquals("b", second.getString("id"))
+        queue.file(second).writeText("abcdef")
+        queue.finish(second)
+        assertNull(queue.claim(deferred))
+        assertSame(first, queue.next())
+        assertSame(first, queue.claim())
+        assertEquals("abc", part.readText())
+    }
+
     @Test fun transientHttpFailuresKeepPartials() {
         val server = MockWebServer()
         server.start(InetAddress.getByName("127.0.0.1"), 0)
@@ -384,10 +404,13 @@ class DownloadsTest {
             partial.writeText("abc")
             fun run() = Transfer(server.url("/file").toUrl(), 6, dest,
                 { it.openConnection() as HttpURLConnection }, { "test" }, { it() }, {}).run()
-            for (status in listOf(503, 429, 401)) {
+            server.enqueue(MockResponse().setResponseCode(503))
+            assertThrows(ContentUnavailable::class.java) { run() }
+            assertEquals("abc", partial.readText())
+            for (status in listOf(502, 429, 401)) {
                 server.enqueue(MockResponse().setResponseCode(status))
                 if (status == 401) server.enqueue(MockResponse().setResponseCode(status))
-                assertThrows(java.io.IOException::class.java) { run() }
+                assertFalse(assertThrows(java.io.IOException::class.java) { run() } is ContentUnavailable)
                 assertEquals("abc", partial.readText())
                 assertFalse(dest.exists())
             }

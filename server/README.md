@@ -83,6 +83,16 @@ and at most three probes run at once. Probe failures return a sanitized 422; API
 responses never reveal paths. Unexpected failures return 500 `internal_error` and
 are logged in full in the server log.
 
+### Verified overflow for stream roots
+
+A stream root can set `overflow` to an object with two absolute paths, `mountPath` (a separate read-only tree) and `inventoryFile` (a local file outside the library). Keep the data directory separate from both. Mount the directory containing the inventory so atomic replacements become visible. Only the verifier should have write access. Publish the inventory before moving a verified recording off local storage.
+
+The verifier atomically replaces a UTF-8 JSON document with `version` equal to 1 and a `recordings` array. Each recording has nonempty provenance strings `original_path` and `drive_path`, a slash-separated `relative_path` identical under both roots, a positive integer `size_bytes`, a 64-digit hexadecimal `sha256` and the original nanosecond modification time `mtime_ns` as a decimal string. Only `relative_path` locates a file. Duplicate paths, hidden or traversal components, backslashes, unsupported extensions, conflicting ancestors or invalid fields invalidate the whole inventory. The verifier checks the digest before publication. The server checks the exact opened descriptor path, regular file type and size on access. It trusts the verifier and read-only storage for same-size content integrity.
+
+Listing and sync read the inventory without visiting the mount. Local files take precedence. An unreadable inventory preserves known rows while local changes still publish. A missing or wrong-sized mounted recording returns 503 on the usual authenticated content endpoint. Retries pick up recovery automatically. HTTP validators describe the physical file so a resume can restart after a move.
+
+The logical path preserves IDs, progress and chat. The original size and timestamp identify cached metadata, previews, copies and chat even when the mount rounds timestamps. No new preview, loudness or smaller-copy pass runs against overflow. A request for uncached metadata or chat may still probe the file. For transport streams, preparing chat without a matching clock samples ID3 windows across the recording, which can cost many remote seeks.
+
 Build from the repository root with
 `docker build -f server/Dockerfile -t vokoma:local .`.
 The runtime image includes Jellyfin's ffmpeg and ffprobe with Intel's driver, pinned
@@ -101,7 +111,7 @@ player or nginx deployment are included.
 
 ## Sync
 
-`POST /api/sync` stores where the user stopped, what was watched and which tracks were chosen, and returns everything that changed on any device. The exact shapes are in `contracts/openapi.json`.
+`POST /api/sync` stores bookmarks, resume positions, watch history and track choices, and returns everything that changed on any device. The exact shapes are in `contracts/openapi.json`.
 
 The request has `since` (the `cursor` of the last answer, 0 at first), `deviceTime` (the device's clock when sending) and up to 10,000 `changes` in at most 1 MiB. A device with more to send splits them; the order does not matter. All times are milliseconds since 1970 UTC. Each change has `at`, the time it happened on the device's clock:
 
@@ -111,6 +121,7 @@ The request has `since` (the `cursor` of the last answer, 0 at first), `deviceTi
 | `range`         | `itemId`, `kind` (`played` or `skimmed`), `startMs`, `endMs` | Added to what was watched                                  |
 | `markWatched`   | `itemId`                                                     | Watched until marked otherwise                             |
 | `markUnwatched` | `itemId`                                                     | Drops ranges and marks up to this time; the position stays |
+| `bookmark`      | All bookmark fields below                                    | The newest one wins as a whole                             |
 | `trackPref`     | `rootId`, `folder`, `choice`                                 | The newest one wins as a whole                             |
 
 - Set `deviceTime` again for every attempt. The server turns `at` into its own time by the age of the change, so the device's clock may be wrong.
@@ -118,7 +129,13 @@ The request has `since` (the `cursor` of the last answer, 0 at first), `deviceTi
 - Items in the answer are complete. The device replaces its copy and applies its unsent changes on top. `at` values in the answer are in the server's clock; `serverTime` shows the difference.
 - `more` means that another page follows: ask again with the new `cursor`. An item that changes in between comes again later. Change numbers are unique and grow, but have gaps.
 - `ignored` lists changes that were not used, with the reason. They are finished; do not send them again.
-- `file` is the file to open now, or null if none exists. The server checks the items in the answer and the 10 most recently played of each library folder on every request. Older ones are checked when their folder is opened. If a library folder is empty, its disk is probably not mounted, and its files keep their last known state.
+- `file` is the file to open now, or null if none exists. The server checks the items in the answer and the 10 most recently played of each library folder on every request. It also rotates through up to 10 distinct items with live bookmarks per request. Opening a folder checks its files immediately. If a library folder is empty, its disk is probably not mounted, and its files keep their last known state.
+
+Every page includes a `bookmarks` array, even when empty. Clients seeing this field for the first time should sync from cursor 0 to recover bookmarks skipped by earlier clients. When it is absent, keep pending bookmark edits locally. Items, track preferences and bookmarks share one cursor and may arrive on separate pages.
+
+A `bookmark` change requires `bookmarkId` (UUID), `itemId`, `positionMs` (nonnegative integer), `name` (up to 256 UTF-16 units), `subfolder` (null or 1–128 UTF-16 units), `deleted` (boolean) and `at`. Text must be well-formed and contain no NUL. The response omits `type`, normalizes the UUID to lowercase and adds the authenticated `deviceId`. The item's kind determines its top-level folder, Streams for `stream` and Anime for everything else. An existing UUID cannot move to another item. Such changes are ignored as `invalid`.
+
+The highest server-adjusted time wins, then the lexicographically greatest device ID, then the greatest JSON string of `[deleted, positionMs, name, subfolder]` in UTF-16 order. Deletions therefore win a tie on time and device. A deletion keeps the full record as a tombstone even when it arrives before creation on a known item. A missing file leaves its bookmarks intact. A live bookmark publishes the item even if it has never been played, without recording any watch history.
 
 State belongs to an item: all files in one folder whose names differ only in the video extension. An `.mkv` that replaces its `.ts` keeps the state. File lists give the `itemId` of each file. Items are kept after their files are gone.
 

@@ -28,6 +28,7 @@ class _ChatPanelState extends State<ChatPanel> {
   bool _following = true;
   bool _scrubbed = false;
   bool _failed = false;
+  int _pageRetries = 0;
   Completer<void>? _request;
   int _from = 0, _to = 0, _pendingEnd = 0;
   final _rows = <Map<String, dynamic>>[];
@@ -97,6 +98,7 @@ class _ChatPanelState extends State<ChatPanel> {
   void _seek() {
     if (!widget.active) return;
     if (widget.controller.scrubbing) {
+      if (!_scrubbed) _cancel();
       _scrubbed = true;
       return;
     }
@@ -111,6 +113,8 @@ class _ChatPanelState extends State<ChatPanel> {
   }
 
   void _resume() {
+    if (_retry != null || _failed) _cancel();
+    _pageRetries = 0;
     if (_scroll.hasClients) _scroll.jumpTo(0);
     setState(() {
       _following = true;
@@ -140,6 +144,8 @@ class _ChatPanelState extends State<ChatPanel> {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.active == widget.active) return;
     if (widget.active) {
+      _failed = false;
+      _pageRetries = 0;
       _update();
     } else {
       _stop();
@@ -155,8 +161,8 @@ class _ChatPanelState extends State<ChatPanel> {
     super.dispose();
   }
 
-  void _update() {
-    if (!widget.active || !_following || _failed || widget.controller.scrubbing) return;
+  void _update({bool retry = false}) {
+    if (!widget.active || !_following || (_failed && !retry) || widget.controller.scrubbing) return;
     final now = max(0, widget.controller.position.inMilliseconds);
     if (now < _from || now >= _pendingEnd) {
       _cancel();
@@ -183,9 +189,15 @@ class _ChatPanelState extends State<ChatPanel> {
     final request = _request = Completer<void>();
     final end = _pendingEnd = _to + 60000;
     try {
-      final page = await widget.api.chatMessages(widget.fileId, _to, end, request.future);
-      if (request.isCompleted) return;
+      // Stop the deadline on cancellation even if the transport ignores abort.
+      final page = await Future.any<List<Map<String, dynamic>>?>([
+        widget.api.chatMessages(widget.fileId, _to, end, request.future),
+        request.future.then((_) => null),
+      ]).timeout(const Duration(seconds: 15));
+      if (page == null || request.isCompleted) return;
       _request = null;
+      _pageRetries = 0;
+      if (_failed) setState(() => _failed = false);
       _to = end;
       // Two pages leave at least 45 seconds behind playback at prefetch time.
       if (_to - _from > 120000) {
@@ -197,17 +209,21 @@ class _ChatPanelState extends State<ChatPanel> {
       _update();
     } catch (error) {
       if (request.isCompleted) return;
+      if (error is TimeoutException) request.complete();
       debugPrint('Chat range failed: ${error.runtimeType}');
       _request = null;
       if (_visible == 0) {
         setState(() => _failed = true);
-      } else {
-        // Keep showing the previous page even if playback reaches the gap.
-        _retry = Timer(const Duration(seconds: 10), () {
-          _retry = null;
-          _update();
-        });
+        // Keep manual retry available even during an automatic attempt.
+        if (_pageRetries >= 3) return;
+        _pageRetries++;
       }
+      // Keep showing the previous page when prefetch fails. Retry at the
+      // current playback position, which may have moved beyond the gap.
+      _retry = Timer(const Duration(seconds: 10), () {
+        _retry = null;
+        _update(retry: true);
+      });
     }
   }
 

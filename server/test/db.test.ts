@@ -413,3 +413,31 @@ test("version 6 keeps queued chat and adds retry delays", (t) => {
   );
   db.close();
 });
+
+test("version 7 adds bookmarks without changing existing sync state", (t) => {
+  const { path } = fixture(t);
+  let db = openDatabase(path, migrations.slice(0, 6));
+  db.exec(`
+    INSERT INTO item(id,root_id,folder,name,kind,seq,published) VALUES('i','r','','Clip','stream',7,'{}');
+    INSERT INTO item_state(item_id,position_ms,position_at,position_device) VALUES('i',42,3,'d');
+    UPDATE sync_counter SET value=7;`);
+  db.close();
+  db = openDatabase(path);
+  assert.equal(version(db), migrations.length);
+  assert.deepEqual(db.prepare("SELECT * FROM bookmark").all(), []);
+  assert.equal(db.prepare("SELECT value FROM sync_counter").get()!.value, 7);
+  assert.equal(
+    db.prepare("SELECT position_ms FROM item_state").get()!.position_ms,
+    42,
+  );
+  const insert = db.prepare(
+    "INSERT INTO bookmark VALUES(?,?,0,'',NULL,0,3,'d',8)",
+  );
+  assert.throws(() => insert.run("a", "missing"), /FOREIGN KEY/);
+  insert.run("a", "i");
+  assert.throws(() => insert.run("b", "i"), /UNIQUE/);
+  db.close();
+  const backup = new DatabaseSync(`${path}.bak`);
+  assert.equal(version(backup), 6);
+  backup.close();
+});

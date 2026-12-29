@@ -41,7 +41,9 @@ class DownloadQueue(
     var active: JSONObject? = null
         private set
 
-    fun next() = rows.firstOrNull { it.getString("status") == "queued" && !unprepared(it) }
+    fun next(deferred: Set<JSONObject> = emptySet()) = rows.firstOrNull {
+        it !in deferred && it.getString("status") == "queued" && !unprepared(it)
+    }
     private fun unprepared(row: JSONObject) = row.optBoolean("copy") && !row.optBoolean("ready")
     fun toPrepare() = rows.filter { it.getString("status") == "queued" && unprepared(it) }
     fun report(): JSONObject? = reports.optJSONObject(0)
@@ -105,7 +107,7 @@ class DownloadQueue(
     fun wants(row: JSONObject, destination: File) =
         rows.any { it === row } && availableFile(row)?.let(::imagesOf) == destination
 
-    fun claim() = next()?.also { active = it }
+    fun claim(deferred: Set<JSONObject> = emptySet()) = next(deferred)?.also { active = it }
     fun release(row: JSONObject) { if (active === row) active = null }
     fun finish(row: JSONObject, error: String? = null) {
         if (active !== row || !isCurrent(this)) return

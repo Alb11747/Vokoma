@@ -203,6 +203,18 @@ export class Copies {
 
   /** Asks for a copy for this device. Asking again is safe. */
   async request(deviceId: string, fileId: string): Promise<CopyStatus> {
+    const current = await this.files.source(fileId);
+    if (current.remote) {
+      const ready = this.statements.byFile.get(fileId) as Job | undefined;
+      if (ready?.state !== "ready" || ready.source !== current.source)
+        throw new HttpError(
+          409,
+          "copy_not_offered",
+          "No smaller copy can be made of this file",
+        );
+      this.statements.ask.run(ready.id, deviceId, Date.now());
+      return this.status(deviceId, ready.id);
+    }
     const { metadata, handle, source } = await this.read(fileId);
     await handle.close();
     const kind = this.files.kindOf(fileId);

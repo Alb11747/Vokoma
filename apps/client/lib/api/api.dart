@@ -159,6 +159,12 @@ class Api {
     return response.bodyBytes;
   }
 
+  /// Metadata may be cached even when the media disk is unavailable.
+  Future<bool> contentAvailable(String fileId, Future<void> abort) async {
+    final response = await _abortable('HEAD', ['files', fileId, 'content'], headers: const {}, abort: abort);
+    return response.statusCode == 200;
+  }
+
   Future<Map<String, dynamic>> chatStatus(String fileId, Future<void> abort) async =>
       _decode(await _abortable('GET', ['files', fileId, 'chat'], headers: const {}, abort: abort));
 
@@ -207,6 +213,7 @@ class Api {
         ...headers,
       };
       final request = http.AbortableRequest(method, uri, abortTrigger: abort)..headers.addAll(headersWithToken);
+      if (method == 'HEAD') request.followRedirects = false;
       if (body.isNotEmpty) request.body = body;
       return http.Response.fromStream(await _http.send(request));
     }

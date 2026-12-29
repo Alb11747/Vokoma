@@ -143,8 +143,7 @@ export class Previews {
 
   /** The previews of a file, or how far they are. Asking again is safe. */
   async request(fileId: string): Promise<PreviewsStatus> {
-    const { handle, source } = await this.read(fileId);
-    await handle.close();
+    const { remote, source } = await this.files.source(fileId);
     let job = this.statements.byFile.get(fileId) as Job | undefined;
     // Someone made space by hand.
     const lost = !!job?.size && !(await exists(this.file(job.id)));
@@ -158,6 +157,12 @@ export class Previews {
       await this.delete(job.id);
       job = this.statements.byFile.get(fileId) as Job | undefined;
     }
+    if (remote && job?.state !== "ready")
+      throw new HttpError(
+        409,
+        "previews_unavailable",
+        "Previews require a local recording",
+      );
     const id = job?.id ?? randomUUID();
     transaction(this.db, () => {
       if (!job) this.statements.insert.run(id, fileId, Date.now());
