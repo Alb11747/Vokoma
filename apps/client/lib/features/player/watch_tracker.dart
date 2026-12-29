@@ -21,8 +21,9 @@ class WatchTracker {
   /// a frame step or rounding.
   static const _slack = Duration(milliseconds: 500);
 
-  /// How long after a jump the elapsed time explains nothing. Slow seeks are
-  /// covered by [seeking]; this is for ones too quick to be reported.
+  /// How long after a jump the elapsed time explains nothing, unless the jump
+  /// is known to have landed. Slow seeks are covered by [seeking]; this is for
+  /// ones too quick to be reported.
   static const _strictTime = Duration(seconds: 2);
 
   static Duration Function() _stopwatch() {
@@ -43,6 +44,9 @@ class WatchTracker {
   bool _seeking = false;
   bool _broken = false;
 
+  /// Whether the engine has reported a seek since the last jump.
+  bool _reported = false;
+
   /// Where skimming should have ended. A keyframe seek can land after it.
   Duration? _skimEnd;
 
@@ -52,7 +56,7 @@ class WatchTracker {
   /// The engine's own report of a running seek.
   set seeking(bool value) {
     _seeking = value;
-    if (value) _broken = true;
+    if (value) _broken = _reported = true;
   }
 
   void position(Duration position, {required bool playing, required double speed}) {
@@ -65,12 +69,25 @@ class WatchTracker {
         : Duration.zero;
     final step = last == null ? Duration.zero : position - last;
     if (last == null || _broken || step < -_slack || step > explained + _slack) {
+      if (_isLanding(position)) _strictUntil = now;
       _land(position);
     } else if (step > Duration.zero) {
       _last = position;
     }
     _updated = now;
     _speed = speed;
+  }
+
+  /// Whether the last jump has surely ended at [position], so playback explains
+  /// the steps from there on. Positions from before the jump can still arrive;
+  /// they are nearer to the place it started from.
+  bool _isLanding(Duration position) {
+    final target = _target;
+    // Scrubbing has no target here, so only the engine's report counts.
+    if (target == null) return _reported;
+    final off = (position - target).abs();
+    final last = _last;
+    return (_reported || off <= _slack) && (last == null || off < (position - last).abs());
   }
 
   /// Playback started or stopped. Time spent paused explains no step.
@@ -120,6 +137,7 @@ class WatchTracker {
     // [_last] stays: playback goes on from there until the seek takes effect.
     _start = _last;
     _strictUntil = _clock() + _strictTime;
+    _reported = false;
   }
 
   void _land(Duration position) {

@@ -1,5 +1,8 @@
+import 'dart:async';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:vokoma/engine/player_engine.dart';
+import 'package:vokoma/features/player/auto_speed.dart';
 import 'package:vokoma/features/player/hotkeys.dart';
 import 'package:vokoma/features/player/loudness.dart';
 import 'package:vokoma/features/player/player_controller.dart';
@@ -142,6 +145,66 @@ void main() {
     expect(engine.speed, 1.0);
     await c.perform(const ChangeSpeed(-0.25));
     expect(engine.speed, 0.75);
+  });
+
+  group('while an earlier speed is on its way', () {
+    late Completer<void> earlier;
+    setUp(() => engine.speedAfter = (earlier = Completer<void>()).future);
+
+    Future<void> carryOut() async {
+      earlier.complete();
+      await settle();
+    }
+
+    test('/ still returns to normal speed', () async {
+      unawaited(c.setSpeed(1.25));
+      expect(engine.speed, 1.0);
+      unawaited(c.perform(const ToggleNormalSpeed()));
+      expect(engine.calls, ['speed 1.25', 'speed 1.0']);
+      await carryOut();
+      expect((engine.speed, c.speed, c.previousSpeed), (1.0, 1.0, 1.25));
+    });
+
+    test('/ also ends a speed that auto speed asked for', () async {
+      final auto = AutoSpeed(enabled: true)
+        ..use(
+          silenceByTrack: [
+            [(startMs: 0, endMs: 60000)],
+          ],
+        )
+        ..track = 0;
+      final c = PlayerController(engine, auto: auto);
+      addTearDown(c.dispose);
+      engine.positions
+        ..add(const Duration(seconds: 10))
+        ..add(const Duration(milliseconds: 10500));
+      expect((engine.speed, c.speed), (1.0, 1.25));
+      unawaited(c.perform(const ToggleNormalSpeed()));
+      expect(engine.calls, ['speed 1.25', 'speed 1.0']);
+      await carryOut();
+      expect((engine.speed, c.autoSpeed, c.previousSpeed), (1.0, false, null));
+    });
+
+    test('slower and faster count from it', () async {
+      unawaited(c.setSpeed(1.5));
+      unawaited(c.perform(const ChangeSpeed(0.1)));
+      unawaited(c.perform(const ChangeSpeed(0.1)));
+      unawaited(c.perform(const ChangeSpeed(-0.25)));
+      expect(engine.calls, ['speed 1.5', 'speed 1.6', 'speed 1.7', 'speed 1.45']);
+      await carryOut();
+      expect(engine.speed, 1.45);
+    });
+
+    test('a lower maximum and the end of a hold count from it', () async {
+      unawaited(c.setSpeed(3));
+      c.maxSpeed = 2;
+      c
+        ..holdStart(1.5)
+        ..holdEnd();
+      expect(engine.calls, ['speed 3.0', 'speed 2.0', 'speed 1.5', 'speed 2.0']);
+      await carryOut();
+      expect(engine.speed, 2.0);
+    });
   });
 
   test('no speed is above the maximum, also when it is lowered later', () async {

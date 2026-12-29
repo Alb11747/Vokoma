@@ -93,7 +93,7 @@ class PlayerController {
   set maxSpeed(double speed) {
     _maxSpeed = speed;
     // [previousSpeed] and the speed after a hold are limited when they return.
-    if (engine.speed > speed) unawaited(_applySpeed(speed));
+    if (this.speed > speed) unawaited(_applySpeed(speed));
   }
 
   /// Plays at the [speed] that the user chose, as far as it is allowed, and
@@ -103,13 +103,22 @@ class PlayerController {
     return _applySpeed(speed);
   }
 
-  /// The speed asked for last. The engine may still report an older one.
-  double? _requestedSpeed;
+  /// The speed asked for last. The engine reports an older one until it has
+  /// carried out the command, so decisions must not use its value.
+  double get speed => _pendingSpeed ?? engine.speed;
+  double? _pendingSpeed;
+  int _speedChanges = 0;
 
   /// Every change of the speed goes through here.
   Future<double> _applySpeed(double speed) async {
-    final allowed = _requestedSpeed = _clampSpeed(speed);
-    await engine.setSpeed(allowed);
+    final change = ++_speedChanges;
+    final allowed = _pendingSpeed = _clampSpeed(speed);
+    try {
+      await engine.setSpeed(allowed);
+    } finally {
+      // A newer change is still on its way.
+      if (change == _speedChanges) _pendingSpeed = null;
+    }
     return allowed;
   }
 
@@ -146,15 +155,15 @@ class PlayerController {
   /// whether auto speed had set it; what the user chose stays.
   void _restartAuto(bool drove) {
     auto?.restart();
-    if (drove && _held == null && (_requestedSpeed ?? engine.speed) != 1) unawaited(_applySpeed(1));
+    if (drove && _held == null && speed != 1) unawaited(_applySpeed(1));
   }
 
   /// Takes the engine's own position: the target of a seek, which the
   /// controller's says at once, is not a place that plays yet.
   void _followAuto(Duration position) {
     if (_held != null || scrubbing || _seeking != null || _openedAt != null || _suspendedAt != null) return;
-    final speed = auto?.speedAt(position, maxSpeed: maxSpeed);
-    if (speed != null && speed != (_requestedSpeed ?? engine.speed)) unawaited(_applySpeed(speed));
+    final wanted = auto?.speedAt(position, maxSpeed: maxSpeed);
+    if (wanted != null && wanted != speed) unawaited(_applySpeed(wanted));
   }
 
   final _steps = Queue<bool>();
@@ -195,13 +204,13 @@ class PlayerController {
         step(forward: forward, isRepeat: isRepeat);
         return null;
       case ChangeSpeed(:final delta):
-        final current = engine.speed;
+        final current = speed;
         final next = current + delta;
         // Large steps, and those after a stop at the limits, could skip it.
         final passesNormal = current < 1 && next > 1 || current > 1 && next < 1;
         return speedLabel(await setSpeed(passesNormal ? 1 : next));
       case ToggleNormalSpeed():
-        final current = engine.speed;
+        final current = speed;
         final automatic = auto?.driving ?? false;
         auto?.enabled = false;
         if (current != 1.0) {
@@ -267,7 +276,6 @@ class PlayerController {
   void opened(Duration start) {
     _suspendedAt = null;
     _openedAt = start;
-    _requestedSpeed = null;
     _restartAuto(auto?.driving ?? false);
   }
 
@@ -354,7 +362,7 @@ class PlayerController {
   void holdStart(double speed) {
     if (_held != null || engine.state == EngineState.ended) return;
     // Auto speed goes on from normal speed after the hold.
-    _held = (speed: (auto?.driving ?? false) ? 1.0 : engine.speed, playing: engine.playing);
+    _held = (speed: (auto?.driving ?? false) ? 1.0 : this.speed, playing: engine.playing);
     unawaited(_applySpeed(speed));
     if (!engine.playing) unawaited(engine.play());
   }

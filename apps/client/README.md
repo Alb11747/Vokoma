@@ -104,7 +104,7 @@ All times are inside the open file. For a broadcast of several files, use the en
 
 Until the engine reports a position of its own, the place the file was opened at counts as the position (`PlayerController.opened`). The engine says 0 until then, and on a slow connection that lasts.
 
-`WatchTracker` decides what was seen. The player announces every jump, because the engine's positions around a seek are ambiguous. A part grows only while the position moves as fast as the elapsed time and the speed explain. Each double-tap or key press is a jump of its own, so eight taps of 10 s are skimming, not one jump of 80 s. Scrubbing marks nothing.
+`WatchTracker` decides what was seen. The player announces every jump, because the engine's positions around a seek are ambiguous. A part grows only while the position moves as fast as the elapsed time and the speed explain. Right after a jump the elapsed time explains nothing, until the jump is seen to have landed, or for 2 s. Each double-tap or key press is a jump of its own, so eight taps of 10 s are skimming, not one jump of 80 s. Scrubbing marks nothing.
 
 Positions count from the start of the file as mpv reports it, which is 0 also for a `.ts` whose time stamps start elsewhere. A video left in its last 2%, at most a minute, starts from the beginning and is not offered in "Continue".
 
