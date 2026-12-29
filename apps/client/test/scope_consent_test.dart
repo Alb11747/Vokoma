@@ -9,9 +9,12 @@ import 'package:http/testing.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:vokoma/api/api.dart';
 import 'package:vokoma/api/token_store.dart';
+import 'package:vokoma/engine/player_engine.dart';
 import 'package:vokoma/features/downloads/downloads.dart';
+import 'package:vokoma/features/player/broadcast.dart';
 import 'package:vokoma/features/player/player_screen.dart';
 import 'package:vokoma/features/player/player_settings.dart';
+import 'package:vokoma/features/player/touch/touch_player.dart';
 import 'package:vokoma/platform/player_host.dart';
 import 'package:vokoma/sync/sync_client.dart';
 import 'package:vokoma/sync/watch_state.dart';
@@ -146,6 +149,7 @@ void main() {
     String kind = 'anime',
     bool play = true,
     bool requireLocal = false,
+    BroadcastTimeline? verified,
     List<Json>? listing,
   }) async {
     await tester.pumpWidget(const MaterialApp(home: Scaffold(body: Text('Library'))));
@@ -160,6 +164,7 @@ void main() {
         listing: listing,
         play: play,
         requireLocal: requireLocal,
+        verified: verified,
         onDownloads: () => shown++,
       ),
     );
@@ -471,6 +476,100 @@ void main() {
       });
     }
   }
+
+  Future<Completer<void>> confirmAcrossParts(WidgetTester tester) async {
+    // Parts 1 and 3 are saved. The real enqueue command is for the next
+    // recording (2), independent of the switch to the second saved part.
+    const place = MediaPlace('r1', 'Folder', kind: 'stream');
+    const next = FileEntry('Video 3.mkv', fileId: 'f3', itemId: 'i3', sizeBytes: 100);
+    sync.store.remember('i3', next, place);
+    queue['smaller'] = false;
+    queue['items'] = [
+      ...queue['items'] as List,
+      {...describeFile(next, place), 'status': 'completed', 'path': '/videos/Video 3.mkv'},
+    ];
+    final timeline = BroadcastTimeline.fromJson('i1', {
+      'revision': 'one',
+      'durationMs': 60000,
+      'watched': false,
+      'parts': [
+        {'itemId': 'i1', 'fileId': 'f1', 'durationMs': 30000, 'offsetMs': 0},
+        {'itemId': 'i3', 'fileId': 'f3', 'durationMs': 30000, 'offsetMs': 30000},
+      ],
+    });
+    serve(page('stream'));
+    await open(tester, kind: 'stream', verified: timeline);
+    await watch(tester);
+    final held = answering = Completer<void>();
+    await tester.tap(yes);
+    await settle(tester);
+    expect(queued(), ['f2']);
+    return held;
+  }
+
+  for (final timing in ['before', 'during', 'after']) {
+    testWidgets('a confirmed enqueue failure arriving $timing a part switch is shown once', (tester) async {
+      final held = await confirmAcrossParts(tester);
+      final before = lookups.length;
+      final controller = tester.widget<TouchPlayer>(find.byType(TouchPlayer)).controller;
+      refusal = 'Storage is unavailable';
+      if (timing == 'before') {
+        phone(tester).onNetwork(false);
+        held.complete();
+        await settle(tester);
+        expect(find.byType(SnackBar), findsNothing);
+      }
+      engine.opens = false;
+      controller.touchSeek(const Duration(seconds: 31));
+      await settle(tester);
+      expect(controller.switching, isTrue);
+      expect(tester.widget<TouchPlayer>(find.byType(TouchPlayer)).offer, isNull);
+      if (timing == 'during') {
+        held.complete();
+        await settle(tester);
+      }
+      expect(find.byType(SnackBar), findsNothing);
+      engine.tracks = const [MediaTrack(id: '1', kind: TrackKind.video)];
+      engine.tracksOpened.add(engine.tracks);
+      await settle(tester);
+      expect(controller.activePart!.itemId, 'i3');
+      if (timing == 'after') {
+        expect(find.byType(SnackBar), findsNothing);
+        held.complete();
+        await settle(tester);
+      }
+      if (timing == 'before') {
+        expect(find.byType(SnackBar), findsNothing);
+        phone(tester).onNetwork(true);
+        await settle(tester);
+      }
+      expect(find.text('Storage is unavailable'), findsOneWidget);
+      final messenger = ScaffoldMessenger.of(tester.element(find.byType(PlayerScreen)));
+      messenger.removeCurrentSnackBar();
+      phone(tester).onNetwork(false);
+      await settle(tester);
+      phone(tester).onNetwork(true);
+      await settle(tester);
+      expect(find.byType(SnackBar), findsNothing);
+      expect(queued(), ['f2']);
+      expect(lookups, hasLength(before));
+      expect(tester.takeException(), isNull);
+      await close(tester);
+    });
+  }
+
+  testWidgets('a confirmed enqueue finishing after player disposal has no listener', (tester) async {
+    final held = await confirmAcrossParts(tester);
+    leavePlayer(tester);
+    await settle(tester);
+    refusal = 'Storage is unavailable';
+    held.complete();
+    await settle(tester);
+    expect(find.byType(SnackBar), findsNothing);
+    expect(tester.takeException(), isNull);
+    expect(queued(), ['f2']);
+    await close(tester);
+  });
 
   testWidgets('the message still leads to Downloads after Back, and closes no other page', (tester) async {
     await open(tester);

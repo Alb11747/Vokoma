@@ -6,6 +6,29 @@ import '../../api/api.dart';
 import '../player/player_controller.dart';
 import 'downloads.dart';
 
+typedef _Notice = ({String text, bool failed});
+
+/// Owned by the player. An Android command can finish between two offers,
+/// when neither part has a mounted listener. Only confirmed feedback travels
+/// with the player. Automatic notices belong to the part that requested them.
+class ScopeFeedback extends ChangeNotifier {
+  final _pending = <_Notice>[];
+  bool _closed = false;
+
+  @override
+  void dispose() {
+    _closed = true;
+    _pending.clear();
+    super.dispose();
+  }
+
+  void _add(_Notice notice) {
+    if (_closed) return;
+    _pending.add(notice);
+    notifyListeners();
+  }
+}
+
 /// Asks once per series or channel whether its next videos may be downloaded,
 /// and queues them where the user agreed before.
 ///
@@ -18,6 +41,7 @@ class ScopeOffer extends StatefulWidget {
     required this.downloads,
     required this.itemId,
     required this.controller,
+    required this.feedback,
     required this.eligible,
     this.listing,
     this.onDownloads,
@@ -27,6 +51,7 @@ class ScopeOffer extends StatefulWidget {
   final Downloads downloads;
   final String itemId;
   final PlayerController controller;
+  final ScopeFeedback feedback;
 
   /// False in picture-in-picture, where the network may not be used, and while
   /// the player recovers from a lost connection. Nothing is looked up or shown
@@ -65,16 +90,21 @@ class _ScopeOfferState extends State<ScopeOffer> {
   bool _confirmed = false;
 
   /// Kept until it may be shown.
-  ({String text, bool failed})? _notice;
+  _Notice? _notice;
+  late final ScopeFeedback _feedback;
+
+  void _feedbackChanged() => setState(() {});
 
   @override
   void initState() {
     super.initState();
+    _feedback = widget.feedback..addListener(_feedbackChanged);
     _positions = widget.controller.engine.positionStream.listen(_onPosition);
   }
 
   @override
   void dispose() {
+    _feedback.removeListener(_feedbackChanged);
     unawaited(_positions.cancel());
     super.dispose();
   }
@@ -127,6 +157,7 @@ class _ScopeOfferState extends State<ScopeOffer> {
   }
 
   Future<void> _answer(DownloadScope scope, bool answer) async {
+    if (!_eligible) return;
     setState(() => _scope = null);
     _confirmed = answer;
     try {
@@ -140,11 +171,15 @@ class _ScopeOfferState extends State<ScopeOffer> {
   /// Not worth a message unless the user has just asked for the downloads.
   void _failed(Object error) {
     debugPrint('Could not queue the next downloads: ${error.runtimeType}');
-    if (_confirmed) _show('Could not queue the next videos. The next one you play tries again.', failed: true);
+    if (_confirmed) {
+      _feedback._add((text: 'Could not queue the next videos. The next one you play tries again.', failed: true));
+    }
     _confirmed = false;
   }
 
   Future<void> _prefetch(DownloadScope scope) async {
+    final confirmed = _confirmed;
+    final feedback = _feedback;
     final result = await widget.downloads.prefetchScope(
       widget.api,
       widget.itemId,
@@ -152,13 +187,15 @@ class _ScopeOfferState extends State<ScopeOffer> {
       listing: widget.listing,
       eligible: () => _eligible,
     );
-    if (!mounted) return;
-    if (result == null) return _retryLater();
-    // The queue has answered, so this is not repeated. [_show] waits until the
-    // answer may be seen.
+    if (result == null) {
+      if (mounted) _retryLater();
+      return;
+    }
+    // After dispatch the answer belongs to this command. A new part may
+    // already own the controls, so never read widget or context here.
     final (:deferred, :error) = result;
-    final failed = _confirmed && error != null;
-    _confirmed = false;
+    final failed = confirmed && error != null;
+    if (mounted) _confirmed = false;
     final text = [
       if (failed) error,
       if (deferred == 1)
@@ -166,17 +203,22 @@ class _ScopeOfferState extends State<ScopeOffer> {
       else if (deferred > 1)
         '$deferred streams were not queued, because no smaller copies are available.',
     ].join('\n');
-    if (text.isNotEmpty) _show(text, failed: failed);
-  }
-
-  void _show(String text, {required bool failed}) {
-    if (mounted) setState(() => _notice = (text: text, failed: failed));
+    if (text.isEmpty) return;
+    final notice = (text: text, failed: failed);
+    if (confirmed) {
+      feedback._add(notice);
+    } else if (mounted) {
+      setState(() => _notice = notice);
+    }
   }
 
   void _showNotice(Duration _) {
-    final notice = _notice;
-    if (notice == null || !_eligible) return;
-    _notice = null;
+    if (!_eligible) return;
+    final confirmed = _feedback._pending.isNotEmpty;
+    final notice = confirmed ? _feedback._pending.removeAt(0) : _notice;
+    if (notice == null) return;
+    if (!confirmed) _notice = null;
+    if (_feedback._pending.isNotEmpty || _notice != null) setState(() {});
     final show = widget.onDownloads;
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
@@ -191,7 +233,9 @@ class _ScopeOfferState extends State<ScopeOffer> {
   @override
   Widget build(BuildContext context) {
     final mayShow = _eligible;
-    if (mayShow && _notice != null) WidgetsBinding.instance.addPostFrameCallback(_showNotice);
+    if (mayShow && (_notice != null || _feedback._pending.isNotEmpty)) {
+      WidgetsBinding.instance.addPostFrameCallback(_showNotice);
+    }
     final scope = _scope;
     if (!mayShow || scope == null) return const SizedBox.shrink();
     return ScopeQuestion(label: scope.label, onAnswer: (answer) => _answer(scope, answer));

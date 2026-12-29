@@ -815,6 +815,8 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     }
   }
 
+  final _scopeFeedback = ScopeFeedback();
+
   /// Whether the next downloads may be looked up and offered now. Also with a
   /// saved copy that uses the network, so the gate decides.
   bool _mayOffer() =>
@@ -891,6 +893,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     if (Platform.isAndroid) unawaited(SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge));
     if (_host case final host?) unawaited(host.stop());
     widget.settings.removeListener(_onSettings);
+    _scopeFeedback.dispose();
     _previews.dispose();
     _recorder.dispose();
     _bookmarks.dispose();
@@ -1071,6 +1074,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
                 offer: switch (widget.downloads) {
                   final downloads? when !_controller.switching => ScopeOffer(
                     key: ValueKey(owner),
+                    feedback: _scopeFeedback,
                     api: widget.api,
                     downloads: downloads,
                     itemId: owner,
