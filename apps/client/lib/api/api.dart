@@ -139,6 +139,17 @@ class Api {
   /// on uses the duration it found itself, not the one a player reports.
   Future<Map<String, dynamic>> readMetadata(String fileId) => _getJson(['files', fileId]);
 
+  /// Older servers and items without a verified group both return 404.
+  Future<Map<String, dynamic>?> broadcastMetadata(String itemId) async {
+    final response = await _get(['items', itemId, 'broadcast']);
+    if (response.statusCode == 404) return null;
+    final body = _decode(response);
+    if (response.statusCode != 200) {
+      throw ApiException(response.statusCode, 'bad_response', 'Expected a complete broadcast.');
+    }
+    return body;
+  }
+
   /// The same, for the estimated size of a smaller copy. Null if the server
   /// cannot make one of this file.
   Future<int?> smallerCopyBytes(String fileId) async =>
@@ -373,7 +384,10 @@ class Api {
     if (notify) onSignedOut?.call();
   }
 
-  Future<Map<String, dynamic>> _getJson(List<String> path, {Map<String, String>? query}) async {
+  Future<Map<String, dynamic>> _getJson(List<String> path, {Map<String, String>? query}) async =>
+      _decode(await _get(path, query: query));
+
+  Future<http.Response> _get(List<String> path, {Map<String, String>? query}) async {
     final uri = _apiUri(server, path, query: query);
     var token = await accessToken();
     var response = await _http.get(uri, headers: _auth(token));
@@ -381,7 +395,7 @@ class Api {
       token = await accessTokenAfterRejection(token);
       response = await _http.get(uri, headers: _auth(token));
     }
-    return _decode(response);
+    return response;
   }
 
   Future<Map<String, dynamic>> _postJson(List<String> path, Map<String, Object?> body) async {
