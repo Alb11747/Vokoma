@@ -18,6 +18,10 @@ import { imageId, service } from "./chat/assets.js";
 import { statusSchema, messageSchema } from "./chat/messages.js";
 import { Auth } from "./auth.js";
 import { broadcast, broadcastSchema } from "./library/broadcast.js";
+import {
+  downloadCandidates,
+  downloadCandidatesSchema,
+} from "./library/download-candidates.js";
 import { Files } from "./library/files.js";
 import { Items } from "./library/items.js";
 import { Sync } from "./sync/sync.js";
@@ -299,6 +303,35 @@ export async function buildApp(
       },
     },
     async (req) => files.list(req.params.rootId, req.query.path),
+  );
+  app.get(
+    "/api/items/:itemId/download-candidates",
+    {
+      preHandler: secured,
+      schema: {
+        description:
+          "Indexed episodes or recordings in this item's scope, including watched items for pending offline resets. Refresh file details before downloading.",
+        params: z.object({ itemId: z.string() }),
+        querystring: z.object({
+          limit: z.coerce.number().int().min(1).max(100).default(50),
+          cursor: z.string().min(1).max(256).optional(),
+        }),
+        response: { 200: downloadCandidatesSchema, ...errors },
+      },
+    },
+    async (req) => {
+      const result = downloadCandidates(
+        db,
+        config,
+        items,
+        files.offersCopies,
+        req.params.itemId,
+        req.query,
+      );
+      if (!result)
+        throw new HttpError(404, "not_found", "No eligible download scope");
+      return result;
+    },
   );
   app.get(
     "/api/items/:itemId/broadcast",
