@@ -240,7 +240,11 @@ test("a stale tab cannot sync or sign out the replacement device", async (t) => 
         payload: { since: 0, deviceTime: Date.now(), changes: [] },
       },
     ]) {
-      const response = await app.inject({ method: "POST", headers, ...request });
+      const response = await app.inject({
+        method: "POST",
+        headers,
+        ...request,
+      });
       assert.equal(response.statusCode, 401);
       assert.equal(response.headers["set-cookie"], undefined);
     }
@@ -345,15 +349,15 @@ test("re-login retires only the presented device before a delayed response renew
   const started = Promise.withResolvers<void>();
   const resume = Promise.withResolvers<void>();
   const list = Files.prototype.list;
-  t.mock.method(Files.prototype, "list", async function (
-    this: Files,
-    root: string,
-    folder: string,
-  ) {
-    started.resolve();
-    await resume.promise;
-    return list.call(this, root, folder);
-  });
+  t.mock.method(
+    Files.prototype,
+    "list",
+    async function (this: Files, root: string, folder: string) {
+      started.resolve();
+      await resume.promise;
+      return list.call(this, root, folder);
+    },
+  );
   db.prepare("UPDATE device SET refresh_expires=? WHERE id=?").run(
     Date.now() + 60_000,
     old.deviceId,

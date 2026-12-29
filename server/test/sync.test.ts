@@ -1923,7 +1923,7 @@ test("candidate copy estimates require known local eligible video", async (t) =>
           width: 1280,
           height: 720,
           pixelFormat: "yuv420p",
-          frameRate: 30,
+          frameRate: "30/1",
         },
         audioTracks: [],
         subtitleTracks: [],

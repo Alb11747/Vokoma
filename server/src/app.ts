@@ -199,19 +199,19 @@ export async function buildApp(
     db.close();
   });
   app.setErrorHandler((error, request, reply) => {
-    const err = error as Error & { statusCode?: number; validation?: unknown };
     if (
       request.browserLogin &&
-      err instanceof HttpError &&
+      error instanceof HttpError &&
       acceptsHtml(request.headers.accept)
     ) {
-      if (err.code === "invalid_credentials")
+      if (error.code === "invalid_credentials")
         return reply.redirect("/login.html#invalid", 303);
-      if (err.code === "rate_limited")
+      if (error.code === "rate_limited")
         return reply.redirect("/login.html#limited", 303);
     }
     // Only HttpError and Fastify's own 4xx errors reach the client as such; any
     // other failure is a server fault, logged in full.
+    const err = error as Error & { statusCode?: number; validation?: unknown };
     const status = err.validation
       ? 400
       : err instanceof HttpError
@@ -272,10 +272,11 @@ export async function buildApp(
     reply.header("Cache-Control", "private, no-store");
   });
   app.decorateRequest("browserLogin", false);
-  app.addContentTypeParser(
+  app.addContentTypeParser<string>(
     "application/x-www-form-urlencoded",
     { parseAs: "string" },
-    async (request, body) => parseLoginForm(request, body.toString()),
+    async (request: import("fastify").FastifyRequest, body: string) =>
+      parseLoginForm(request, body),
   );
   app.decorateRequest("deviceId", "");
   app.decorateRequest("receivedAt", 0);
@@ -341,7 +342,12 @@ export async function buildApp(
         Object.keys(req.headers).some((name) => name.startsWith("sec-fetch-"))
       )
         throw new HttpError(403, "forbidden", "Browser login requires a form");
-      const result = await auth.login(req.body, req.ip, req.browserLogin, token);
+      const result = await auth.login(
+        req.body,
+        req.ip,
+        req.browserLogin,
+        token,
+      );
       if (!("cookie" in result)) return result;
       // Replacement has committed. A cleanup error must not strand the
       // browser without its new credential. The worker also sweeps on wake.
