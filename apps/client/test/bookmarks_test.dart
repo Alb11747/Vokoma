@@ -11,6 +11,7 @@ import 'package:vokoma/features/player/player_settings.dart';
 import 'package:vokoma/features/player/touch/seek_bar.dart';
 import 'package:vokoma/platform/player_host.dart';
 import 'package:vokoma/sync/sync_client.dart';
+import 'package:vokoma/sync/watch_state.dart';
 import 'package:vokoma/sync/watch_store.dart';
 
 import 'fake_engine.dart';
@@ -51,7 +52,12 @@ void main() {
     addTearDown(() => PlayerScreen.createEngine = create);
   });
 
-  Future<void> open(WidgetTester tester, {Size size = const Size(800, 600), bool stream = false}) async {
+  Future<void> open(
+    WidgetTester tester, {
+    Size size = const Size(800, 600),
+    bool stream = false,
+    MediaPlace? place,
+  }) async {
     tester.view
       ..physicalSize = size
       ..devicePixelRatio = 1;
@@ -67,6 +73,7 @@ void main() {
           settings: settings,
           sync: sync,
           itemId: 'i1',
+          place: place,
           start: const Duration(minutes: 5),
           play: false,
         ),
@@ -85,6 +92,38 @@ void main() {
 
   final name = find.widgetWithText(TextFormField, 'Name (optional)');
   final subfolder = find.widgetWithText(TextFormField, 'Subfolder (optional)');
+
+  testWidgets('section keys read current item bookmarks and ignore the editor', (tester) async {
+    await open(tester);
+    store
+      ..addBookmark('i2', positionMs: 301000)
+      ..addBookmark('i1', positionMs: 320000);
+    engine.chapters = const [Chapter(start: Duration(seconds: 340))];
+    engine.tracks = const [
+      MediaTrack(id: '1', kind: TrackKind.audio, language: 'eng', isSelected: true),
+      MediaTrack(id: '2', kind: TrackKind.audio, language: 'jpn'),
+    ];
+    Future<void> next() async {
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.shiftLeft);
+      await tester.sendKeyEvent(LogicalKeyboardKey.pageDown);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.shiftLeft);
+    }
+
+    engine.calls.clear();
+    await tester.sendKeyEvent(LogicalKeyboardKey.keyB);
+    await next();
+    await tester.pumpAndSettle();
+    await tester.sendKeyEvent(LogicalKeyboardKey.keyA);
+    await next();
+    expect(engine.calls, isEmpty);
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await tester.pumpAndSettle();
+    await tester.sendKeyEvent(LogicalKeyboardKey.keyA);
+    await tester.pump();
+    await next();
+    expect(engine.calls, ['audio 2', 'settle 320 exact']);
+    engine.finishSeek();
+  });
 
   testWidgets('B stores the place of the key press only after Save', (tester) async {
     await open(tester);
@@ -306,6 +345,51 @@ void main() {
     int opened() => engine.calls.where((c) => c.startsWith('open')).length;
     String text(WidgetTester tester, Finder field) => tester.widget<TextFormField>(field).controller!.text;
     final editor = find.byType(TextFormField);
+
+    testWidgets('audio and section keys wait for the reopened stream to be ready', (tester) async {
+      const place = MediaPlace('r1', 'Season 1', kind: 'anime');
+      await open(tester, stream: true, place: place);
+      await io(tester);
+      store.addBookmark('i1', positionMs: 320000);
+      final phone = tester.state(find.byType(PlayerScreen)) as PlayerHostEvents;
+      phone.onNetwork(false);
+      await tester.pumpAndSettle();
+      engine.opens = false;
+      await tester.tap(find.text('Stream this time'));
+      await io(tester);
+      expect(opened(), 2);
+
+      // The engine can expose tracks before it signals that opening is complete.
+      engine.tracks = const [
+        MediaTrack(id: '1', kind: TrackKind.audio, language: 'eng', isSelected: true),
+        MediaTrack(id: '2', kind: TrackKind.audio, language: 'jpn'),
+      ];
+      Future<void> shifted(LogicalKeyboardKey key) async {
+        await tester.sendKeyDownEvent(LogicalKeyboardKey.shiftLeft);
+        await tester.sendKeyEvent(key);
+        await tester.sendKeyUpEvent(LogicalKeyboardKey.shiftLeft);
+      }
+
+      engine.calls.clear();
+      await tester.sendKeyEvent(LogicalKeyboardKey.keyA);
+      await shifted(LogicalKeyboardKey.keyA);
+      await shifted(LogicalKeyboardKey.pageDown);
+      await shifted(LogicalKeyboardKey.pageUp);
+      await tester.pump();
+      expect(engine.calls, isEmpty);
+      expect(store.tracks(place.rootId, place.folder).audioLanguage, isNull);
+
+      engine.tracksOpened.add(engine.tracks);
+      await tester.pumpAndSettle();
+      engine.calls.clear();
+      await shifted(LogicalKeyboardKey.keyA);
+      await shifted(LogicalKeyboardKey.pageDown);
+      await tester.pump();
+      expect(store.tracks(place.rootId, place.folder).audioLanguage, 'ja');
+      expect(engine.calls, ['audio 2', 'settle 320 exact']);
+      engine.finishSeek();
+      await leave(tester);
+    });
 
     testWidgets('a new bookmark outlasts the question about mobile data', (tester) async {
       await open(tester, stream: true);
