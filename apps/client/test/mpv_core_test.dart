@@ -434,6 +434,11 @@ void main() {
           }
         });
         await engine.setProperty('ao', 'null');
+        // Without a picture mpv takes the time from the sound, less what waits in
+        // the sound device. Paused, it goes on using the amount from before the
+        // pause, also after a seek has emptied the device: up to 200 ms, the
+        // size of this one by default. The seek itself is exact.
+        await engine.setProperty('ao-null-buffer', '0.08');
         final positions = <Duration>[];
         final playing = <bool>[];
         engine.positionStream.listen(positions.add);
