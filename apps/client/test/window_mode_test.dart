@@ -26,6 +26,9 @@ void main() {
   /// Answers of the runner; at once when null.
   Completer<void>? answer;
   late PlayerSettings settings;
+  late FakeEngine engine;
+  final activations = <int>[];
+  var failHook = false;
 
   setUp(() async {
     SharedPreferences.setMockInitialValues({});
@@ -34,9 +37,18 @@ void main() {
     asked.clear();
     answer = null;
     AppWindow.debugSupported = true;
-    PlayerScreen.createEngine = () => FakeEngine()..duration = const Duration(minutes: 24);
+    engine = FakeEngine()..duration = const Duration(minutes: 24);
+    PlayerScreen.createEngine = () => engine;
+    activations.clear();
+    failHook = false;
     final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
     messenger.setMockMethodCallHandler(channel, (call) async {
+      if (call.method == 'setNumpad') {
+        final activation = call.arguments as int;
+        activations.add(activation);
+        if (failHook && activation > 0) throw PlatformException(code: 'hook_failed');
+        return null;
+      }
       expect(call.method, 'setMode');
       final args = call.arguments as Map<Object?, Object?>;
       asked.add((args['mode']! as String, args['opacity']! as double));
@@ -102,6 +114,95 @@ void main() {
 
   final controls = find.byTooltip('Back');
   List<String> modes() => [for (final (mode, _) in asked) mode];
+
+  Future<void> numpad(WidgetTester tester, int activation, int digit) async {
+    await tester.binding.defaultBinaryMessenger.handlePlatformMessage(
+      channel.name,
+      channel.codec.encodeMethodCall(MethodCall('numpad', [activation, digit])),
+      (_) {},
+    );
+    await tester.pump();
+  }
+
+  testWidgets('global numpad follows settings in PiP and detaches on close', (tester) async {
+    await show(tester);
+    final session = activations.single;
+    expect(session, greaterThan(0));
+    await settings.setSpeedStep(0.25);
+    await enterPip(tester);
+    await numpad(tester, session, 6);
+    expect(engine.speed, 1.25);
+    await numpad(tester, session, 2);
+    expect(engine.playing, isTrue);
+    await close(tester);
+    expect(activations, [session, -1]);
+  });
+
+  testWidgets('a dialog suspends interception and invalidates queued actions', (tester) async {
+    await show(tester);
+    final first = activations.single;
+    await tester.tap(find.byTooltip('More'));
+    await tester.pumpAndSettle();
+    expect(activations, [first, 0]);
+    await numpad(tester, first, 2);
+    expect(engine.playing, isFalse);
+    Navigator.of(tester.element(find.byType(Slider))).pop();
+    await tester.pumpAndSettle();
+    expect(activations.last, greaterThan(first));
+    await numpad(tester, first, 2);
+    expect(engine.playing, isFalse);
+    await numpad(tester, activations.last, 2);
+    expect(engine.playing, isTrue);
+    await close(tester);
+  });
+
+  testWidgets('editing suspends interception even on the current route', (tester) async {
+    await show(tester);
+    final first = activations.single;
+    final editor = OverlayEntry(
+      builder: (_) => const Material(child: TextField()),
+    );
+    Overlay.of(tester.element(find.byType(PlayerScreen))).insert(editor);
+    await tester.pump();
+    await tester.showKeyboard(find.byType(TextField));
+    await tester.pump();
+    expect(activations, [first, 0]);
+    editor.remove();
+    editor.dispose();
+    await tester.pump();
+    await tester.pump();
+    expect(activations.last, greaterThan(first));
+    await close(tester);
+  });
+
+  testWidgets('recovery waits for tracks and explicitly reactivates when pending clears', (tester) async {
+    await show(tester);
+    final first = activations.single;
+    final tracks = engine.tracks;
+    engine.failures.add(engine.uri!);
+    await tester.pump();
+    expect(activations, [first, 0]);
+    engine.opens = false;
+    await tester.tap(find.text('Try again'));
+    await tester.pump();
+    expect(activations, [first, 0]);
+    await numpad(tester, first, 6);
+    expect(engine.speed, 1);
+    engine.tracks = tracks;
+    engine.tracksOpened.add(tracks);
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 1));
+    expect(activations.last, greaterThan(first));
+    await close(tester);
+  });
+
+  testWidgets('hook installation failure is visible', (tester) async {
+    failHook = true;
+    await show(tester);
+    await tester.pump();
+    expect(find.text('Windows global numpad shortcuts are unavailable.'), findsOneWidget);
+    await close(tester);
+  });
 
   testWidgets('the button enters with the chosen opacity and hides the controls, Esc leaves', (tester) async {
     await settings.setPipOpacity(0.5);
@@ -286,5 +387,6 @@ void main() {
     await key(tester, LogicalKeyboardKey.keyF);
     await close(tester);
     expect(asked, isEmpty);
+    expect(activations, isEmpty);
   });
 }

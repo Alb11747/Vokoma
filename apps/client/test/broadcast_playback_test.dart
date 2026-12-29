@@ -7,9 +7,11 @@ import 'package:vokoma/api/api.dart';
 import 'package:vokoma/engine/player_engine.dart';
 import 'package:vokoma/features/browser/continue_watching.dart';
 import 'package:vokoma/features/downloads/downloads.dart';
+import 'package:vokoma/features/downloads/scope_consent.dart';
 import 'package:vokoma/features/player/bookmarks.dart';
 import 'package:vokoma/features/player/broadcast.dart';
 import 'package:vokoma/features/player/broadcast_session.dart';
+import 'package:vokoma/features/player/hotkeys.dart';
 import 'package:vokoma/features/player/player_controller.dart';
 import 'package:vokoma/features/player/player_screen.dart';
 import 'package:vokoma/features/player/player_settings.dart';
@@ -127,7 +129,12 @@ void main() {
     });
   });
 
-  Future<void> open(WidgetTester tester, {bool play = false, Future<PartSource?> Function(BroadcastPart)? resolve}) async {
+  Future<void> open(
+    WidgetTester tester, {
+    bool play = false,
+    Downloads? downloads,
+    Future<PartSource?> Function(BroadcastPart)? resolve,
+  }) async {
     final first = source(timeline.parts.first);
     const start = Duration(seconds: 20);
     final session = BroadcastSession(timeline, files, first, start, resolve ?? (part) async => source(part));
@@ -143,6 +150,7 @@ void main() {
         play: play,
         settings: settings,
         broadcast: session,
+        downloads: downloads,
         sync: sync,
         releasePlayback: () {},
       ),
@@ -234,6 +242,53 @@ void main() {
     expect(engine.calls.first, 'open f0.ts 9');
     await tester.pumpWidget(const SizedBox());
     await tester.pump();
+  });
+
+  testWidgets('offers and local speed windows follow only the committed part', (tester) async {
+    final copies = _Copies(store);
+    addTearDown(copies.dispose);
+    await open(tester, downloads: copies, resolve: (part) async {
+      final copy = source(part);
+      return (
+        file: copy.file,
+        place: copy.place,
+        local: copy.local,
+        image: null,
+        previews: <String, dynamic>{
+          'silenceByTrack': [
+            [
+              {'startMs': 0, 'endMs': 10000},
+            ],
+          ],
+        },
+      );
+    });
+    ScopeOffer? offer() => tester.widget<TouchPlayer>(find.byType(TouchPlayer)).offer as ScopeOffer?;
+    expect(offer()!.itemId, 'i0');
+    controller.autoSpeed = true;
+    engine.opens = false;
+    controller.touchSeek(const Duration(seconds: 31));
+    await tester.pump();
+    expect(offer(), isNull);
+    engine.positions.add(const Duration(seconds: 1));
+    engine.positions.add(const Duration(seconds: 3));
+    expect(engine.speed, 1);
+    engine.tracks = const [
+      MediaTrack(id: 'v', kind: TrackKind.video),
+      MediaTrack(id: 'a', kind: TrackKind.audio, language: 'eng'),
+    ];
+    engine.tracksOpened.add(engine.tracks);
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 1));
+    expect(offer()!.itemId, 'i1');
+    engine.positions.add(const Duration(seconds: 1));
+    engine.positions.add(const Duration(seconds: 3));
+    expect(engine.speed, 2);
+    await controller.perform(numpadAction(6, const KeySteps(speed: 0.25))!);
+    expect(controller.autoSpeed, isFalse);
+    engine.positions.add(const Duration(seconds: 12));
+    expect(engine.speed, 2.25);
+    await tester.pumpWidget(const SizedBox());
   });
 
   testWidgets('a stalled local seek cannot block replacement or settle against the next owner', (tester) async {
