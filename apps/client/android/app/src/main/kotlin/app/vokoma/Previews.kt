@@ -55,7 +55,10 @@ class Previews(private val api: ServerApi, private val fetch: Fetch) {
                 if (!wanted) continue
                 return
             }
-            locked { queue.previewsSaved(row) }
+            // The rename already succeeded. Record it even if Android stopped
+            // this job, then honor cancellation before asking for another file.
+            synchronized(lock) { queue.previewsSaved(row, destination) }
+            locked {}
         }
     }
 }

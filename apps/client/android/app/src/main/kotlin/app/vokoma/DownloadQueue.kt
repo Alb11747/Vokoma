@@ -105,9 +105,8 @@ class DownloadQueue(
         return destination
     }
 
-    fun previewsSaved(row: JSONObject) {
-        // Deleted or exchanged for the original in the meantime.
-        if (rows.none { it === row } || !row.has("images")) return
+    fun previewsSaved(row: JSONObject, destination: File) {
+        if (!isCurrent(this) || !wants(row, destination) || !row.has("images")) return
         row.getJSONObject("previews").put("images", row.remove("images"))
         row.put("previewsDone", true)
         persist(data.toString())

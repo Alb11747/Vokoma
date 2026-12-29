@@ -111,6 +111,53 @@ class DownloadsTest {
         }
     }
 
+    @Test fun stopAfterPreviewRenameOnlyCommitsToTheCurrentQueue() {
+        val server = MockWebServer()
+        server.start(InetAddress.getByName("127.0.0.1"), 0)
+        try {
+            val api = ServerApi(server.url("/").toString(), { it.openConnection() as HttpURLConnection }, { "t" })
+            for (replaceSession in listOf(false, true)) {
+                var saved = "{}"
+                var current: DownloadQueue? = null
+                fun restore() = DownloadQueue(JSONObject(saved), temp.root, { null }, { it === current }) { saved = it }
+                val queue = restore()
+                current = queue
+                val files = JSONArray().put(JSONObject().put("id", "a").put("name", "a.ts").put("size", 10))
+                queue.command(JSONObject().put("action", "enqueue").put("files", files))
+                var running = true
+                val previews = Previews(api) { _, _, _, destination ->
+                    val part = File("$destination.part")
+                    part.writeText("jpgs")
+                    assertTrue(part.renameTo(destination))
+                    running = false
+                    if (replaceSession) {
+                        val replacement = restore()
+                        current = replacement
+                        replacement.command(JSONObject().put("action", "count").put("value", 7))
+                    }
+                }
+                server.enqueue(MockResponse().setBody("""{"state":"ready","previewId":"p","images":{"sizeBytes":4}}"""))
+                assertThrows(Stopped::class.java) {
+                    previews.talk(queue, mutableSetOf(), this) { action ->
+                        if (!running) throw Stopped()
+                        action()
+                    }
+                }
+                val restarted = restore()
+                val row = restarted.next()!!
+                if (replaceSession) {
+                    assertEquals(7, restarted.data.getInt("count"))
+                    assertFalse(row.optBoolean("previewsDone"))
+                } else {
+                    assertTrue(row.getBoolean("previewsDone"))
+                    assertEquals(4, row.getJSONObject("previews").getJSONObject("images").getInt("sizeBytes"))
+                }
+            }
+        } finally {
+            server.shutdown()
+        }
+    }
+
     @Test fun automaticNetworkLossKeepsPartialAndRefusesMeteredReconnect() {
         val queue = DownloadQueue(JSONObject("""{"wifi":false}"""), temp.root, { null }, { true }) {}
         val server = MockWebServer()
