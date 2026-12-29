@@ -57,6 +57,7 @@ class DownloadJob : JobService() {
                     transfer(params, queue, url, size, destination, device, { queue.wants(row, destination) }) {}
                 }
                 val asked = mutableSetOf<JSONObject>()
+                val deferred = mutableSetOf<JSONObject>()
                 val askedForPreviews = mutableSetOf<JSONObject>()
                 while (running === params) {
                     // Ask once in each run; CopyCheck starts the next one.
@@ -64,7 +65,7 @@ class DownloadJob : JobService() {
                     // First, so the server can make them during a long transfer.
                     previews.talk(queue, askedForPreviews, Downloads) { guard(params, queue, it) }
                     val row = synchronized(Downloads) {
-                        if (!Downloads.isCurrent(queue)) null else queue.claim()
+                        if (!Downloads.isCurrent(queue)) null else queue.claim(deferred)
                     } ?: break
                     try {
                         download(params, queue, row, server, device)
@@ -82,6 +83,11 @@ class DownloadJob : JobService() {
                             retry = true
                             break
                         }
+                    } catch (e: ContentUnavailable) {
+                        // A recording may be unavailable while others still work.
+                        // Keep it queued for pending() to reschedule after this run.
+                        synchronized(Downloads) { queue.release(row) }
+                        deferred.add(row)
                     } catch (e: Gone) {
                         // The server deletes copies after a week. Ask for a new one.
                         synchronized(Downloads) {
