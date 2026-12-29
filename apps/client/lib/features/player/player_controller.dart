@@ -97,7 +97,7 @@ class PlayerController {
 
   /// Runs an engine action. [isRepeat] is true for auto-repeat while the key
   /// is held. Returns a short description for the on-screen display.
-  Future<String?> perform(PlayerAction action, {bool isRepeat = false}) async {
+  Future<String?> perform(PlayerAction action, {bool isRepeat = false, Iterable<Duration> bookmarks = const []}) async {
     if (isRepeat && !action.repeats) return null;
     switch (action) {
       case TogglePlay():
@@ -105,6 +105,26 @@ class PlayerController {
         return null;
       case SeekBy(:final offset):
         touchSeek(position + offset, mode: SeekMode.exact);
+        return null;
+      case SeekSection(:final forward):
+        // Keep bookmarks out of the embedded chapter list used for intro skipping.
+        final markers = {for (final chapter in engine.chapters) chapter.start, ...bookmarks}.toList()..sort();
+        final at = position;
+        final target = forward
+            ? markers.firstWhere((time) => time > at, orElse: () => engine.duration)
+            : markers.lastWhere((time) => time < at, orElse: () => Duration.zero);
+        // A zero duration can mean the end is still unknown.
+        if (forward ? target > at : target < at) touchSeek(target, mode: SeekMode.exact);
+        return null;
+      case ToggleAudioLanguage():
+        await switchAudioLanguage();
+        return null;
+      case CycleAudio():
+        final audio = engine.tracks.where((track) => track.kind == TrackKind.audio).toList();
+        final current = audio.indexWhere((track) => track.isSelected);
+        if (audio.isNotEmpty && (audio.length > 1 || current < 0)) {
+          await pickAudio(audio[(current + 1) % audio.length]);
+        }
         return null;
       case StepFrame(:final forward):
         step(forward: forward, isRepeat: isRepeat);

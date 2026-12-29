@@ -18,6 +18,40 @@ void main() {
     c = PlayerController(engine);
   });
 
+  test('section seeks follow pending targets through distinct markers to both ends', () async {
+    Duration seconds(int n) => Duration(seconds: n);
+    engine
+      ..duration = seconds(100)
+      ..position = seconds(15)
+      ..chapters = [Chapter(start: seconds(60)), Chapter(start: seconds(20))];
+    final bookmarks = [seconds(40), seconds(20), seconds(40)];
+    Future<void> jump(bool forward, int target) async {
+      await c.perform(SeekSection(forward: forward), bookmarks: bookmarks);
+      expect(c.position, seconds(target));
+    }
+
+    await jump(true, 20);
+    await jump(true, 40);
+    await jump(true, 60);
+    await jump(true, 100);
+    await jump(true, 100);
+    await jump(false, 60);
+    await jump(false, 40);
+    await jump(false, 20);
+    await jump(false, 0);
+    await jump(false, 0);
+    engine.finishSeek();
+    await settle();
+    expect(engine.calls, ['settle 20 exact', 'settle 0 exact']);
+    engine.finishSeek();
+  });
+
+  test('next section never jumps back to zero when duration is unknown', () async {
+    engine.position = const Duration(seconds: 30);
+    await c.perform(const SeekSection(forward: true));
+    expect(engine.calls, isEmpty);
+  });
+
   test('arrow seeks are exact', () async {
     await c.perform(const SeekBy(Duration(seconds: -30)));
     expect(engine.calls, ['settle 0 exact']);
@@ -310,6 +344,21 @@ void main() {
         track(TrackKind.subtitle, '1', 'eng', 'Full'),
         track(TrackKind.subtitle, '2', 'eng', 'Signs & Songs'),
       ];
+    });
+
+    test('audio keys toggle languages and cycle every track with remembered subtitles', () async {
+      engine.tracks.add(track(TrackKind.audio, '3', 'eng', 'Commentary'));
+      await c.applyTracks();
+      await c.perform(const ToggleAudioLanguage());
+      expect(playing(), ('1', '2'));
+      await c.pickSubtitle(subtitle('Full'));
+      await c.perform(const ToggleAudioLanguage());
+      expect(playing(), ('2', '2'));
+      await c.perform(const CycleAudio());
+      expect(playing(), ('3', '2'));
+      await c.perform(const CycleAudio());
+      expect(playing(), ('1', '1'));
+      expect(c.trackPreference.audioLanguage, languageOf(engine.tracks.first));
     });
 
     test('switching uses the subtitles chosen for that language', () async {

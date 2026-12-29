@@ -1,6 +1,6 @@
 import 'package:flutter/services.dart';
 
-/// What a key does in the player. The M0 set from docs/milestones/M0.md.
+/// What a key does in the player.
 sealed class PlayerAction {
   const PlayerAction();
 
@@ -56,6 +56,19 @@ class ToggleFullscreen extends PlayerAction {
 
 class ToggleMute extends PlayerAction {
   const ToggleMute();
+}
+
+class ToggleAudioLanguage extends PlayerAction {
+  const ToggleAudioLanguage();
+}
+
+class CycleAudio extends PlayerAction {
+  const CycleAudio();
+}
+
+class SeekSection extends PlayerAction {
+  const SeekSection({required this.forward});
+  final bool forward;
 }
 
 class AddBookmark extends PlayerAction {
@@ -115,6 +128,14 @@ PlayerAction? actionFor(
   if (key == LogicalKeyboardKey.keyM) {
     return (count == 1 && (shift || ctrl)) ? const ToggleMute() : null;
   }
+  if (shift && count == 1) {
+    return switch (key) {
+      LogicalKeyboardKey.keyA => const CycleAudio(),
+      LogicalKeyboardKey.pageUp => const SeekSection(forward: false),
+      LogicalKeyboardKey.pageDown => const SeekSection(forward: true),
+      _ => null,
+    };
+  }
   if (!none) return null;
   return switch (key) {
     LogicalKeyboardKey.space => const TogglePlay(),
@@ -124,6 +145,7 @@ PlayerAction? actionFor(
     LogicalKeyboardKey.bracketRight => ChangeSpeed(steps.speed),
     LogicalKeyboardKey.slash => const ToggleNormalSpeed(),
     LogicalKeyboardKey.keyF => const ToggleFullscreen(),
+    LogicalKeyboardKey.keyA => const ToggleAudioLanguage(),
     LogicalKeyboardKey.keyB => const AddBookmark(),
     LogicalKeyboardKey.escape => const Back(),
     _ => null,
