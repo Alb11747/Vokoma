@@ -400,4 +400,124 @@ void main() {
     skip: _missing() != null,
     timeout: const Timeout(Duration(seconds: 30)),
   );
+
+  // The sound file only stands in for a recording: what matters here is what
+  // the player is told. The jumps themselves are checked on Windows.
+  testWidgets(
+    'the steps of a direct seek look like one seek',
+    (tester) async {
+      MpvEngine.debugDirect = true;
+      addTearDown(() => MpvEngine.debugDirect = null);
+      final engine = await _engine(tester);
+      await tester.runAsync(() async {
+        final bytes = _wav(seconds: 1200);
+        final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+        final requests = <String>[];
+        server.listen((request) async {
+          requests.add(request.uri.path);
+          final from = int.parse(RegExp(r'bytes=(\d+)-').firstMatch(request.headers.value('range') ?? 'bytes=0-')![1]!);
+          final response = request.response
+            ..statusCode = HttpStatus.partialContent
+            ..bufferOutput = false
+            ..contentLength = bytes.length - from
+            ..headers.set('accept-ranges', 'bytes')
+            ..headers.set('content-range', 'bytes $from-${bytes.length - 1}/${bytes.length}');
+          try {
+            for (var at = from; at < bytes.length; at += 100000) {
+              response.add(Uint8List.sublistView(bytes, at, at + 100000 > bytes.length ? bytes.length : at + 100000));
+              await response.flush();
+              await Future<void>.delayed(const Duration(milliseconds: 50));
+            }
+            await response.close();
+          } on Object {
+            // mpv has hung up, as it does at every seek.
+          }
+        });
+        await engine.setProperty('ao', 'null');
+        // Without a picture mpv takes the time from the sound, less what waits in
+        // the sound device. Paused, it goes on using the amount from before the
+        // pause, also after a seek has emptied the device: up to 200 ms, the
+        // size of this one by default. The seek itself is exact.
+        await engine.setProperty('ao-null-buffer', '0.08');
+        final positions = <Duration>[];
+        final playing = <bool>[];
+        engine.positionStream.listen(positions.add);
+        engine.playingStream.listen(playing.add);
+
+        // As the player does it: open, choose the tracks, play.
+        await engine.open(
+          Uri.http('127.0.0.1:${server.port}', '/a'),
+          fileName: 'a.ts',
+          play: false,
+          start: const Duration(milliseconds: 600500),
+        );
+        positions.clear();
+        if (engine.tracks.isEmpty) await engine.tracksStream.firstWhere((t) => t.isNotEmpty);
+        await engine.play();
+        expect(engine.playing, isTrue);
+        await engine.positionStream.first.timeout(const Duration(seconds: 10));
+        await Future<void>.delayed(const Duration(milliseconds: 300));
+        expect(positions.first.inMilliseconds, closeTo(600500, 100));
+        expect(playing.toSet(), {true});
+
+        // A far one while playing, which the user pauses on the way.
+        await engine.seekAndSettle(const Duration(seconds: 100));
+        positions.clear();
+        final seek = engine.seekAndSettle(const Duration(seconds: 1000), mode: SeekMode.exact);
+        await Future<void>.delayed(Duration.zero);
+        await engine.pause();
+        await seek.timeout(const Duration(seconds: 10));
+        await Future<void>.delayed(const Duration(milliseconds: 300));
+        expect(engine.playing, isFalse);
+        expect((await engine.currentPosition()).inMilliseconds, closeTo(1000000, 100));
+        // Nothing but the way it still played, and the target.
+        expect(positions.where((p) => p.inSeconds > 105 && p.inSeconds < 999), isEmpty);
+        expect(await engine.getProperty('hr-seek-demuxer-offset'), startsWith('3'));
+
+        // Another file ends the steps, and nothing of them is left.
+        final gone = engine.seekAndSettle(const Duration(seconds: 300), mode: SeekMode.exact);
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+        await engine.open(Uri.http('127.0.0.1:${server.port}', '/b'), fileName: 'b.wav', play: false);
+        await gone.timeout(const Duration(seconds: 10));
+        await Future<void>.delayed(const Duration(milliseconds: 500));
+        expect((engine.playing, (await engine.currentPosition()).inMilliseconds), (false, 0));
+        await engine.play();
+        await engine.positionStream.firstWhere((p) => p > Duration.zero).timeout(const Duration(seconds: 5));
+
+        // Replace the file before its open has finished configuring mpv.
+        final stale = engine.open(
+          Uri.http('127.0.0.1:${server.port}', '/stale'),
+          fileName: 'stale.ts',
+          play: false,
+          start: const Duration(seconds: 200),
+        );
+        final latest = Uri.http('127.0.0.1:${server.port}', '/latest');
+        await Future.wait([stale, engine.open(latest, fileName: 'latest.wav', play: false)]);
+        expect(await engine.getProperty('path'), latest.toString());
+        expect(requests, isNot(contains('/stale')));
+
+        // Files that replace each other at any moment of the steps.
+        for (var i = 0; i < 12; i++) {
+          await engine.open(
+            Uri.http('127.0.0.1:${server.port}', '/$i'),
+            fileName: 'a.ts',
+            play: false,
+            start: Duration(seconds: 200 + 10 * i),
+          );
+          await engine.play();
+          await Future<void>.delayed(Duration(milliseconds: 25 * i));
+        }
+        // The last one can have arrived already.
+        if (engine.position == Duration.zero) await engine.positionStream.first.timeout(const Duration(seconds: 10));
+        expect(engine.position.inMilliseconds, inInclusiveRange(309900, 312000));
+        expect(engine.playing, isTrue);
+        expect(await engine.getProperty('hr-seek-demuxer-offset'), startsWith('3'));
+        expect(double.parse(await engine.getProperty('demuxer-readahead-secs')), greaterThan(0));
+        await engine.dispose();
+        await server.close(force: true);
+      });
+    },
+    skip: _missing() != null,
+    timeout: const Timeout(Duration(seconds: 60)),
+  );
 }
