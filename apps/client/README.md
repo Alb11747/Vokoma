@@ -36,7 +36,7 @@ lib/api/          Server API client, token storage, and the loopback media proxy
 lib/engine/       PlayerEngine and MpvEngine — the only code that touches mpv/media_kit
 lib/sync/         Watch state: the local database, merging, and the exchange with the server
 lib/features/     login, browser (with the start screen), bookmarks (of all videos), downloads, benchmark, player (touch interface in player/touch)
-lib/platform/     Calls into the native runners (Windows fullscreen, PlayerHost.kt on Android)
+lib/platform/     Calls into the native runners (window modes on Windows, PlayerHost.kt on Android)
 windows/          Runner; libmpv.cmake pins the bundled libmpv
 test/             Unit tests, with a fake server in test/fake_server.dart
 ```
@@ -115,6 +115,12 @@ The player then says that there is no connection and closes the proxy. It opens 
 **Subtitles on Android.** libass finds no system fonts there, so subtitles without embedded fonts were invisible. The engine links the system's Roboto into a folder of its own for libass. Roboto has no Japanese characters, so Japanese text needs embedded fonts.
 
 **Metered networks.** `PlayerHost.kt` reports the default network with the same test as Wi-Fi-only downloads (`allowed` in `DownloadQueue.kt`), so Ethernet also counts as metered. When streaming is not allowed, the player closes the media proxy, because a paused mpv keeps reading ahead, and opens the file again at the same place once it is allowed. On Android the read-ahead is 64 MB in memory. media_kit's default is a disk cache without a limit, which copied a whole 312 MB test file within about two minutes. Windows still uses that default.
+
+**Picture-in-picture on Windows.** The app's window is normal, fullscreen or picture-in-picture, never two at once. `AppWindow.setMode` asks for a mode, and `flutter_window.cpp` does the rest. It saves the normal window (place, styles, always-on-top) when leaving it and goes through it on every change. It also restores it when a change fails and when the player closes. If restoring itself fails, the window counts as still being in the old mode: the saved window and the exit button stay, it no longer returns to letting clicks through, and Esc or the button tries again. So leaving picture-in-picture always leads to the normal window, also if it was entered from fullscreen.
+
+The small window is borderless and always on top, and clicks go to what is behind it. Its opacity is in the ⋮ menu. While Ctrl and the left Alt key are held it is solid: drag it anywhere, or resize it at its edges. The right Alt key does not count, because AltGr looks like Ctrl+Alt. The "Exit PiP" button always takes clicks, also while another app has the focus. With the keyboard, switch to Vokoma and press Esc.
+
+A window that lets clicks through gets no input, so a timer asks Windows 20 times per second whether the two keys are down, only in this mode. There is no keyboard hook. While an app that runs as administrator has the focus, Windows may not report the keys; the button still works. The Flutter view covers the whole window, so it is subclassed in this mode to pass the hit test on to the window, which Windows then moves and resizes itself.
 
 **Emulator.** On an emulator without the needed OpenGL support mpv shows no picture (`eglCreateContext` errors in logcat), and opening a file again in the same player, as after a lost connection, always fails: mpv gives up a file that it loads with a video output that does not work. The first file escapes that only because media_kit sets the output after loading it. To test such flows there, pass `vo: 'null'` to `VideoControllerConfiguration` in a local build.
 

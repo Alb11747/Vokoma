@@ -23,6 +23,7 @@ class PlayerSettings extends ChangeNotifier {
 
   static const seekSeconds = [5, 10, 15, 20, 30];
   static const holdSpeeds = [1.5, 2.0, 2.5, 3.0, 4.0];
+  static const minPipOpacity = 0.3;
 
   final SharedPreferences _prefs;
 
@@ -47,6 +48,10 @@ class PlayerSettings extends ChangeNotifier {
   /// Makes quiet parts louder and loud ones quieter.
   bool get nightMode => _prefs.getBool('player.nightMode') ?? false;
   Future<void> setNightMode(bool on) => _save(_prefs.setBool('player.nightMode', on));
+
+  /// How solid the picture-in-picture window on Windows is.
+  double get pipOpacity => (_prefs.getDouble('player.pipOpacity') ?? 0.8).clamp(minPipOpacity, 1.0);
+  Future<void> setPipOpacity(double opacity) => _save(_prefs.setDouble('player.pipOpacity', opacity));
 
   OnStart get onStart => OnStart.values.asNameMap()[_prefs.getString('start.open')] ?? OnStart.lastAnywhere;
   Future<void> setOnStart(OnStart value) => _save(_prefs.setString('start.open', value.name));

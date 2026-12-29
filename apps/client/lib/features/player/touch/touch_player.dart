@@ -49,10 +49,11 @@ class TouchPlayer extends StatefulWidget {
   final Widget? chatButton;
   final List<double> heatmap;
 
-  /// Only the picture is drawn then; Android draws the buttons.
+  /// Only the picture is drawn then; the system or the Windows runner draws the
+  /// buttons.
   final bool inPictureInPicture;
 
-  /// Null where the phone has no picture-in-picture.
+  /// Null where there is no picture-in-picture.
   final VoidCallback? onPictureInPicture;
 
   /// Null where the screen does not turn.
@@ -281,6 +282,8 @@ class _TouchPlayerState extends State<TouchPlayer> implements TouchActions {
         unawaited(_controller.setNight(night));
         unawaited(widget.settings.setNightMode(night));
       },
+      pipOpacity: _desktop && widget.onPictureInPicture != null ? widget.settings.pipOpacity : null,
+      onPipOpacity: (opacity) => unawaited(widget.settings.setPipOpacity(opacity)),
     ),
   );
 
