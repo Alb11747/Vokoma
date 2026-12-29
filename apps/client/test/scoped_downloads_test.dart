@@ -158,6 +158,53 @@ void main() {
     expect(ids(), ['b', 'c']);
   });
 
+  for (final watched in [true, false]) {
+    test('acknowledging watched=$watched between pages invalidates the earlier flag', () async {
+      final show = await resolve();
+      downloads.setConsent(show, true);
+      downloads.state['count'] = 1;
+      store.mark('b', watched: watched);
+      final sent = store.unsent().ids;
+      expect(sent, hasLength(1));
+      var acknowledged = false;
+      var starts = 0;
+      respond = (uri) {
+        if (uri.queryParameters['cursor'] == null) {
+          starts++;
+          return page([
+            file('a', 1),
+            {...file('b', 2), 'watched': acknowledged ? watched : !watched},
+          ], 'next');
+        }
+        if (!acknowledged) {
+          store.apply({'cursor': 1, 'items': [], 'more': true, 'trackPrefs': []}, sent: sent, clockOffset: 0);
+          acknowledged = true;
+          expect(store.pendingMarks(), isEmpty);
+        }
+        return page([file('c', 3)]);
+      };
+      await downloads.prefetchScope(api, 'a', show);
+      expect(starts, 2);
+      expect(calls, hasLength(1));
+      expect(ids(), [watched ? 'c' : 'b']);
+    });
+  }
+
+  test('continuing sync cannot cause an unbounded restart or a stale enqueue', () async {
+    final show = await resolve();
+    downloads.setConsent(show, true);
+    var requests = 0;
+    respond = (_) {
+      requests++;
+      if (requests > 2) fail('Unbounded candidate requests');
+      store.mark('b', watched: true);
+      store.apply({'cursor': requests, 'items': [], 'trackPrefs': []}, sent: store.unsent().ids, clockOffset: 0);
+      return page(candidates);
+    };
+    await expectLater(downloads.prefetchScope(api, 'a', show), throwsStateError);
+    expect(calls, isEmpty);
+  });
+
   test('manual and folder commands omit automatic', () async {
     const place = MediaPlace('r', 'folder');
     final key = folderKey(place);
@@ -191,6 +238,7 @@ void main() {
           ]);
     await downloads.prefetchScope(api, 'a', channel);
     expect(ids(), ['b', 'c']);
+    expect(calls.single['smaller'], isFalse);
     store.mark('alt', watched: false);
     await downloads.prefetchScope(api, 'a', channel);
     expect(ids(), ['a', 'b']);
@@ -227,6 +275,7 @@ void main() {
       );
       expect(ids(), ['a']);
       expect(queued().single['copySize'], 25);
+      expect(calls.last['smaller'], isTrue);
     }
     expect(await downloads.prefetchScope(api, 'a', channel, listing: [listing]), 0);
     expect(ids(), ['a', 'b']);

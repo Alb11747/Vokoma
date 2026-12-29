@@ -70,6 +70,8 @@ extension ScopedDownloads on Downloads {
     if (!allowed()) return 0;
     final anchor = _store.resolve(itemId);
     if (anchor.startsWith('file:')) return 0;
+    var revision = _store.watchRevision;
+    var restarted = false;
     final files = <Json>[];
     final variants = <String, Map<String, bool>>{};
     final cursors = <String>{};
@@ -83,6 +85,19 @@ extension ScopedDownloads on Downloads {
         rethrow;
       }
       if (!allowed() || DownloadScope._read(page['scope'] as Json)._key != scope._key) return 0;
+      // Sync can acknowledge an edit before returning the confirmed item.
+      // Re-read earlier pages whose flags predate that acknowledgment. If
+      // sync is still changing the window, defer until the next playback.
+      if (revision != _store.watchRevision) {
+        if (restarted) throw StateError('Watch state changed during download selection');
+        restarted = true;
+        revision = _store.watchRevision;
+        files.clear();
+        variants.clear();
+        cursors.clear();
+        cursor = null;
+        continue;
+      }
       for (final row in (page['candidates'] as List).cast<Json>()) {
         files.add(scope._file(row));
         final id = row['itemId'] as String;
@@ -101,10 +116,13 @@ extension ScopedDownloads on Downloads {
       final selected = window.files;
       final total = selected.length;
       if (total == 0) return 0;
-      if (scope.kind == 'stream' && smaller) {
+      final preferSmaller = scope.kind == 'stream' ? smaller : null;
+      if (preferSmaller == true) {
         // A probe can open remote media before Android checks the network.
         // Use only a cached estimate for this exact file, never silently
         // substitute a full-size recording when the estimate is missing.
+        // Listing estimates are provisional. Android refuses automatic
+        // fallback to the original if the server cannot make the copy.
         for (final file in selected) {
           file['copySize'] ??= listing
               ?.where(
@@ -118,7 +136,9 @@ extension ScopedDownloads on Downloads {
         }
         selected.removeWhere((file) => (file['copySize'] as int? ?? 0) <= 0);
       }
-      if (selected.isNotEmpty && allowed()) await command('enqueue', {'automatic': true, 'files': selected});
+      if (selected.isNotEmpty && allowed()) {
+        await command('enqueue', {'automatic': true, 'smaller': ?preferSmaller, 'files': selected});
+      }
       return total - selected.length;
     }
   }
