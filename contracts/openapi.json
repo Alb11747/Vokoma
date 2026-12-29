@@ -13,7 +13,14 @@
       "browserSession": {
         "type": "apiKey",
         "in": "cookie",
-        "name": "__Host-vokoma"
+        "name": "__Host-vokoma",
+        "description": "Use the session cookie without Authorization. Cookie-authenticated writes require an Origin matching the configured HTTPS browserOrigin exactly. GET and HEAD may omit Origin."
+      },
+      "browserDevice": {
+        "type": "apiKey",
+        "in": "header",
+        "name": "X-Vokoma-Device",
+        "description": "The deviceId returned by GET /api/auth/session for this tab. A missing or mismatched ID returns 401 without applying changes or clearing the cookie."
       }
     },
     "schemas": {}
@@ -90,6 +97,28 @@
                   "platform"
                 ]
               }
+            },
+            "application/x-www-form-urlencoded": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "username",
+                  "password"
+                ],
+                "properties": {
+                  "username": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 256
+                  },
+                  "password": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 4096
+                  }
+                }
+              }
             }
           }
         },
@@ -124,6 +153,29 @@
                     "deviceId"
                   ],
                   "additionalProperties": false
+                }
+              }
+            }
+          },
+          "303": {
+            "description": "Browser forms only. Invalid credentials and rate limits redirect only when Accept explicitly permits text/html. Otherwise they return JSON with 401 or 429. Origin failures remain 403.",
+            "headers": {
+              "Location": {
+                "required": true,
+                "description": "Success redirects to /. Invalid credentials redirect to /login.html#invalid and rate limits to /login.html#limited.",
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "/",
+                    "/login.html#invalid",
+                    "/login.html#limited"
+                  ]
+                }
+              },
+              "Set-Cookie": {
+                "description": "Success only. Sets the host-only __Host-vokoma cookie with Secure, HttpOnly, SameSite=Strict, Path=/ and a rolling 365-day lifetime. Error redirects leave the cookie unchanged.",
+                "schema": {
+                  "type": "string"
                 }
               }
             }
@@ -352,7 +404,8 @@
               }
             }
           }
-        }
+        },
+        "description": "Native JSON login returns tokens with 200 and rejects Origin and Fetch Metadata headers. Browser forms require Origin matching the configured HTTPS browserOrigin exactly. Successful forms replace any presented browser session and return 303 without tokens in the body."
       }
     },
     "/api/auth/session": {
@@ -606,7 +659,8 @@
               }
             }
           }
-        }
+        },
+        "description": "Returns the current browser deviceId using the session cookie alone. Origin may be omitted on GET and HEAD. When present it must match browserOrigin exactly."
       }
     },
     "/api/auth/refresh": {
@@ -897,7 +951,7 @@
       "post": {
         "responses": {
           "204": {
-            "description": "Device revoked; no response body"
+            "description": "Device revoked and browser cookie expired for cookie requests; no response body"
           },
           "400": {
             "description": "Default Response",
@@ -1123,7 +1177,17 @@
               }
             }
           }
-        }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "browserSession": [],
+            "browserDevice": []
+          }
+        ],
+        "description": "Native clients use bearer authentication. Browser clients must send the session cookie, X-Vokoma-Device and an Origin matching the configured HTTPS browserOrigin exactly."
       }
     },
     "/api/roots": {
@@ -7592,7 +7656,7 @@
     },
     "/api/sync": {
       "post": {
-        "description": "Sends this device's changes and returns every item and track preference that changed after `since`. Items are complete: replace the local copy, then apply unsent changes on top. Sending a change again is safe.",
+        "description": "Sends this device's changes and returns every item and track preference that changed after `since`. Items are complete: replace the local copy, then apply unsent changes on top. Sending a change again is safe. Retry changes only for the same device. Never replay an old tab's changes under a replacement device ID. Native clients use bearer authentication. Browser clients must send the session cookie, X-Vokoma-Device and an Origin matching the configured HTTPS browserOrigin exactly.",
         "requestBody": {
           "required": true,
           "content": {
@@ -8641,7 +8705,16 @@
               }
             }
           }
-        }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "browserSession": [],
+            "browserDevice": []
+          }
+        ]
       }
     }
   },
