@@ -270,10 +270,10 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     setState(() => _blocked = (position: widget.start, play: widget.play, audio: null, subtitle: null, why: why));
   }
 
-  void _saveTracks() {
+  void _saveTracks(void Function(TrackPreference) edit) {
     final place = widget.place;
     if (place == null) return;
-    widget.sync.store.saveTracks(place.rootId, place.folder, _controller.trackPreference, itemId: widget.itemId);
+    widget.sync.store.editTracks(place, widget.itemId, edit);
     unawaited(widget.sync.sync());
   }
 

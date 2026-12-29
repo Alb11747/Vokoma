@@ -27,7 +27,14 @@ class PlayerController {
   final TrackPreference trackPreference;
 
   /// Called after the user changed [trackPreference].
-  final VoidCallback? onTracksChosen;
+  final void Function(void Function(TrackPreference) edit)? onTracksChosen;
+
+  // Playback may have started with a folder fallback. Persist only what the
+  // user chose, even when it equals the fallback that was already playing.
+  void _choose(void Function(TrackPreference) edit) {
+    edit(trackPreference);
+    onTracksChosen?.call(edit);
+  }
 
   /// Called for every seek before it is sent, also with each place the finger
   /// passes on the seek bar ([scrubbing]).
@@ -304,8 +311,7 @@ class PlayerController {
   Future<void> switchAudioLanguage() async {
     final language = switchTarget(engine.tracks);
     if (language == null) return;
-    trackPreference.audioLanguage = language;
-    onTracksChosen?.call();
+    _choose((tracks) => tracks.audioLanguage = language);
     await _select(chooseTracks(engine.tracks, preference: trackPreference));
   }
 
@@ -342,8 +348,7 @@ class PlayerController {
   /// the user has chosen some for that language before.
   Future<void> pickAudio(MediaTrack track) async {
     final language = languageOf(track);
-    trackPreference.audioLanguage = language;
-    onTracksChosen?.call();
+    _choose((tracks) => tracks.audioLanguage = language);
     await selectAudio(track.id);
     if (trackPreference.subtitles.containsKey(language ?? '')) {
       final subtitle = chooseSubtitle(engine.tracks, track, preference: trackPreference);
@@ -354,11 +359,9 @@ class PlayerController {
   /// Shows [track], or none, and remembers it for the current audio language.
   Future<void> pickSubtitle(MediaTrack? track) async {
     final audio = selected(engine.tracks, TrackKind.audio);
-    trackPreference.subtitles[(audio == null ? null : languageOf(audio)) ?? ''] = describeSubtitle(
-      track,
-      engine.tracks,
-    );
-    onTracksChosen?.call();
+    final language = (audio == null ? null : languageOf(audio)) ?? '';
+    final subtitle = describeSubtitle(track, engine.tracks);
+    _choose((tracks) => tracks.subtitles[language] = subtitle);
     await engine.selectTrack(TrackKind.subtitle, track?.id);
   }
 
