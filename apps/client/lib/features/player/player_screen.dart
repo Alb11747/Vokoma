@@ -610,7 +610,8 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
           Navigator.of(context).maybePop();
         }
       case SeekSection() || ToggleAudioLanguage() || CycleAudio():
-        if (!_opened || _blocked != null || isRepeat) break;
+        // Recovery clears the block before the engine restores the tracks.
+        if (!_opened || _pending != null || _blocked != null || isRepeat) break;
         final bookmarks = _bookmarks.value.map((b) => Duration(milliseconds: b.positionMs));
         unawaited(_controller.perform(action, bookmarks: bookmarks).then(_flashOsd));
       case AddBookmark():
