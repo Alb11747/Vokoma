@@ -41,6 +41,7 @@ class TouchPlayer extends StatefulWidget {
     this.onBookmarks,
     this.previews,
     this.showControls = false,
+    this.offer,
   });
 
   final PlayerController controller;
@@ -77,6 +78,10 @@ class TouchPlayer extends StatefulWidget {
 
   /// Start with the controls on screen, for a video that opens paused.
   final bool showControls;
+
+  /// A question at the top of the video. It is out of sight while controls or
+  /// labels need the room, which a video beside the chat has only once.
+  final Widget? offer;
 
   static const hideAfter = Duration(seconds: 4);
 
@@ -186,7 +191,7 @@ class _TouchPlayerState extends State<TouchPlayer> implements TouchActions {
   }
 
   void _updateSection() {
-    final section = skipAt(_sections, _controller.position);
+    final section = skipAt(_sections, _controller.localPosition);
     if (section?.start == _section?.start && section?.label == _section?.label) return;
     _sectionTimer?.cancel();
     setState(() {
@@ -283,6 +288,12 @@ class _TouchPlayerState extends State<TouchPlayer> implements TouchActions {
         unawaited(_controller.setNight(night));
         unawaited(widget.settings.setNightMode(night));
       },
+      onAutoSpeed: _controller.auto == null
+          ? null
+          : (on) {
+              _controller.autoSpeed = on;
+              unawaited(widget.settings.setAutoSpeed(on));
+            },
       pipOpacity: _desktop && widget.onPictureInPicture != null ? widget.settings.pipOpacity : null,
       onPipOpacity: (opacity) => unawaited(widget.settings.setPipOpacity(opacity)),
     ),
@@ -360,7 +371,7 @@ class _TouchPlayerState extends State<TouchPlayer> implements TouchActions {
                     padding: const EdgeInsets.only(bottom: 100),
                     child: FilledButton.tonal(
                       onPressed: () {
-                        _controller.touchSeek(section.end, mode: SeekMode.exact);
+                        _controller.touchSeek(_controller.offset + section.end, mode: SeekMode.exact);
                         _updateSection();
                       },
                       child: Text(section.label),
@@ -369,6 +380,12 @@ class _TouchPlayerState extends State<TouchPlayer> implements TouchActions {
                 ),
               ),
           ],
+          if (widget.offer case final offer?)
+            Visibility(
+              visible: !bare && !_controls && !_holding && _jump == null && (section == null || !_sectionIsNew),
+              maintainState: true,
+              child: offer,
+            ),
         ],
       );
       if (!_desktop) return layers;
@@ -500,14 +517,16 @@ class _TouchPlayerState extends State<TouchPlayer> implements TouchActions {
       stream: _engine.positionStream,
       builder: (context, _) {
         final position = _controller.position;
-        final chapter = chapterAt(_engine.chapters, position)?.title ?? '';
+        final chapter = chapterAt(_controller.chapters, position)?.title ?? '';
         return Column(
           mainAxisSize: MainAxisSize.min,
           children: [
             SeekBar(
               position: position,
-              duration: _engine.duration,
-              chapters: _engine.chapters,
+              duration: _controller.duration,
+              chapters: _controller.chapters,
+              timeline: _controller.timeline,
+              activePart: _controller.activePart,
               watched: widget.watched?.value ?? const [],
               bookmarks: widget.bookmarks?.value ?? const [],
               heatmap: widget.heatmap,
@@ -535,7 +554,7 @@ class _TouchPlayerState extends State<TouchPlayer> implements TouchActions {
                   child: IgnorePointer(
                     child: Text(
                       [
-                        '${formatDuration(position)} / ${formatDuration(_engine.duration)}',
+                        '${formatDuration(position)} / ${formatDuration(_controller.duration)}',
                         if (chapter.isNotEmpty) chapter,
                       ].join('  ·  '),
                       maxLines: 1,

@@ -2,7 +2,33 @@ import 'package:flutter/material.dart';
 
 import '../../format.dart';
 import '../../sync/watch_state.dart';
-import '../player/player_settings.dart';
+import '../player/broadcast.dart';
+import '../player/on_start.dart';
+
+/// Display-only projection. Keep the original item as the lookup key so
+/// lastHere still finds the group even if another device moved to a sibling.
+List<WatchItem> projectRecent(List<WatchItem> recent, Map<String, BroadcastTimeline> groups) => [
+  for (final item in recent)
+    if (groups[item.itemId] case final group?) _BroadcastCard(item, group, group.latestPosition(recent)!) else item,
+];
+
+class _BroadcastCard extends WatchItem {
+  _BroadcastCard(WatchItem item, this.group, ({int ms, int at}) position)
+    : super(
+        itemId: item.itemId,
+        name: item.name,
+        file: item.file,
+        place: item.place,
+        position: position,
+        durationMs: group.durationMs,
+        watched: group.watched,
+      );
+
+  final BroadcastTimeline group;
+
+  @override
+  bool get continuable => !group.completeAt(position!.ms);
+}
 
 /// What the start screen offers to go on with: the last unfinished stream and
 /// the last unfinished anime, movie or episode, the most recent first.

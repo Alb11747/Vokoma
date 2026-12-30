@@ -58,7 +58,7 @@ typedef ChangeBatch = ({List<int> ids, List<Map<String, Object?>> changes, bool 
 ///
 /// Calls are synchronous. Browser storage must also flush to IndexedDB.
 class WatchStore extends ChangeNotifier {
-  WatchStore(this._db) {
+  WatchStore(this._db, [this._owner]) {
     final version = _db.userVersion;
     if (version > _version) throw StateError('The watch state was written by a newer version of the app');
     if (version < 1) {
@@ -147,6 +147,9 @@ CREATE TABLE known_file(
   final CommonDatabase _db;
 
   void close() => _db.close();
+  final (Uri, String?)? _owner;
+
+  bool belongsTo(Uri server, String? username) => _owner == null || _owner == (server, username);
 
   @visibleForTesting
   CommonDatabase get database => _db;
@@ -183,6 +186,25 @@ CREATE TABLE known_file(
   Object? _meta(String key) => _db.select('SELECT value FROM meta WHERE key=?', [key]).firstOrNull?['value'];
   void _setMeta(String key, Object? value) =>
       _db.execute('INSERT OR REPLACE INTO meta(key,value) VALUES(?,?)', [key, value]);
+
+  // Local to this server and account. Keep the display metadata with the
+  // decision so settings can list and revoke it without contacting the server.
+  Map<String, dynamic>? downloadDecision(String key) {
+    final raw = _meta('download:$key') as String?;
+    return raw == null ? null : jsonDecode(raw) as Map<String, dynamic>;
+  }
+
+  Iterable<Map<String, dynamic>> get downloadDecisions => _db
+      .select("SELECT value FROM meta WHERE key GLOB 'download:*'")
+      .map((row) => jsonDecode(row['value'] as String) as Map<String, dynamic>);
+
+  void saveDownloadDecision(String key, Map<String, dynamic>? decision) {
+    if (decision == null) {
+      _db.execute('DELETE FROM meta WHERE key=?', ['download:$key']);
+    } else {
+      _setMeta('download:$key', jsonEncode(decision));
+    }
+  }
 
   /// The last change number seen from the server.
   int get cursor => _meta('cursor') as int? ?? 0;
@@ -286,6 +308,21 @@ CREATE TABLE known_file(
     ]);
     return applyChanges(_item(row, ranges: true), changes.map(_change), clockOffset: clockOffset);
   }
+
+  /// Candidate pages have fresher watched flags than our last sync. Only
+  /// locally pending edits should override those flags. A reset wins a tie.
+  Map<String, bool> pendingMarks() => {
+    for (final row in _db.select("""
+SELECT item_id,type FROM change WHERE type IN ('markWatched','markUnwatched')
+ORDER BY at, type='markUnwatched'
+"""))
+      row['item_id'] as String: row['type'] == 'markWatched',
+  };
+
+  /// Watched editions that may no longer appear in the candidate listing.
+  List<WatchItem> seriesHistory(String rootId, String key) => _withoutRanges(
+    _db.select("SELECT * FROM described_item WHERE root_id=? AND json_extract(series,'\$.key')=?", [rootId, key]),
+  );
 
   /// The items of a folder that have any state, without their ranges.
   Map<String, WatchItem> folder(String rootId, String folder) => {
@@ -508,9 +545,19 @@ UNION ALL SELECT choice FROM series_pref WHERE series_key=? LIMIT 1
     required Duration position,
     required Duration duration,
     List<({int startMs, int endMs, RangeKind kind})> seen = const [],
+  }) => saveBroadcastProgress(itemId, position: position, duration: duration, seenByItem: {itemId: seen});
+
+  /// Saves one resume point and all ranges since the last save atomically.
+  /// [position] and [duration] are local to the active part [itemId]. Each
+  /// range is local to its owner, which may have no resume point of its own.
+  void saveBroadcastProgress(
+    String itemId, {
+    required Duration position,
+    required Duration duration,
+    required Map<String, List<({int startMs, int endMs, RangeKind kind})>> seenByItem,
   }) {
-    final id = resolve(itemId);
     _transaction(() {
+      final id = resolve(itemId);
       final known = _db.select('SELECT duration FROM item WHERE id=?', [id]).firstOrNull?['duration'] as int? ?? 0;
       final durationMs = max(known, duration.inMilliseconds);
       // A new number each time: the old one may be on its way to the server.
@@ -519,8 +566,11 @@ UNION ALL SELECT choice FROM series_pref WHERE series_key=? LIMIT 1
         'positionMs': max(0, position.inMilliseconds),
         'durationMs': durationMs > 0 && durationMs + 5000 >= position.inMilliseconds ? durationMs : null,
       });
-      for (final range in seen) {
-        _addRange(id, range.kind, range.startMs, range.endMs);
+      for (final entry in seenByItem.entries) {
+        final owner = entry.key == itemId ? id : resolve(entry.key);
+        for (final range in entry.value) {
+          _addRange(owner, range.kind, range.startMs, range.endMs);
+        }
       }
       _setMeta('lastItem', id);
     });
@@ -740,6 +790,11 @@ SELECT v.*,i.* FROM visible v LEFT JOIN described_item i ON i.id=v.item_id
     return (ids: ids, changes: changes, more: false);
   }
 
+  // Unlike the server cursor this also advances for acknowledgments whose
+  // confirmed items may still be on a later sync page.
+  int _watchRevision = 0;
+  int get watchRevision => _watchRevision;
+
   /// Acknowledge supported changes by outbox number so edits made during
   /// the request stay queued. True means sync needs another request for a
   /// backfill or for changes that are now ready to send.
@@ -851,6 +906,7 @@ SELECT v.*,i.* FROM visible v LEFT JOIN described_item i ON i.id=v.item_id
       _setMeta('seriesCursor', cursor);
       _setMeta('clockOffset', clockOffset);
     });
+    if (sent.isNotEmpty || (answer['items'] as List).isNotEmpty) _watchRevision++;
     notifyListeners();
     return moved;
   }

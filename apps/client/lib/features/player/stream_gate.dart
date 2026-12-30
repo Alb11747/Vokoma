@@ -5,7 +5,7 @@
 class StreamGate {
   StreamGate({required this.streaming, required this.alwaysAllow, this.unmetered});
 
-  final bool streaming;
+  bool streaming;
   bool alwaysAllow;
   bool _consent = false;
 

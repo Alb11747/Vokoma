@@ -5,6 +5,19 @@ import 'package:vokoma/features/player/hotkeys.dart';
 typedef K = LogicalKeyboardKey;
 
 void main() {
+  test('only global numpad 1–6 use the plain jump and configured speed step', () {
+    const steps = KeySteps(seek: Duration(seconds: 10), speed: 0.25);
+    expect(numpadAction(0, steps), isNull);
+    expect(numpadAction(1, steps), const SeekBy(Duration(seconds: -10)));
+    expect(numpadAction(2, steps), const TogglePlay());
+    expect(numpadAction(3, steps), const SeekBy(Duration(seconds: 10)));
+    expect(numpadAction(4, steps), const ChangeSpeed(-0.25));
+    expect(numpadAction(5, steps), const ToggleNormalSpeed());
+    expect(numpadAction(6, steps), const ChangeSpeed(0.25));
+    expect(numpadAction(7, steps), isNull);
+    expect(actionFor(K.numpad2), isNull);
+  });
+
   const left = K.arrowLeft, right = K.arrowRight;
 
   test('arrow seek sizes: 5 s, Shift 30 s, Ctrl 90 s, Alt 1 s', () {

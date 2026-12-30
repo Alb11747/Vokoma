@@ -15,10 +15,10 @@ class Previews(private val api: ServerApi, private val fetch: Fetch) {
      * Asks about every download without them that is not in [asked]. [lock] guards
      * [queue]. Throws only if the session is lost or the job has to end.
      */
-    fun talk(queue: DownloadQueue, asked: MutableSet<JSONObject>, lock: Any, locked: (() -> Unit) -> Unit) {
+    fun talk(queue: DownloadQueue, asked: MutableSet<JSONObject>, lock: Any, automatic: Boolean = false, locked: (() -> Unit) -> Unit) {
         while (true) {
             val row = synchronized(lock) {
-                queue.withoutPreviews(System.currentTimeMillis()).firstOrNull { row -> asked.none { it === row } }
+                queue.withoutPreviews(System.currentTimeMillis(), automatic).firstOrNull { row -> asked.none { it === row } }
             } ?: return
             asked.add(row)
             val answer = try {
@@ -33,21 +33,32 @@ class Previews(private val api: ServerApi, private val fetch: Fetch) {
             locked { plan = queue.previews(row, answer.body.takeIf { answer.status == 200 }, System.currentTimeMillis()) }
             val destination = plan ?: continue
             val url = api.url("previews", answer.body!!.getString("previewId"), "content")
+            // A blocked read can fail after Android stops the job. Persist the
+            // retry before checking the job lease, unless the file is gone.
+            fun interrupted(): Boolean = synchronized(lock) {
+                if (!queue.wants(row, destination)) return@synchronized false
+                queue.previewsInterrupted(row)
+                true
+            }
             try {
                 fetch(row, url, images!!.getLong("sizeBytes"), destination)
             } catch (e: Stopped) {
-                // The user can have deleted the download. Otherwise the job ends.
-                if (synchronized(lock) { queue.wants(row, destination) }) throw e
+                if (interrupted()) throw e
                 continue
             } catch (e: DownloadError) {
                 // For example removed on the server in this moment. Ask tomorrow.
                 continue
             } catch (e: IOException) {
-                // This must not stop the videos behind it in the queue.
-                locked { queue.previewsInterrupted(row) }
+                val wanted = interrupted()
+                // Propagate cancellation, but let a live job continue with videos.
+                locked {}
+                if (!wanted) continue
                 return
             }
-            locked { queue.previewsSaved(row) }
+            // The rename already succeeded. Record it even if Android stopped
+            // this job, then honor cancellation before asking for another file.
+            synchronized(lock) { queue.previewsSaved(row, destination) }
+            locked {}
         }
     }
 }

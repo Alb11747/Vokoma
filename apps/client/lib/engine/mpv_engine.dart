@@ -465,11 +465,11 @@ class MpvEngine implements DirectSeekEngine {
 
   @override
   Future<void> seekAndSettle(Duration position, {SeekMode mode = SeekMode.responsive}) async {
+    final replaced = _replaced();
     await _inTurn(() async {
       final how = _resolve(mode);
       // Not after the end: see [_seekFromEnd].
       if (_direct && !_offsetOverridden && !_player.state.completed) {
-        final replaced = _replaced();
         final cached = isCached(await _get('demuxer-cache-state'), position);
         if (replaced()) return false;
         if (!cached) return _inSteps(() => _seekDirectly(position, how, replaced), replaced);
@@ -489,7 +489,10 @@ class MpvEngine implements DirectSeekEngine {
             : _command(seekCommand(position, relative: false, mode: how)),
       );
       // mpv may have told only the target so far.
-      if (shown) _emit(_positionController, _position = await currentPosition());
+      if (shown && !replaced()) {
+        final landed = await currentPosition();
+        if (!replaced()) _emit(_positionController, _position = landed);
+      }
       return shown;
     });
   }

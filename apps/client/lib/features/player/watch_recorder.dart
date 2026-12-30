@@ -21,17 +21,18 @@ class WatchRecorder {
     _controller.seekTarget.addListener(_landed);
     _subscriptions = [
       engine.positionStream.listen((position) {
-        if (!_live) return;
-        _tracker.position(position, playing: engine.playing, speed: engine.speed);
+        if (!_live || _controller.timeline != null && _controller.scrubbing) return;
+        _tracker.position(_controller.globalSample(position), playing: engine.playing, speed: engine.speed);
         // The position still moves a little after a pause, and with frame
         // steps. Saved only when the app is left, maybe hours later, it would
         // count as newer than what another device did in between.
         if (!engine.playing && _touched) _saveSoon();
       }),
       engine.seekingStream.listen((seeking) {
+        if (!_recording) return;
         _tracker.seeking = seeking;
         if (!seeking && _transport != null && _live && _transport!.settled) {
-          _tracker.position(engine.position, playing: engine.playing, speed: engine.speed);
+          _tracker.position(_controller.globalSample(engine.position), playing: engine.playing, speed: engine.speed);
         }
       }),
       engine.playingStream.listen(_onPlaying),
@@ -61,7 +62,7 @@ class WatchRecorder {
 
   /// Both run only while the video plays. Everything else that changes the
   /// place saves by itself.
-  Timer? _save;
+  Timer? _saveTimer;
   Timer? _send;
   bool _recording = false;
   final bool Function()? canRecord;
@@ -73,6 +74,7 @@ class WatchRecorder {
   TransportPlayback? _transport;
   Duration? _jumpFrom;
   Duration? _saved;
+  String? _savedOwner;
 
   /// Seen but not saved because of an error. The next save tries again.
   List<SeenRange> _unsaved = const [];
@@ -92,15 +94,22 @@ class WatchRecorder {
 
   /// Call before the file is closed or opened again. Saves first.
   void stop() {
-    save();
+    // A switch can close the old owner before the finger lifts. Flush
+    // what actually played there, without saving a tentative scrub frame.
+    if (_controller.scrubOrigin case final origin?) {
+      _save(at: origin);
+    } else {
+      save();
+    }
+    _settle?.cancel();
     _recording = false;
     _stopTimers();
   }
 
   void _stopTimers() {
-    _save?.cancel();
+    _saveTimer?.cancel();
     _send?.cancel();
-    _save = _send = null;
+    _saveTimer = _send = null;
   }
 
   void _onPlaying(bool playing) {
@@ -108,7 +117,7 @@ class WatchRecorder {
     _tracker.playingChanged();
     if (playing) {
       _touched = true;
-      _save ??= Timer.periodic(saveEvery, (_) => save());
+      _saveTimer ??= Timer.periodic(saveEvery, (_) => save());
       _send ??= Timer.periodic(sendEvery, (_) => saveAndSend());
     } else {
       _stopTimers();
@@ -135,7 +144,7 @@ class WatchRecorder {
       _saveSoon();
       return;
     }
-    scrubbing ? _tracker.scrub() : _tracker.jump(from, to);
+    scrubbing ? _tracker.scrub(to) : _tracker.jump(from, to, absolute: _controller.timeline != null);
     // While the finger moves nothing is saved: the user may still go back.
     if (!scrubbing) save(at: to);
     _saveSoon();
@@ -155,9 +164,16 @@ class WatchRecorder {
   }
 
   void save({Duration? at}) {
-    if (!_live || !_touched || _controller.scrubbing) return;
+    if (!_controller.scrubbing) _save(at: at);
+  }
+
+  void _save({Duration? at}) {
+    if (!_live || !_touched) return;
+    final timeline = _controller.timeline;
     if (_transport != null && (!_transport!.settled || _controller.seekTarget.value != null)) return;
-    final position = _transport == null ? at ?? _controller.position : _controller.engine.position;
+    final position = _transport == null
+        ? at ?? (timeline == null ? _controller.position : _controller.actualPosition)
+        : _controller.globalSample(_controller.engine.position);
     var seen = [..._unsaved, ..._tracker.take()];
     if (_jumpFrom case final from?) {
       _jumpFrom = null;
@@ -168,7 +184,9 @@ class WatchRecorder {
     // Chrome can report a continuous buffered range across missing pictures,
     // even if a throttled tab receives no events during the entire gap.
     if (_transport case final transport?) {
-      for (final gap in transport.gaps) {
+      for (final local in transport.gaps) {
+        final offset = _controller.offset.inMilliseconds;
+        final gap = (startMs: local.startMs + offset, endMs: local.endMs + offset);
         seen = [
           for (final range in seen)
             if (range.endMs <= gap.startMs || range.startMs >= gap.endMs)
@@ -180,10 +198,21 @@ class WatchRecorder {
         ];
       }
     }
-    if (seen.isEmpty && position == _saved) return;
+    if (seen.isEmpty && position == _saved && _savedOwner == _controller.activePart?.itemId) return;
     try {
-      _sync.store.saveProgress(itemId, position: position, duration: _controller.engine.duration, seen: seen);
+      if (timeline == null) {
+        _sync.store.saveProgress(itemId, position: position, duration: _controller.engine.duration, seen: seen);
+      } else {
+        final part = _controller.activePart!;
+        _sync.store.saveBroadcastProgress(
+          part.itemId,
+          position: position - _controller.offset,
+          duration: Duration(milliseconds: part.durationMs),
+          seenByItem: timeline.split(seen),
+        );
+      }
       _saved = position;
+      _savedOwner = _controller.activePart?.itemId;
       _unsaved = const [];
     } on SqliteException catch (error) {
       // The video goes on, and the next call tries again.
@@ -199,7 +228,14 @@ class WatchRecorder {
   }
 
   void _showRanges() {
-    final now = _sync.store.item(itemId)?.ranges ?? const <WatchRange>[];
+    final timeline = _controller.timeline;
+    final now = timeline == null
+        ? _sync.store.item(itemId)?.ranges ?? const <WatchRange>[]
+        : [
+            for (final part in timeline.parts)
+              for (final local in _sync.store.item(part.itemId)?.ranges ?? const <WatchRange>[])
+                ?timeline.globalRange(part.itemId, local),
+          ];
     if (!listEquals(now, ranges.value)) ranges.value = now;
   }
 

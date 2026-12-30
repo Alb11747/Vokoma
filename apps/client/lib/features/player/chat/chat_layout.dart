@@ -4,6 +4,7 @@ import 'dart:math';
 import 'package:flutter/material.dart';
 
 import '../../../api/api.dart';
+import '../auto_speed.dart';
 import '../player_controller.dart';
 import '../player_settings.dart';
 import 'chat_panel.dart';
@@ -22,9 +23,14 @@ class ChatLayout extends StatefulWidget {
     required this.video,
     this.desktop = false,
     this.overlay,
+    this.onSpikes,
   });
 
   final Widget? overlay;
+
+  /// Gets the bursts of chat once the chat is ready. An older server does not
+  /// send them.
+  final ValueChanged<List<SpeedWindow>>? onSpikes;
   final Api api;
   final String fileId;
   final PlayerController controller;
@@ -54,7 +60,7 @@ class _ChatLayoutState extends State<ChatLayout> {
   @override
   void didUpdateWidget(ChatLayout oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (widget.enabled != oldWidget.enabled) {
+    if (widget.enabled != oldWidget.enabled || widget.fileId != oldWidget.fileId) {
       _stop();
       _state = 'none';
       _heatmap = const [];
@@ -87,6 +93,9 @@ class _ChatLayoutState extends State<ChatLayout> {
         _state = status['state'] as String;
         _heatmap = activity(counts);
       });
+      if (_state == 'ready') {
+        if (speedWindows(status['chatSpikes']) case final spikes?) widget.onSpikes?.call(spikes);
+      }
     } catch (error) {
       if (request.isCompleted) return;
       debugPrint('Chat unavailable: ${error.runtimeType}');
@@ -156,6 +165,7 @@ class _ChatLayoutState extends State<ChatLayout> {
                       left: portrait,
                       child: switch (_state) {
                         'ready' => ChatPanel(
+                          key: ValueKey(widget.fileId),
                           api: widget.api,
                           fileId: widget.fileId,
                           controller: widget.controller,
