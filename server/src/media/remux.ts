@@ -80,6 +80,7 @@ export async function remux(
   rev: string,
   startMs: number,
   remote: boolean,
+  lease?: AbortSignal,
 ) {
   const clock = m.tsClock;
   if (!clock || !m.durationMs) throw failed();
@@ -90,7 +91,7 @@ export async function remux(
   // Input seeking may skip to the next GOP. Try a wider lead once for long
   // GOPs and reconnect gaps. Never fall back to scanning a distant prefix.
   for (const lead of [6000, 30000]) {
-    if (reply.raw.destroyed) return;
+    if (lease ? lease.aborted : reply.raw.destroyed) throw failed();
     const seek = startMs > lead ? startMs + leadMs - lead : 0;
     const child = spawnFfmpeg(remuxArgs(m, seek), handle);
     child.stderr!.resume();
@@ -118,7 +119,8 @@ export async function remux(
       if (child.exitCode === null && child.signalCode === null) kill();
       stdout.destroy();
     };
-    reply.raw.once("close", cancel);
+    if (lease) lease.addEventListener("abort", cancel);
+    else reply.raw.once("close", cancel);
     let overBudget = false;
     function checkBudget() {
       if (
@@ -141,6 +143,7 @@ export async function remux(
     }
     const meter = remote ? setInterval(checkBudget, 20) : undefined;
     const startup = setTimeout(cancel, 30000);
+    const headers: Record<string, string> = {};
     async function* output() {
       let timeline: Timeline | undefined;
       let codec: string | undefined;
@@ -177,15 +180,16 @@ export async function remux(
               if (overBudget) throw failed();
               clearInterval(meter);
               clearTimeout(startup);
-              reply
-                .header("X-Vokoma-Revision", rev)
-                .header("X-Vokoma-Origin-Ms", originMs)
-                .header("X-Vokoma-First-Ms", part.firstMs)
-                .header("X-Vokoma-Duration-Ms", durationMs)
-                .header("X-Vokoma-Codecs", codec)
-                .header("X-Vokoma-Completion", "VOKE")
-                .header("X-Accel-Buffering", "no")
-                .type("video/mp4");
+              Object.assign(headers, {
+                "X-Vokoma-Revision": rev,
+                "X-Vokoma-Origin-Ms": String(originMs),
+                "X-Vokoma-First-Ms": String(part.firstMs),
+                "X-Vokoma-Duration-Ms": String(durationMs),
+                "X-Vokoma-Codecs": codec,
+                "X-Vokoma-Completion": "VOKE",
+                "X-Accel-Buffering": "no",
+                "Content-Type": "video/mp4",
+              });
               first = false;
               yield* deliver(Buffer.concat(prefix));
               prefix.length = 0;
@@ -211,7 +215,8 @@ export async function remux(
       } finally {
         clearInterval(meter);
         clearTimeout(startup);
-        reply.raw.off("close", cancel);
+        if (lease) lease.removeEventListener("abort", cancel);
+        else reply.raw.off("close", cancel);
         cancel();
         await finished;
       }
@@ -221,6 +226,8 @@ export async function remux(
     // initialization boxes may precede it. Fastify consumes the rest on demand.
     const next = await stream.next();
     if (next.done) continue;
+    if (lease) return { headers, stream, prefix: next.value };
+    reply.headers(headers);
     const body = Readable.from(
       (async function* () {
         try {

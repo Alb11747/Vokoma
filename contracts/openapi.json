@@ -3890,6 +3890,14 @@
                   "additionalProperties": false
                 }
               }
+            },
+            "headers": {
+              "X-Vokoma-Parts": {
+                "description": "Version 1 supports bounded remux parts",
+                "schema": {
+                  "type": "string"
+                }
+              }
             }
           },
           "400": {
@@ -4129,16 +4137,25 @@
     },
     "/api/files/{fileId}/remux": {
       "get": {
-        "description": "Stream fragmented MP4 from an earlier keyframe. startMs is relative to the original first picture. Supply the revision from file metadata.",
+        "description": "Stream fragmented MP4 from an earlier keyframe. For bounded transfers prefix the millisecond start with p and pass part as UUID.index or UUID.close. Supply the revision from file metadata.",
         "parameters": [
           {
             "schema": {
               "type": "string",
-              "pattern": "^\\d{1,12}$"
+              "pattern": "^p?\\d{1,12}$"
             },
             "in": "query",
             "name": "startMs",
             "required": true
+          },
+          {
+            "schema": {
+              "type": "string",
+              "pattern": "^[a-f0-9-]{36}\\.(0|[1-9]\\d{0,9}|close)$"
+            },
+            "in": "query",
+            "name": "part",
+            "required": false
           },
           {
             "schema": {
@@ -4162,6 +4179,18 @@
           "200": {
             "description": "Fragmented MP4. Apply the first picture origin to part-local positions. A top-level free box prefixed VOK1 contains a JSON array of gaps {startMs,endMs} before the affected fragment.",
             "headers": {
+              "X-Vokoma-Part": {
+                "description": "Sequential wire part number followed by /more or /end for bounded requests",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "X-Vokoma-Completion": {
+                "description": "VOKE when successful completion is marked",
+                "schema": {
+                  "type": "string"
+                }
+              },
               "X-Vokoma-Revision": {
                 "description": "Effective source revision",
                 "schema": {
@@ -4201,6 +4230,9 @@
                 }
               }
             }
+          },
+          "204": {
+            "description": "Recording transfer closed"
           },
           "400": {
             "description": "Default Response",
@@ -4331,6 +4363,38 @@
             }
           },
           "409": {
+            "description": "Default Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "object",
+                      "properties": {
+                        "code": {
+                          "type": "string"
+                        },
+                        "message": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "code",
+                        "message"
+                      ],
+                      "additionalProperties": false
+                    }
+                  },
+                  "required": [
+                    "error"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "410": {
             "description": "Default Response",
             "content": {
               "application/json": {

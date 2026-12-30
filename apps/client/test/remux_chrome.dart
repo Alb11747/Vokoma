@@ -26,7 +26,9 @@ void check(bool ok, String detail) {
 
 Future<void> main() async {
   try {
-    if (Uri.base.query == 'inflight') {
+    if (Uri.base.query == 'producers') {
+      await Future.wait(['recoverProducer', 'exhaustProducer'].map(producer));
+    } else if (Uri.base.query == 'inflight') {
       await Future.wait(['headers', 'body', 'timeout'].map(inflight));
     } else if (Uri.base.query == 'refusals') {
       await refusals();
@@ -135,6 +137,8 @@ Future<void> exercise() async {
   check(!engine.remuxing && engine.duration.inSeconds == 2, 'direct');
   await engine.open(Uri.base.resolve('/api/files/unsupported/content'), play: false, fileName: 'unsupported.ts');
   check(engine.failure == PlaybackFailure.format, 'ineligible transport');
+  await engine.open(Uri.base.resolve('/api/files/old/content'), play: false, fileName: 'old.ts');
+  check(engine.failure == PlaybackFailure.format, 'unbounded server');
   await engine.open(
     Uri.base.resolve('/api/files/replaced/content'),
     play: false,
@@ -236,6 +240,8 @@ Future<void> recovery() async {
     await open(name);
     check(engine.failure == PlaybackFailure.transfer, 'unexpected recovery for $name');
   }
+  await open('padding');
+  check(engine.failure == PlaybackFailure.format, 'no playable progress');
   for (final name in ['seek', 'replace', 'dispose']) {
     await open(name);
     await engine.play();
@@ -246,7 +252,7 @@ Future<void> recovery() async {
       await engine.seekAndSettle(const Duration(milliseconds: 86600));
       check(engine.position.inMilliseconds >= 86600 && engine.failure == null, 'seek lost');
     } else if (name == 'replace') {
-      await open('legacy');
+      await open('replacement');
       check(engine.failure == null && engine.videoSize != null, 'replacement lost');
     } else {
       await engine.dispose();
@@ -307,6 +313,28 @@ Future<void> inflight(String name) async {
     check(release.ok, 'abandoned paused retry $name');
     await engine.positionStream.firstWhere((p) => p.inSeconds >= 20).timeout(const Duration(seconds: 10));
     check(engine.failure == null && engine.playing, 'failed after resume $name');
+  } finally {
+    await engine.dispose();
+  }
+}
+
+// Each short-lived producer returns the same playable prefix before 410.
+// Repeated overlap must neither replenish the budget nor end playback early.
+Future<void> producer(String name) async {
+  final engine = WebEngine();
+  try {
+    await engine.setSpeed(4);
+    await engine.setMuted(true);
+    await engine.open(Uri.base.resolve('/api/files/$name/content'), fileName: 'fixture.ts', play: false);
+    await engine.play();
+    await engine.positionStream.firstWhere((p) => p.inSeconds >= 2).timeout(const Duration(seconds: 5));
+    if (name == 'recoverProducer') {
+      await engine.positionStream.firstWhere((p) => p.inSeconds >= 25).timeout(const Duration(seconds: 14));
+      check(engine.failure == null && engine.playing, 'producer recovery failed');
+    } else {
+      await engine.stateStream.firstWhere((s) => s == EngineState.idle).timeout(const Duration(seconds: 36));
+      check(engine.failure == PlaybackFailure.transfer, 'wrong producer exhaustion');
+    }
   } finally {
     await engine.dispose();
   }

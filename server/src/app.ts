@@ -37,6 +37,7 @@ import { probe } from "./media/probe.js";
 import { Copies, smallerCopyBytes } from "./media/copies.js";
 import { Previews } from "./media/previews.js";
 import type { Encoder } from "./media/ffmpeg.js";
+import { RemuxParts } from "./media/parts.js";
 import { revision, remux, sourceRevision } from "./media/remux.js";
 import { sendContent } from "./media/content.js";
 import { indexWeb } from "./web.js";
@@ -207,6 +208,15 @@ export async function buildApp(
       return {
         metadata,
         identity,
+        validate: async () => {
+          // The verified overflow inventory is local. Never open the
+          // mounted recording again merely to continue a transfer.
+          if (remote) {
+            const current = await files.source(fileId);
+            if (!current.remote || current.identity !== identity)
+              throw changed();
+          } else if (identityOf(await stat()) !== identity) throw changed();
+        },
         row,
         handle,
         remote,
@@ -238,7 +248,9 @@ export async function buildApp(
     options.chatFetch ?? fetch,
   );
   const previews = new Previews(config, db, files, readLocal, app.log, chat);
+  const parts = new RemuxParts();
   app.addHook("onClose", async () => {
+    await parts.close();
     await Promise.all([copies.close(), previews.close(), chat.close()]);
     db.close();
   });
@@ -591,7 +603,8 @@ export async function buildApp(
         response: { 200: fileSchema, ...errors },
       },
     },
-    async (req) => {
+    async (req, reply) => {
+      reply.header("X-Vokoma-Parts", "1");
       const file =
         (await files.cachedOverflow(req.params.fileId)) ??
         (await readFile(req.params.fileId));
@@ -618,16 +631,70 @@ export async function buildApp(
       preHandler: secured,
       schema: {
         description:
-          "Stream fragmented MP4 from an earlier keyframe. startMs is relative to the original first picture. Supply the revision from file metadata.",
+          "Stream fragmented MP4 from an earlier keyframe. For bounded transfers prefix the millisecond start with p and pass part as UUID.index or UUID.close. Supply the revision from file metadata.",
         params: z.object({ fileId: z.string() }),
         querystring: z.object({
-          startMs: z.string().regex(/^\d{1,12}$/),
+          startMs: z.string().regex(/^p?\d{1,12}$/),
+          part: z
+            .string()
+            .regex(/^[a-f0-9-]{36}\.(0|[1-9]\d{0,9}|close)$/)
+            .optional(),
           revision: z.string().regex(/^[a-f0-9]{64}$/),
         }),
-        response: { ...errors, 409: errorSchema, 503: errorSchema },
+        response: {
+          ...errors,
+          409: errorSchema,
+          410: errorSchema,
+          503: errorSchema,
+        },
       },
     },
     async (req, reply) => {
+      const { startMs, revision: pinned, part } = req.query;
+      if (startMs.startsWith("p") !== !!part)
+        throw new HttpError(400, "invalid_request", "Invalid part");
+      if (part) {
+        const [id, index] = part.split(".");
+        const scope = JSON.stringify([req.params.fileId, pinned, startMs]);
+        await parts.send(
+          reply,
+          req.deviceId,
+          scope,
+          id!,
+          index!,
+          async (signal) => {
+            const file = await readFile(req.params.fileId, false, pinned);
+            try {
+              const rev = revision(file.metadata, file.identity);
+              if (!rev)
+                throw new HttpError(
+                  422,
+                  "unsupported_remux",
+                  "Unsupported recording",
+                );
+              const source = await remux(
+                reply,
+                file.handle,
+                file.metadata,
+                rev,
+                Number(startMs.slice(1)),
+                file.remote,
+                signal,
+              );
+              if (!source) throw new Error("Missing remux producer");
+              return {
+                ...source,
+                validate: file.validate,
+                close: () => file.handle.close(),
+              };
+            } catch (error) {
+              await file.handle.close();
+              throw error;
+            }
+          },
+        );
+        return reply;
+      }
       const file = await readFile(req.params.fileId, false, req.query.revision);
       try {
         const rev = revision(file.metadata, file.identity);
