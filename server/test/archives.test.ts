@@ -5,6 +5,7 @@ import { randomUUID } from "node:crypto";
 import {
   mkdir,
   mkdtemp,
+  open,
   readFile,
   readdir,
   rename,
@@ -90,6 +91,17 @@ test("a recording must last until the archive ends or the next one starts", () =
     assert.equal(places(1.5 * hour + sign * 30_001, created + 1.5 * hour), 0);
   }
   assert.equal(places(1.5 * hour), 0);
+});
+
+test("a middle part proves nothing about an interruption before it", () => {
+  // Twitch left out 5 minutes without a stream, so the chapter at 1:00 of the
+  // archive is really at 1:05.
+  const part = (at: number, next: number) =>
+    placeChapters(archive(), created + at, next - at, created + next);
+  assert.deepEqual(part(0.75 * hour, 1.5 * hour), []);
+  assert.deepEqual(part(15_001, 1.5 * hour), []);
+  for (const at of [-15_000, 15_000])
+    assert.equal(part(at, 1.5 * hour).length, 2);
 });
 
 const node = ({ id, createdAt, lengthMs, chapters }: Archive, more = {}) => ({
@@ -219,6 +231,88 @@ test("archives are asked for once per channel and stay when Twitch drops them", 
   assert.deepEqual(f.warnings, []);
 });
 
+test("an untitled chapter is left out, not its archive", async (t) => {
+  const f = await library(t);
+  const { chapters } = archive();
+  chapters[1]!.title = "";
+  const missing = node(archive({ id: "1002", chapters }));
+  Object.assign(missing.node.moments.edges[1]!.node, { description: null });
+  f.reply(() => Response.json(answer(node(archive({ chapters })), missing)));
+  const archives = f.open();
+  await archives.start();
+  await archives.update();
+  assert.deepEqual(f.warnings, []);
+  const saved = await f.saved();
+  assert.deepEqual(
+    saved.map((a) => a.chapters),
+    [chapters, chapters],
+  );
+  assert.deepEqual(
+    placeChapters(saved[0]!, created, 3 * hour).map((c) => c.title),
+    ["Sky Garden", "Paper Boats"],
+  );
+  // It must also load again.
+  await f.open().start();
+});
+
+test("an archive keeps the channel name of its recordings", async (t) => {
+  const f = await library(t);
+  f.reply(() => Response.json(answer(node(archive()))));
+  const archives = f.open();
+  await archives.start();
+  await archives.update();
+  // Renamed: Twitch knows only the new name, also for the old archives.
+  f.add("[2025-04-04T05-06-10.000Z] new_cast - Title");
+  f.reply(() =>
+    f.asked.at(-1)!.variables.login === "new_cast"
+      ? Response.json(answer(node(archive()), node(archive({ id: "1002" }))))
+      : Response.json({ data: { user: null } }),
+  );
+  await archives.update();
+  assert.deepEqual(
+    (await f.saved()).map((a) => a.channel),
+    ["mock_cast", "new_cast"],
+  );
+});
+
+test("an update replaces the saved file by a complete one", async (t) => {
+  const f = await library(t);
+  f.reply(() => Response.json(answer(node(archive()))));
+  const archives = f.open();
+  await archives.start();
+  await archives.update();
+  const before = await readFile(f.file, "utf8");
+  // Whoever has the old file open, like a backup, still reads all of it.
+  const reader = await open(f.file);
+  try {
+    f.reply(() => Response.json(answer(node(archive({ id: "1002" })))));
+    await archives.update();
+    assert.equal((await f.saved()).length, 2);
+    assert.equal(await reader.readFile("utf8"), before);
+  } finally {
+    await reader.close();
+  }
+});
+
+test("a small fault that lasts does not hide a complete failure", async (t) => {
+  const f = await library(t);
+  f.reply(() => Response.json(answer(null, node(archive()))));
+  const archives = f.open();
+  await archives.start();
+  await archives.update();
+  await archives.update();
+  f.reply(() => new Response("busy", { status: 503 }));
+  await archives.update();
+  await archives.update();
+  assert.deepEqual(
+    f.warnings.map((args) => (args as unknown[])[0]),
+    [
+      { failed: 0, skipped: 1 },
+      { failed: 1, skipped: 0 },
+    ],
+  );
+});
+
 test("failures keep what is saved and are logged once, without the channel", async (t) => {
   const f = await library(t);
   f.reply(() => Response.json(answer(node(archive()))));
@@ -245,11 +339,12 @@ test("failures keep what is saved and are logged once, without the channel", asy
   f.reply(() => Response.json(answer(null, changed)));
   await archives.update();
   assert.equal((await f.saved())[0]!.lengthMs, hour);
+  assert.equal(f.warnings.length, 2);
   f.reply(() => Response.json(answer(changed)));
   await archives.update();
   f.reply(() => new Response("busy", { status: 503 }));
   await archives.update();
-  assert.equal(f.warnings.length, 2);
+  assert.equal(f.warnings.length, 3);
 });
 
 test("a file placed before the first start is kept and extended", async (t) => {

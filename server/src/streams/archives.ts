@@ -19,7 +19,8 @@ const archiveSchema = z.object({
     z.object({
       startMs: z.int().nonnegative(),
       durationMs: z.int().nonnegative(),
-      title: z.string().min(1).max(500),
+      // Can be empty. One such chapter must not cost the whole archive.
+      title: z.string(),
     }),
   ),
 });
@@ -60,7 +61,7 @@ const nodeSchema = z.object({
           node: z.object({
             positionMilliseconds: z.int(),
             durationMilliseconds: z.int(),
-            description: z.string(),
+            description: z.string().nullish(),
           }),
         }),
       ),
@@ -90,7 +91,7 @@ export function parseArchives(answer: unknown, channel: string) {
       chapters: node.moments.edges.map(({ node: chapter }) => ({
         startMs: chapter.positionMilliseconds,
         durationMs: chapter.durationMilliseconds,
-        title: chapter.description,
+        title: chapter.description ?? "",
       })),
     });
     if (archive.success) archives.push(archive.data);
@@ -118,8 +119,10 @@ export function archiveOf(archives: Iterable<Archive>, file: Recording) {
 
 /**
  * The chapters of an archive at their places in one recording of it. None
- * unless the recording lasts until the archive or the next recording takes
- * over, because footage that is missing inside a file would move them.
+ * unless the recording ends with the archive, because footage that is missing
+ * inside a file would move them. One that starts with the archive may also end
+ * where the next recording starts. A later one may not: if Twitch left out an
+ * interruption before it, the archive's clock is behind.
  */
 export function placeChapters(
   archive: Archive,
@@ -130,17 +133,19 @@ export function placeChapters(
   const created = Date.parse(archive.createdAt);
   const close = (end: number) =>
     Math.abs(start + durationMs - end) <= tolerance;
+  const shift = created - start;
   if (
     !close(created + archive.lengthMs) &&
-    !(next !== undefined && close(next))
+    !(next !== undefined && close(next) && Math.abs(shift) <= early)
   )
     return [];
-  const shift = created - start;
   return archive.chapters.flatMap(({ startMs, durationMs: length, title }) => {
     // The first one also covers the seconds before Twitch's creation time.
     const from = startMs === 0 ? 0 : Math.max(0, startMs + shift);
     const to = Math.min(durationMs, startMs + length + shift);
-    return from < to ? [{ startMs: from, endMs: to, title }] : [];
+    return title.trim() && from < to
+      ? [{ startMs: from, endMs: to, title }]
+      : [];
   });
 }
 
@@ -155,8 +160,8 @@ export class Archives {
   private working: Promise<void> | undefined;
   private timer: NodeJS.Timeout | undefined;
   private stop = new AbortController();
-  /** To log a lasting failure once. */
-  private failing = false;
+  /** What the last warning was about, to log a lasting failure once. */
+  private warned = "";
 
   constructor(
     private config: Config,
@@ -219,9 +224,13 @@ export class Archives {
           const parsed = parseArchives(answer, channel);
           skipped += parsed.skipped;
           for (const archive of parsed.archives) {
-            // Chapters do not go away again. An empty list is a fault.
-            const known = archives.get(archive.id)?.chapters ?? [];
-            if (!archive.chapters.length) archive.chapters = known;
+            const known = archives.get(archive.id);
+            if (known) {
+              // Recordings keep the name that the channel had then.
+              archive.channel = known.channel;
+              // Chapters do not go away again. An empty list is a fault.
+              if (!archive.chapters.length) archive.chapters = known.chapters;
+            }
             archives.set(archive.id, archive);
           }
         } catch {
@@ -233,13 +242,15 @@ export class Archives {
     } catch {
       failed++;
     }
-    // Neither the channel nor the answer belongs in the log.
-    if ((failed || skipped) && !this.failing)
+    // Neither the channel nor the answer belongs in the log. Other counts are
+    // news: a small fault that lasts must not hide a complete failure.
+    const problem = failed || skipped ? `${failed} ${skipped}` : "";
+    if (problem && problem !== this.warned)
       this.log.warn(
         { failed, skipped },
         "Could not update all stream chapters, trying again every hour",
       );
-    this.failing = failed + skipped > 0;
+    this.warned = problem;
   }
   private async save(archives: Map<string, Archive>) {
     const store = (of: Map<string, Archive>) =>
