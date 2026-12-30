@@ -139,6 +139,15 @@ class WatchItem {
   Duration get resumeAt => position == null || finished ? Duration.zero : Duration(milliseconds: position!.ms);
 }
 
+/// What the start screen offers to go on with: the last unfinished stream and
+/// the last unfinished anime, movie or episode, the most recent first.
+/// [recent] is sorted, newest first.
+List<WatchItem> itemsToContinue(List<WatchItem> recent) {
+  final unfinished = recent.where((i) => i.continuable);
+  return [?unfinished.where((i) => i.isStream).firstOrNull, ?unfinished.where((i) => !i.isStream).firstOrNull]
+    ..sort((a, b) => b.position!.at.compareTo(a.position!.at));
+}
+
 /// Something the user did on this device. [at] is on this device's clock.
 sealed class Change {
   const Change(this.at);

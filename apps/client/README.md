@@ -23,7 +23,7 @@ flutter build apk --release     # Local/PR builds are debug-signed; never distri
 flutter build windows --release # Windows (needs Windows and Visual Studio)
 bash ../../tools/release/build-web.sh  # Linux, with curl and sha256sum
 flutter test --platform chrome test/web_watch_chrome.dart
-flutter test --platform chrome test/player_controller_test.dart test/watch_state_test.dart test/watch_tracker_test.dart test/web_app_test.dart
+flutter test --platform chrome test/player_controller_test.dart test/watch_state_test.dart test/watch_tracker_test.dart test/web_app_test.dart test/web_library_test.dart
 ```
 
 `test/mpv_core_test.dart` runs `MpvEngine` with a real libmpv (`apt install libmpv2`, or its path in `LIBMPV_LIBRARY_PATH`). It is skipped on Windows, and on a Linux machine without libmpv. CI always runs it.
@@ -46,6 +46,10 @@ Serve the sqlite3.dart **3.9.4** release's `sqlite3.wasm` at `/sqlite3.wasm` wit
 `SyncedWebWatch` reuses the native SQL, outbox, paged sync and watch recorder. Native setup keeps the connection cache and WAL. In a secure browser context an exclusive Web Lock protects one IndexedDB snapshot per origin and device through the final flush. Another tab or unavailable storage leaves playback available with a warning and Retry history. Storage startup waits up to five seconds. Opening a video waits up to two seconds for initial sync, then uses the local item position.
 
 SQLite works on a separate memory copy. Each serialized flush compares it with the IndexedDB copy and stages only changed blocks. This costs an extra copy in memory and a scan per flush. It prevents edits during a failed transaction from reaching the package's automatic queue drain. A failed flush stops recording and sync. Retry history opens the last committed database again. Hiding the page requests another save and flush. Sudden tab closure, storage eviction or quota exhaustion can lose changes. Sign-out waits up to three seconds for history before requesting logout. Unsent edits remain in that device's database after expiration. A new device ID gets its own database and cannot replay those edits. The browser does not download media for offline use.
+
+### Library
+
+The start screen offers the last unfinished recording and the last unfinished anime, movie or episode from any device, as in the native app. `itemsToContinue` is in `sync/watch_state.dart`, away from the native screens, so the browser build can use it. Rows show where a file opens (`resumeAt`), which a mark set by hand does not change. Row text leaves out what the folder already says. Files that would look the same, and the Continue cards, keep the release name and file type.
 
 ### Signing in
 

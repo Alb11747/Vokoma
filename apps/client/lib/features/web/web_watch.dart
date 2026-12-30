@@ -21,6 +21,19 @@ class WebWatch {
   void listed(MediaPlace place, Iterable<FileEntry> files) {}
   Future<Duration> startOf(FileEntry file, MediaPlace place) async => Duration.zero;
 
+  /// Tells when [recent] and [folder] can have changed.
+  Listenable? get changes => null;
+
+  /// Completes once the first sync had its chance, so that what another
+  /// device played last does not appear while the user already chooses.
+  Future<void> get ready async {}
+
+  /// As in [WatchStore.recent]. Nothing without storage.
+  List<WatchItem> recent() => const [];
+
+  /// As in [WatchStore.folder]. Nothing without storage.
+  Map<String, WatchItem> folder(MediaPlace place) => const {};
+
   /// Each successful opening owns a recorder until failure or player exit.
   VoidCallback? opened(PlayerController controller, FileEntry file, MediaPlace place) => null;
   void active(bool value) {}
@@ -54,6 +67,8 @@ class SyncedWebWatch extends WebWatch {
   WatchStore get _store => _sync.store;
   final Future<void> Function() _flush;
   final Future<void> Function() _release;
+  static const _syncWait = Duration(seconds: 2);
+
   Future<SyncResult?>? _initial;
   Future<void> _pending = Future.value();
   Future<void>? _closing;
@@ -112,13 +127,36 @@ class SyncedWebWatch extends WebWatch {
     }
   }
 
+  @override
+  Listenable get changes => _store;
+
+  @override
+  Future<void> get ready async => _initial?.timeout(_syncWait, onTimeout: () => null);
+
+  @override
+  List<WatchItem> recent() => _read(_store.recent) ?? const [];
+
+  @override
+  Map<String, WatchItem> folder(MediaPlace place) => _read(() => _store.folder(place.rootId, place.folder)) ?? const {};
+
+  T? _read<T>(T Function() read) {
+    if (_closed) return null;
+    try {
+      return read();
+    } catch (error) {
+      // Widgets read while they build, and cannot show the warning then.
+      scheduleMicrotask(() => _storageError(error));
+      return null;
+    }
+  }
+
   String _id(FileEntry file) =>
       file.itemId ?? _store.itemOfFile(file.fileId)?.itemId ?? WatchStore.provisionalId(file.fileId);
 
   @override
   Future<Duration> startOf(FileEntry file, MediaPlace place) async {
     if (_closed) return Duration.zero;
-    await (_initial ??= _sync.sync()).timeout(const Duration(seconds: 2), onTimeout: () => SyncResult.failed);
+    await (_initial ??= _sync.sync()).timeout(_syncWait, onTimeout: () => SyncResult.failed);
     if (_closed) return Duration.zero;
     try {
       final id = _id(file);

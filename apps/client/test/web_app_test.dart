@@ -163,7 +163,7 @@ void main() {
 
   Future<FailingEngine> openVideo(WidgetTester tester) async {
     await start(tester);
-    for (final name in ['Shows', 'A & B', 'Episode 1.mp4']) {
+    for (final name in ['Shows', 'A & B', 'Episode 1']) {
       await tester.tap(find.text(name));
       await tester.pumpAndSettle();
     }
@@ -209,7 +209,7 @@ void main() {
     await tester.tap(find.text('Retry history'));
     await tester.pumpAndSettle();
     expect(requests.where((r) => r.url.path == '/api/auth/session'), hasLength(2));
-    for (final name in ['Shows', 'A & B', 'Episode 1.mp4']) {
+    for (final name in ['Shows', 'A & B', 'Episode 1']) {
       await tester.tap(find.text(name));
       await tester.pumpAndSettle();
     }
@@ -281,7 +281,7 @@ void main() {
     // The watch state is closed while the engine still knows its position.
     expect(watch.calls.last, 'closed false');
     expect(engine.disposed, isTrue);
-    expect(find.text('Episode 1.mp4'), findsOneWidget);
+    expect(find.text('Episode 1'), findsOneWidget);
   });
 
   testWidgets('keys, speed and fullscreen', (tester) async {

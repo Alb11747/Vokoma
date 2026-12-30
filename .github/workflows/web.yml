@@ -41,7 +41,7 @@ jobs:
           printf 'invalid video' > test/engine_invalid.webm
       - run: flutter test --platform chrome test/web_engine_chrome.dart
       - run: flutter test --platform chrome test/web_watch_chrome.dart
-      - run: flutter test --platform chrome test/player_controller_test.dart test/watch_state_test.dart test/watch_tracker_test.dart test/web_app_test.dart
+      - run: flutter test --platform chrome test/player_controller_test.dart test/watch_state_test.dart test/watch_tracker_test.dart test/web_app_test.dart test/web_library_test.dart
       - run: docker build --target web -f server/Dockerfile -t vokoma:web .
         working-directory: .
       - run: bash tools/release/smoke-web.sh vokoma:web
