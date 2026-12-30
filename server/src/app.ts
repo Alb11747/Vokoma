@@ -16,13 +16,13 @@ import { openDatabase } from "./db.js";
 import { Chat } from "./chat/chat.js";
 import { imageId, service } from "./chat/assets.js";
 import { statusSchema, messageSchema } from "./chat/messages.js";
+import { Passkeys } from "./passkeys.js";
 import { Auth } from "./auth.js";
 import {
-  acceptsHtml,
+  ingress,
   browserToken,
-  checkOrigin,
+  passkeyPrefix,
   cookieName,
-  parseLoginForm,
   sessionCookie,
 } from "./browser.js";
 import { broadcast, broadcastSchema } from "./library/broadcast.js";
@@ -60,7 +60,7 @@ const { version } = JSON.parse(
 ) as { version: string };
 declare module "fastify" {
   interface FastifyRequest {
-    browserLogin: boolean;
+    browser: boolean;
     deviceId: string;
     receivedAt: number;
   }
@@ -91,17 +91,29 @@ export async function buildApp(
   options: {
     logger?: boolean;
     contractOnly?: boolean;
+    webRoot?: string;
     /** Replaces the graphics chip in tests. */
     encoder?: Encoder;
     chatFetch?: typeof fetch;
   } = {},
 ) {
+  const root =
+    options.webRoot ??
+    (process.env.VOKOMA_PACKAGED_WEB === "1" ? "/app/web" : undefined);
+  const classify = await ingress(config, Boolean(root));
+  const web =
+    config.browserEnabled && root && !options.contractOnly
+      ? await indexWeb(root)
+      : undefined;
   const app = Fastify({
     logger: options.logger
       ? {
           redact: [
             "req.headers.authorization",
             "req.headers.cookie",
+            'req.headers["x-vokoma-enrollment"]',
+            'req.headers["x-vokoma-web-ingress"]',
+            "req.rawHeaders",
             "req.body",
             "res.body",
             'res.headers["set-cookie"]',
@@ -121,10 +133,20 @@ export async function buildApp(
       components: {
         securitySchemes: {
           bearerAuth: { type: "http", scheme: "bearer" },
+          enrollmentCode: {
+            type: "apiKey",
+            in: "header",
+            name: "X-Vokoma-Enrollment",
+          },
+          ceremony: {
+            type: "apiKey",
+            in: "cookie",
+            name: "__Host-vokoma-ceremony",
+          },
           browserSession: { type: "apiKey", in: "cookie", name: cookieName },
         },
       },
-      security: [{ bearerAuth: [] }, { browserSession: [] }],
+      security: [{ bearerAuth: [] }],
     },
     transform: jsonSchemaTransform,
   });
@@ -221,16 +243,6 @@ export async function buildApp(
     db.close();
   });
   app.setErrorHandler((error, request, reply) => {
-    if (
-      request.browserLogin &&
-      error instanceof HttpError &&
-      acceptsHtml(request.headers.accept)
-    ) {
-      if (error.code === "invalid_credentials")
-        return reply.redirect("/login.html#invalid", 303);
-      if (error.code === "rate_limited")
-        return reply.redirect("/login.html#limited", 303);
-    }
     // Only HttpError and Fastify's own 4xx errors reach the client as such; any
     // other failure is a server fault, logged in full.
     const err = error as Error & { statusCode?: number; validation?: unknown };
@@ -241,7 +253,11 @@ export async function buildApp(
         : err.statusCode && err.statusCode >= 400 && err.statusCode < 500
           ? err.statusCode
           : 500;
-    if (status >= 500) request.log.error({ err }, "Request failed");
+    if (status >= 500) {
+      if (request.routeOptions.url?.startsWith(passkeyPrefix))
+        request.log.error("Passkey operation failed");
+      else request.log.error({ err }, "Request failed");
+    }
     reply.removeHeader("Content-Length");
     reply
       .code(status)
@@ -256,20 +272,24 @@ export async function buildApp(
                   code: statusCodes[status] ?? "invalid_request",
                   message:
                     err.validation ||
-                    request.routeOptions.url === "/api/auth/login"
+                    request.routeOptions.url?.startsWith("/api/auth/")
                       ? "Invalid request"
                       : err.message,
                 },
       });
   });
-  const web =
-    config.browserOrigin &&
-    !options.contractOnly &&
-    process.env.VOKOMA_PACKAGED_WEB === "1"
-      ? await indexWeb("/app/web")
-      : undefined;
+  app.decorateRequest("browser", false);
+  app.addHook("onRequest", async (req, reply) => {
+    reply.header("Cache-Control", "private, no-store");
+    req.browser = classify(req);
+    if (req.browser)
+      reply
+        .header("X-Content-Type-Options", "nosniff")
+        .header("X-Frame-Options", "DENY")
+        .header("Content-Security-Policy", "frame-ancestors 'none'");
+  });
   app.setNotFoundHandler((req, reply) => {
-    const asset = web?.(req.method, req.url);
+    const asset = req.browser && web?.(req.method, req.url);
     if (asset)
       return reply
         .code(200)
@@ -290,16 +310,6 @@ export async function buildApp(
     429: errorSchema,
     500: errorSchema,
   };
-  app.addHook("onRequest", async (_request, reply) => {
-    reply.header("Cache-Control", "private, no-store");
-  });
-  app.decorateRequest("browserLogin", false);
-  app.addContentTypeParser<string>(
-    "application/x-www-form-urlencoded",
-    { parseAs: "string" },
-    async (request: import("fastify").FastifyRequest, body: string) =>
-      parseLoginForm(request, body),
-  );
   app.decorateRequest("deviceId", "");
   app.decorateRequest("receivedAt", 0);
   const secured = async (request: import("fastify").FastifyRequest) => {
@@ -308,7 +318,8 @@ export async function buildApp(
       request.deviceId = await auth.authorize(request.headers.authorization);
       return;
     }
-    checkOrigin(request, config.browserOrigin);
+    if (!request.browser)
+      throw new HttpError(401, "unauthorized", "Browser session required");
     const deviceId = auth.authorizeBrowser(token);
     // Cookies are shared across tabs. Bind the outbox and logout to the
     // device the tab opened, before even allowing renewal in onSend.
@@ -354,31 +365,88 @@ export async function buildApp(
         response: { 200: tokenSchema, ...errors },
       },
     },
-    async (req, reply) => {
-      const token = browserToken(req);
-      if (req.browserLogin) checkOrigin(req, config.browserOrigin);
-      else if (token !== undefined)
-        throw new HttpError(401, "unauthorized", "Multiple credentials");
-      else if (
+    async (req) => {
+      if (
         req.headers.origin !== undefined ||
         Object.keys(req.headers).some((name) => name.startsWith("sec-fetch-"))
       )
-        throw new HttpError(403, "forbidden", "Browser login requires a form");
-      const result = await auth.login(
-        req.body,
-        req.ip,
-        req.browserLogin,
-        token,
-      );
-      if (!("cookie" in result)) return result;
-      // Replacement has committed. A cleanup error must not strand the
-      // browser without its new credential. The worker also sweeps on wake.
-      if (result.replaced)
+        throw new HttpError(
+          403,
+          "forbidden",
+          "Browser password login unavailable",
+        );
+      return auth.login(req.body, req.ip);
+    },
+  );
+  const keys =
+    config.browserEnabled && config.browserOrigin
+      ? new Passkeys(db, auth, config.browserOrigin)
+      : undefined;
+  const credential = z.looseObject({
+    id: z.string().min(1).max(2048),
+    rawId: z.string(),
+    type: z.literal("public-key"),
+    response: z.looseObject({ clientDataJSON: z.string() }),
+  });
+  const publicOptions = z.looseObject({ challenge: z.string() });
+  app.post(
+    passkeyPrefix + "register/options",
+    {
+      schema: {
+        security: [{ enrollmentCode: [] }],
+        body: z.strictObject({}),
+        response: { 200: publicOptions, ...errors },
+      },
+    },
+    async (req, reply) => ({ ...(await keys!.registerOptions(req, reply)) }),
+  );
+  app.post(
+    passkeyPrefix + "register/verify",
+    {
+      schema: {
+        security: [{ ceremony: [] }],
+        body: credential,
+        response: { 202: z.null(), ...errors },
+      },
+    },
+    async (req, reply) => {
+      await keys!.register(req, reply);
+      reply.code(202).send(null);
+    },
+  );
+  app.post(
+    passkeyPrefix + "login/options",
+    {
+      schema: {
+        security: [],
+        body: z.strictObject({
+          mode: z.enum(["signIn", "confirm", "cancelSetup"]),
+        }),
+        response: { 200: publicOptions, 204: z.null(), ...errors },
+      },
+    },
+    async (req, reply) => {
+      const result = await keys!.loginOptions(req, reply, req.body.mode);
+      if (result) return { ...result };
+      return reply.code(204).send(null);
+    },
+  );
+  app.post(
+    passkeyPrefix + "login/verify",
+    {
+      schema: {
+        security: [{ ceremony: [] }],
+        body: credential,
+        response: { 204: z.null(), ...errors },
+      },
+    },
+    async (req, reply) => {
+      const replaced = await keys!.login(req, reply);
+      if (replaced)
         await copies.sweep().catch((err) => {
           req.log.error({ err }, "Copy cleanup after browser login failed");
         });
-      reply.header("Set-Cookie", sessionCookie(result.cookie));
-      return reply.redirect("/", 303);
+      reply.code(204).send(null);
     },
   );
   app.get(

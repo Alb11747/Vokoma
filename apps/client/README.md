@@ -49,7 +49,7 @@ SQLite works on a separate memory copy. Each serialized flush compares it with t
 
 ### Signing in
 
-`web/login.html` is a plain form without any script, so password managers work and the app never sees the password. It posts `username` and `password` to `/api/auth/login`, which redirects to `/`. The proxy must serve the build and the API on one origin, at its root, without a `no-referrer` policy, which would hide the Origin header from the server. After a refused sign-in the server is to redirect to `/login.html#invalid` or, after too many attempts, `/login.html#limited`. Each shows a fixed message through CSS `:target`.
+`web/login.html` uses the packaged local SimpleWebAuthn helper. Open the plain sign-in page, choose Set up a passkey and enter the separate one-use code. Confirm the new passkey before returning to the player. For later visits, choose Sign in with a passkey. The browser sends its HttpOnly session cookie automatically. No password or session token passes through Flutter. See the [server guide](../../server/README.md#browser-access) for proxy and enrollment requirements. The browser database stays bound to its original device. Confirmed history comes back from sync after a new login. Pending changes from another device are never replayed.
 
 ### Browser playback
 

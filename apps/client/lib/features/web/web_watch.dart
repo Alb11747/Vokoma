@@ -24,6 +24,7 @@ class WebWatch {
   /// Each successful opening owns a recorder until failure or player exit.
   VoidCallback? opened(PlayerController controller, FileEntry file, MediaPlace place) => null;
   void active(bool value) {}
+  bool get mayHaveUnsentChanges => warning.value != null;
   Future<void> beforeSignOut() async {}
   Future<void> close() async {}
 }
@@ -150,6 +151,9 @@ class SyncedWebWatch extends WebWatch {
       _changed();
     }
   }
+
+  @override
+  bool get mayHaveUnsentChanges => _closed || _storageFailed || _store.unsent(maxCount: 1).ids.isNotEmpty;
 
   @override
   Future<void> beforeSignOut() async {

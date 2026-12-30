@@ -2,34 +2,20 @@ import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 
-/// The sign-in page is a contract with the server and with password managers.
-/// `server/src/browser.ts` refuses a form with any other field.
 void main() {
-  final page = File('web/login.html').readAsStringSync().replaceAll(RegExp(r'<!--.*?-->', dotAll: true), '');
+  final page = File('web/login.html').readAsStringSync();
+  final script = File('web/login.js').readAsStringSync();
 
-  test('the form posts exactly the user name and the password', () {
-    final form = RegExp(r'<form[^>]*>').allMatches(page).single.group(0)!;
-    expect(form, contains('method="post"'));
-    expect(form, contains('action="/api/auth/login"'));
-    expect(form, contains('enctype="application/x-www-form-urlencoded"'));
-    expect([for (final m in RegExp(r'\sname="(\w+)"\s+type=').allMatches(page)) m[1]], ['username', 'password']);
-    expect(RegExp('<(input|button|select|textarea)').allMatches(page), hasLength(3));
-    expect(page, contains('type="password" autocomplete="current-password"'));
-    expect(page, contains('type="text" autocomplete="username"'));
-  });
-
-  test('the server can show a fixed message through the fragment', () {
-    for (final id in ['invalid', 'limited']) {
-      expect(RegExp('<p class="message" id="$id" role="alert">[^<]+</p>').allMatches(page), hasLength(1));
-    }
-    expect(page, contains('.message { display: none;'));
-    expect(page, contains('.message:target { display: block; }'));
-  });
-
-  test('no script can read the password, and the Origin header is sent', () {
+  test('sign-in and setup use only local passkey assets', () {
     expect(page, contains("default-src 'none'"));
-    expect(page, isNot(contains('<script')));
-    expect(page, isNot(matches(RegExp(r'\son\w+='))));
-    expect(page, isNot(contains('no-referrer')));
+    expect(page, contains("form-action 'none'"));
+    expect(page, contains("script-src 'self'"));
+    expect(page, isNot(matches(RegExp(r'<form|type="password"|\son\w+='))));
+    expect(page, contains('autocomplete="one-time-code"'));
+    expect(script, contains('X-Vokoma-Enrollment'));
+    expect(script, contains('startRegistration'));
+    expect(script, contains('startAuthentication'));
+    expect(script, isNot(contains('/api/auth/login')));
+    expect(script, isNot(matches(RegExp('localStorage|sessionStorage|location.search'))));
   });
 }

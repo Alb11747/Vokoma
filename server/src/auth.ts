@@ -2,14 +2,14 @@ import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto";
 import argon2 from "argon2";
 import { SignJWT, jwtVerify } from "jose";
 import type { Config } from "./config.js";
-import { transaction, type Database } from "./db.js";
+import { type Database } from "./db.js";
 import { HttpError } from "./errors.js";
 import { concurrencyLimit } from "./concurrency.js";
 const hash = (token: string) =>
   createHash("sha256").update(token).digest("hex");
 // Older servers only look up bare hex digests, even when they ignore expiry.
 // Keep browser credentials outside that namespace across upgrades and rollback.
-const browserHash = (token: string) => "web:" + hash(token);
+const browserHash = (token: string) => "web:passkey:" + hash(token);
 export const browserSeconds = 365 * 24 * 60 * 60;
 // A native device stays signed in until it signs out or is revoked: this is one
 // person's player, and a phone left in a drawer must still work. Native refresh ignores
@@ -57,45 +57,45 @@ export class Auth {
       platform: string;
     },
     ip: string,
-    browser: boolean,
-    previous?: string,
   ) {
     await this.checkPassword(input, ip);
     const id = randomUUID();
     const token = randomBytes(32).toString("base64url");
-    const insert = this.db.prepare(
-      "INSERT INTO device(id,name,platform,refresh_hash,refresh_expires) VALUES (?,?,?,?,?)",
-    );
-    if (!browser) {
-      insert.run(id, input.deviceName, input.platform, hash(token), never);
-      return this.tokens(id, token);
-    }
-    // Only retire the presented device, after verifying the password. If
-    // insertion fails, rollback leaves all tabs signed into the old device.
-    const replaced = transaction(this.db, () => {
-      const retired = previous
-        ? this.db
-            .prepare(
-              "UPDATE device SET revoked=1 WHERE refresh_hash=? AND revoked=0",
-            )
-            .run(browserHash(previous)).changes
-        : 0;
-      insert.run(
-        id,
-        input.deviceName,
-        input.platform,
+    this.db
+      .prepare(
+        "INSERT INTO device(id,name,platform,refresh_hash,refresh_expires) VALUES (?,?,?,?,?)",
+      )
+      .run(id, input.deviceName, input.platform, hash(token), never);
+    return this.tokens(id, token);
+  }
+  // Called inside the transaction that commits a verified assertion.
+  issueBrowser(key: string, previous?: string) {
+    const token = randomBytes(32).toString("base64url");
+    const replaced =
+      previous &&
+      this.db
+        .prepare(
+          "UPDATE device SET revoked=1 WHERE refresh_hash=? AND revoked=0",
+        )
+        .run(browserHash(previous)).changes;
+    this.db
+      .prepare(
+        `INSERT INTO device(id,name,platform,refresh_hash,refresh_expires,passkey_id)
+      VALUES (?,'Browser','web',?,?,?)`,
+      )
+      .run(
+        randomUUID(),
         browserHash(token),
         Date.now() + browserSeconds * 1000,
+        key,
       );
-      return Boolean(retired);
-    });
-    return { cookie: token, replaced };
+    return { token, replaced };
   }
   authorizeBrowser(token: string) {
     const row = this.db
       .prepare(
         `SELECT id FROM device
-         WHERE refresh_hash=? AND revoked=0 AND refresh_expires>?`,
+         WHERE refresh_hash=? AND revoked=0 AND refresh_expires>? AND passkey_id IN (SELECT id FROM passkey WHERE revoked=0)`,
       )
       .get(browserHash(token), Date.now()) as { id: string } | undefined;
     if (!row)
@@ -110,7 +110,7 @@ export class Auth {
     return this.db
       .prepare(
         `UPDATE device SET refresh_expires=?
-         WHERE id=? AND revoked=0 AND refresh_hash GLOB 'web:*'
+         WHERE id=? AND revoked=0 AND passkey_id IN (SELECT id FROM passkey WHERE revoked=0)
            AND refresh_expires>? AND refresh_expires<=?`,
       )
       .run(expires, id, now, expires - 1000).changes;

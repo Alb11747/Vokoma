@@ -408,6 +408,17 @@ void main() {
     expect(page.calls, ['sign in']);
   });
 
+  testWidgets('unsent history warning allows staying signed in', (tester) async {
+    await start(tester);
+    watch.warning.value = 'Sync failed';
+    await tester.tap(find.byTooltip('Sign out'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Stay signed in'));
+    await tester.pumpAndSettle();
+    expect(page.calls, isEmpty);
+    expect(requests.any((r) => r.url.path == '/api/auth/logout'), isFalse);
+  });
+
   testWidgets('signing out needs the answer of the server', (tester) async {
     final working = answers['POST /api/auth/logout']!;
     answers['POST /api/auth/logout'] = () => throw http.ClientException('offline');
