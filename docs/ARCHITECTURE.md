@@ -478,8 +478,9 @@ v2 is the `recorder` container.
   recording:** Twitch stream ID, start and end, part boundaries, every title and
   category change with its time (these become chapters even if no VOD is ever
   published), and the VOD ID and VOD chapters once they exist.
-- **Existing v1 recordings** get chapters from Twitch when the VOD still exists, and
-  none otherwise.
+- **v1 recordings** get chapters from Twitch, matched by time. The server keeps them in
+  a small file in its data directory, because Twitch deletes the VODs. A recording whose
+  VOD was gone before that has none.
 - **Cut-over:** recording must never stop. v2 first records the same broadcasts as v1
   into a separate folder. It replaces v1 only after its files match v1's for several
   broadcasts, and v1 stays installed, stopped, as a fallback. The existing

@@ -89,6 +89,9 @@ export const configSchema = z.object({
       maxImagesMB: z.number().positive().default(250),
     })
     .optional(),
+  // Asks Twitch, without an account, for the category changes of recorded
+  // broadcasts.
+  streamChapters: z.boolean().optional(),
   // Images for the seek bar.
   previews: z
     .object({

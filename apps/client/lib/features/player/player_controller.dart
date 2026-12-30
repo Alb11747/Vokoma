@@ -69,8 +69,13 @@ class PlayerController {
   Duration get duration => timeline == null ? engine.duration : Duration(milliseconds: timeline!.durationMs);
   Duration globalSample(Duration local) => timeline?.enginePosition(activePart!.itemId, local) ?? local;
   Duration get localPosition => position - offset;
+
+  /// The categories of a recorded broadcast, from the server. The file's own
+  /// chapters, which skipping an opening depends on, are in [engine].
+  List<Chapter> streamChapters = const [];
+
   List<Chapter> get chapters => timeline == null
-      ? engine.chapters
+      ? (streamChapters.isEmpty ? engine.chapters : streamChapters)
       : [for (final c in engine.chapters) Chapter(start: c.start + offset, title: c.title)];
 
   final TrackPreference trackPreference;

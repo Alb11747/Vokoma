@@ -49,6 +49,18 @@ void main() {
     engine.finishSeek();
   });
 
+  test('section seeks use stream chapters instead of those of the file', () async {
+    engine
+      ..duration = const Duration(seconds: 100)
+      ..position = const Duration(seconds: 15)
+      ..chapters = const [Chapter(start: Duration(seconds: 20))];
+    expect(c.chapters.single.start, const Duration(seconds: 20));
+    c.streamChapters = const [Chapter(start: Duration.zero), Chapter(start: Duration(seconds: 70))];
+    await c.perform(const SeekSection(forward: true));
+    expect(c.position, const Duration(seconds: 70));
+    engine.finishSeek();
+  });
+
   test('next section never jumps back to zero when duration is unknown', () async {
     engine.position = const Duration(seconds: 30);
     await c.perform(const SeekSection(forward: true));

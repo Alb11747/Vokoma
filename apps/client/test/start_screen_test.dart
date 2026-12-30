@@ -433,6 +433,48 @@ void main() {
     await leave(tester);
   });
 
+  for (final saved in [true, false]) {
+    testWidgets('a ${saved ? 'saved' : 'streamed'} recording shows its stream chapters', (tester) async {
+      const chapters = [
+        {'startMs': 0, 'endMs': 240000, 'title': 'Sky Garden'},
+        {'startMs': 240000, 'endMs': 1440000, 'title': 'Ending'},
+      ];
+      const streams = MediaPlace('r2', 'mock_cast', kind: 'stream');
+      store
+        ..remember('s1', FileEntry('Recording.ts', fileId: 'f-s1', sizeBytes: 100, itemId: 's1'), streams)
+        ..saveProgress('s1', position: const Duration(minutes: 5), duration: const Duration(minutes: 24));
+      if (saved) {
+        downloads = [
+          {
+            ...download('s1'),
+            'name': 'Recording.ts',
+            'path': '/videos/Recording.ts',
+            'rootId': 'r2',
+            'folder': 'mock_cast',
+            'kind': 'stream',
+            'previews': {
+              'previewId': 'p',
+              'state': 'ready',
+              'images': null,
+              'loudness': [-20],
+              'streamChapters': chapters,
+            },
+          },
+        ];
+      } else {
+        answers['/api/sync'] = () => answer([store.item('s1')!]);
+        answers['/api/files/f-s1/chapters'] = () => {'chapters': chapters};
+      }
+      await start(tester, unmetered: saved ? null : true);
+      expect(player, findsOneWidget);
+      // Paused, so the controls show.
+      expect(find.textContaining('5:00 / 24:00  ·  Ending'), findsOneWidget);
+      expect(find.text('Skip ending'), findsNothing, reason: 'only a chapter of the file is an ending');
+      expect(requested.where((p) => p.endsWith('/chapters')), saved ? isEmpty : hasLength(1));
+      await leave(tester);
+    });
+  }
+
   testWidgets('a deleted video says so instead of failing', (tester) async {
     answers['/api/sync'] = () => answer([fromServer('i1', gone: true)]);
     await start(tester);

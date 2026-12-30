@@ -54,6 +54,9 @@ void main() {
   final requests = <String>[];
   var hang = false;
 
+  /// The end of a path whose requests never get an answer.
+  String? hangAt;
+
   Map<String, Object?> ready({String id = 'p1'}) => {
     'previewId': id,
     'state': 'ready',
@@ -81,6 +84,7 @@ void main() {
   setUp(() async {
     requests.clear();
     hang = false;
+    hangAt = null;
     AbortingClient.aborted = 0;
     final session = MemoryTokenStore()
       ..session = StoredSession(server: Uri.https('media.example'), refreshToken: 'r', deviceId: 'd');
@@ -93,7 +97,7 @@ void main() {
         }
         expectSync(request.headers['Authorization'], 'Bearer a');
         requests.add('${request.method} $path ${request.headers['Range'] ?? ''}'.trim());
-        if (hang) return Completer<http.Response>().future;
+        if (hang || hangAt != null && path.endsWith(hangAt!)) return Completer<http.Response>().future;
         return answer!(request) ?? (throw http.ClientException('offline'));
       }),
     ))!;
@@ -211,6 +215,95 @@ void main() {
       expect(none.frame(at(0)), isNull);
       none.dispose();
     }
+  });
+
+  group('stream chapters', () {
+    const path = 'GET /api/files/f/chapters';
+    final chapters = [
+      {'startMs': 0, 'endMs': 60000, 'title': 'Sky Garden'},
+      {'startMs': 60000, 'endMs': 90000, 'title': 'Ending'},
+    ];
+    int asked() => requests.where((r) => r == path).length;
+    http.Response? reply(http.Request request, http.Response? Function() ofChapters) =>
+        request.method == 'POST' ? json({...ready(), 'images': null}) : ofChapters();
+
+    testWidgets('are asked for until the server has answered once', (tester) async {
+      await make(tester);
+      answer = (request) => reply(request, () => null);
+      final previews = Previews(api, 'f', wantsChapters: true, mayLoad: () => true);
+      await previews.ask();
+      await tester.pump();
+      expect(previews.loudness, isNotNull);
+      expect(previews.streamChapters, isEmpty);
+      answer = (request) => reply(request, () => json({'error': <String, Object>{}}, 503));
+      await later(tester);
+      expect(asked(), 2);
+      answer = (request) => reply(request, () => json({'chapters': chapters}));
+      await later(tester);
+      expect(previews.streamChapters.map((c) => (c.start.inSeconds, c.title)), [(0, 'Sky Garden'), (60, 'Ending')]);
+      await later(tester);
+      await previews.ask();
+      expect(asked(), 3);
+      previews.dispose();
+    });
+
+    testWidgets('do not hold back the loudness', (tester) async {
+      await make(tester);
+      hangAt = '/chapters';
+      answer = (request) => reply(request, () => null);
+      final previews = Previews(api, 'f', wantsChapters: true, mayLoad: () => true);
+      unawaited(previews.ask());
+      // Not awaited: a regression must fail here, not stop the whole run.
+      await tester.pump();
+      expect(asked(), 1);
+      expect(previews.loudness, isNotNull);
+      previews.dispose();
+      await tester.pump();
+      expect(AbortingClient.aborted, 1);
+    });
+
+    for (final (what, last) in [
+      ('there are none', () => json({'chapters': <Object>[]})),
+      (
+        'the server is older',
+        () => json({
+          'error': {'code': 'not_found', 'message': ''},
+        }, 404),
+      ),
+    ]) {
+      testWidgets('are not asked for again when $what', (tester) async {
+        await make(tester);
+        answer = (request) => reply(request, last);
+        final previews = Previews(api, 'f', wantsChapters: true, mayLoad: () => true);
+        await previews.ask();
+        await later(tester);
+        await later(tester);
+        expect(asked(), 1);
+        expect(previews.streamChapters, isEmpty);
+        previews.dispose();
+      });
+    }
+
+    testWidgets('come with a download, or from the server if it has none', (tester) async {
+      await make(tester);
+      answer = (request) => reply(request, () => json({'chapters': chapters}));
+      final saved = Previews(
+        api,
+        'f',
+        wantsChapters: true,
+        saved: {...ready(), 'streamChapters': chapters},
+        mayLoad: () => true,
+      );
+      expect(saved.streamChapters, hasLength(2));
+      await saved.ask();
+      expect(asked(), 0);
+      saved.dispose();
+      final older = Previews(api, 'f', wantsChapters: true, saved: ready(), mayLoad: () => true);
+      await older.ask();
+      await tester.pump();
+      expect(older.streamChapters, hasLength(2));
+      older.dispose();
+    });
   });
 
   testWidgets('uses no network when it may not', (tester) async {

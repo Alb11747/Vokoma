@@ -15,6 +15,7 @@ import {
 import type { FileHandle } from "node:fs/promises";
 import path from "node:path";
 import type { Chat } from "../chat/chat.js";
+import type { Archives } from "../streams/archives.js";
 import { SilenceParser } from "./auto-speed.js";
 import type { Config } from "../config.js";
 import { transaction, type Database } from "../db.js";
@@ -83,6 +84,7 @@ export class Previews {
     }>,
     private log: FastifyBaseLogger,
     private chat: Pick<Chat, "cachedSpikes">,
+    private archives: Pick<Archives, "cached">,
   ) {
     this.folder = path.join(config.dataDirectory, "previews");
     const jobs =
@@ -183,6 +185,7 @@ export class Previews {
         this.files.kindOf(fileId) === "stream"
           ? this.chat.cachedSpikes(fileId, source)
           : undefined,
+      streamChapters: this.archives.cached(fileId, source),
     };
   }
   async content(id: string): Promise<FileHandle> {

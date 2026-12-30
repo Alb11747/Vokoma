@@ -36,6 +36,7 @@ import { Sync } from "./sync/sync.js";
 import { probe } from "./media/probe.js";
 import { Copies, smallerCopyBytes } from "./media/copies.js";
 import { Previews } from "./media/previews.js";
+import { Archives } from "./streams/archives.js";
 import type { Encoder } from "./media/ffmpeg.js";
 import { RemuxParts } from "./media/parts.js";
 import { revision, remux, sourceRevision } from "./media/remux.js";
@@ -50,6 +51,7 @@ import {
   fileSchema,
   copySchema,
   previewsSchema,
+  streamChapterSchema,
   listingSchema,
   benchmarkUploadSchema,
   syncRequestSchema,
@@ -247,11 +249,30 @@ export async function buildApp(
     app.log,
     options.chatFetch ?? fetch,
   );
-  const previews = new Previews(config, db, files, readLocal, app.log, chat);
+  const archives = new Archives(
+    config,
+    db,
+    app.log,
+    options.chatFetch ?? fetch,
+  );
+  const previews = new Previews(
+    config,
+    db,
+    files,
+    readLocal,
+    app.log,
+    chat,
+    archives,
+  );
   const parts = new RemuxParts();
   app.addHook("onClose", async () => {
     await parts.close();
-    await Promise.all([copies.close(), previews.close(), chat.close()]);
+    await Promise.all([
+      copies.close(),
+      previews.close(),
+      chat.close(),
+      archives.close(),
+    ]);
     db.close();
   });
   app.setErrorHandler((error, request, reply) => {
@@ -625,6 +646,30 @@ export async function buildApp(
     },
   );
   app.get(
+    "/api/files/:fileId/chapters",
+    {
+      preHandler: secured,
+      schema: {
+        description:
+          "Category changes of a recorded broadcast, in milliseconds of this file. Empty when Twitch has none, or when the recording does not fit its archive. Chapters inside a file are in its metadata.",
+        params: z.object({ fileId: z.string() }),
+        response: {
+          200: z.object({ chapters: z.array(streamChapterSchema) }),
+          ...errors,
+          503: errorSchema,
+        },
+      },
+    },
+    async ({ params: { fileId } }) => ({
+      chapters: await archives.chapters(fileId, async () => {
+        const file =
+          (await files.cachedOverflow(fileId)) ?? (await readFile(fileId));
+        if ("handle" in file) await file.handle.close();
+        return file.metadata;
+      }),
+    }),
+  );
+  app.get(
     "/api/files/:fileId/remux",
     {
       exposeHeadRoute: false,
@@ -970,6 +1015,11 @@ export async function buildApp(
           app.log.error({ err }, "Smaller copies are not offered"),
         ),
       chat.start().catch(() => app.log.error("Chat unavailable")),
+      archives
+        .start()
+        .catch(() =>
+          app.log.error("Stream chapters unavailable: unreadable archive file"),
+        ),
       previews
         .start()
         .catch((err) => app.log.error({ err }, "Previews are not made")),

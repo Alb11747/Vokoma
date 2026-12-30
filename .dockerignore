@@ -7,6 +7,7 @@
 !server/src/chat/*.ts
 !server/src/library/*.ts
 !server/src/media/*.ts
+!server/src/streams/*.ts
 !server/src/sync/*.ts
 !apps/client/build/web/index.html
 !apps/client/build/web/login.html
