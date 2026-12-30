@@ -128,6 +128,7 @@ void main() {
       controller.dispose();
       await video.dispose();
       for (final id in [first, other]) {
+        web.window.localStorage.removeItem('vokoma-history-$id');
         await IndexedDbFileSystem.deleteDatabase('vokoma-watch-$id');
       }
     });
@@ -212,15 +213,21 @@ void main() {
     expect(requests.last['changes'], contains(isA<Map>().having((m) => m['positionMs'], 'positionMs', 0)));
     await owner.close();
 
+    final storage = web.window.localStorage;
+    expect(storage.getItem('vokoma-history-$first'), 'pending');
     expired = false;
     final different = await open(other);
     expect(await different.startOf(file, place), Duration.zero);
     expect(devices.last, other);
     expect(requests.last['changes'], isEmpty);
+    expect(storage.getItem('vokoma-history-$first'), 'pending');
+    expect(storage.getItem('vokoma-history-$other'), isNull);
     final reopened = await open(first);
     await reopened.startOf(file, place);
     expect(devices.last, first);
     expect(requests.last['since'], 2);
     expect((requests.last['changes'] as List).single['positionMs'], 0);
+    await reopened.close();
+    expect(storage.getItem('vokoma-history-$first'), isNull);
   });
 }

@@ -51,6 +51,10 @@ SQLite works on a separate memory copy. Each serialized flush compares it with t
 
 `web/login.html` uses the packaged local SimpleWebAuthn helper. Open the plain sign-in page, choose Set up a passkey and enter the separate one-use code. Confirm the new passkey before returning to the player. For later visits, choose Sign in with a passkey. The browser sends its HttpOnly session cookie automatically. No password or session token passes through Flutter. See the [server guide](../../server/README.md#browser-access) for proxy and enrollment requirements. The browser database stays bound to its original device. Confirmed history comes back from sync after a new login. Pending changes from another device are never replayed.
 
+Before signing in or confirming a new key, choose whether to continue or return to the player to sync the active session first. If another tab owns history, sync there. To resume confirmation, reopen setup and choose Continue confirmation. An expired session can no longer upload edits. Sign-out tries to save and sync first and offers to stay signed in if that fails or edits remain, including edits awaiting file identification.
+
+Only a per-device status flag in local storage tells the sign-in page that changes are pending or storage was unreliable. The page never opens a history database. Missing flags, older versions and inaccessible storage cannot establish that earlier sessions synced, so the page still warns and asks before continuing.
+
 ### Browser playback
 
 Pass the same-origin `/api/files/{fileId}/content` URI to `open` without headers, user information, query or fragment. The server must authorize range requests with its HttpOnly cookie. The browser sends same-origin cookies even with the media element's anonymous CORS setting. The runner restricts media to the page origin. No loopback proxy is involved.

@@ -50,8 +50,17 @@
     <button id="confirm">Confirm and sign in</button>
     <button id="cancel" class="secondary">Cancel setup</button>
   </section>
+  <section id="history" hidden>
+    <h1>Before you continue</h1>
+    <p id="status"></p>
+    <p>Your synced history is safe. Unsynced changes stay with the old session and won’t appear after you sign in.</p>
+    <p id="syncHelp">Return to the player to sync first. If it’s open in another tab, finish syncing there. Then reopen sign-in. To finish setup, choose Set up a passkey and Continue confirmation.</p>
+    <button id="syncFirst">Return to player to sync</button>
+    <button id="proceed" class="secondary">Continue without syncing</button>
+    <button id="stay" class="secondary">Back</button>
+  </section>
   <p id="message" role="alert"></p>
-  <footer>Your synced history is safe. Changes that didn’t sync in a previous session won’t appear here. <a href="/">Return to the player</a> to sync first if you’re still signed in.</footer>
+  <footer id="notice">Changes that didn’t sync before a session ended or the player was upgraded won’t carry over.</footer>
   <noscript>Enable JavaScript to use a passkey.</noscript>
 </main>
 </body>

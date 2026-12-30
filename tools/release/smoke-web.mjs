@@ -105,11 +105,18 @@ try {
   await page.click('#create');
   await page.locator('#confirm').waitFor();
   assert.equal((await inspect('/api/auth/session')).status, 401);
+  await page.click('#confirm');
+  await page.locator('#proceed').waitFor();
+  assert.match(await page.innerText('#status'), /no active session/);
+  await page.click('#stay');
+  assert.equal((await inspect('/api/auth/session')).status, 401);
+  await page.click('#confirm');
+  await page.locator('#proceed').waitFor();
   const [session, sync, wasm] = await Promise.all([
     page.waitForResponse(origin + '/api/auth/session'),
     page.waitForResponse(origin + '/api/sync'),
     page.waitForResponse(origin + '/sqlite3.wasm'),
-    page.click('#confirm'),
+    page.click('#proceed'),
   ]);
   assert.equal(session.status(), 200);
   const { deviceId } = await session.json();
@@ -121,8 +128,17 @@ try {
   // Replace the session through a second sign-in in the same cookie jar.
   await page.goto('/login.html');
   await page.setViewportSize({ width: 1280, height: 800 });
+  await page.click('#signin');
+  await page.locator('#syncFirst').waitFor();
+  const [originalSync] = await Promise.all([
+    page.waitForResponse(origin + '/api/sync'), page.click('#syncFirst'),
+  ]);
+  assert.equal(originalSync.request().headers()['x-vokoma-device'], deviceId);
+  await page.goto('/login.html');
+  await page.click('#signin');
+  await page.locator('#proceed').waitFor();
   const [replacement] = await Promise.all([
-    page.waitForResponse(origin + '/api/auth/session'), page.click('#signin'),
+    page.waitForResponse(origin + '/api/auth/session'), page.click('#proceed'),
   ]);
   const current = await replacement.json();
   assert.ok(current.deviceId && current.deviceId !== deviceId);
@@ -145,6 +161,8 @@ try {
   assert.match(media.headers()['content-range'], /^bytes 0-/);
   const video = page.locator('video');
   await page.waitForFunction(() => document.querySelector('video')?.readyState >= 2);
+  // Leave an actual playback edit unsent before replacing the session.
+  await page.route('**/api/sync', route => route.fulfill({ status: 503 }));
   await page.keyboard.press('Space');
   await page.waitForFunction(() => document.querySelector('video')?.currentTime > 0.2);
   await page.keyboard.press('Space');
@@ -156,17 +174,40 @@ try {
     return player && !player.seeking && player.currentTime >= start + 4;
   }, before);
   await page.keyboard.press('Escape');
+  const marker = 'vokoma-history-' + current.deviceId;
+  await page.waitForFunction(key => localStorage.getItem(key) === 'pending', marker);
+  await page.goto('/login.html');
+  await page.click('#signin');
+  await page.locator('#syncFirst').waitFor();
+  assert.match(await page.innerText('#status'), /haven’t synced/);
+  await page.click('#stay');
+  assert.deepEqual(JSON.parse((await inspect('/api/auth/session')).text), current);
+  await page.click('#signin');
+  await page.locator('#proceed').waitFor();
+  await page.unroute('**/api/sync');
+  const [freshSync] = await Promise.all([
+    page.waitForResponse(origin + '/api/sync'), page.click('#proceed'),
+  ]);
+  const freshId = freshSync.request().headers()['x-vokoma-device'];
+  assert.ok(freshId && freshId !== current.deviceId);
+  assert.equal(freshSync.request().postDataJSON().since, 0);
+  assert.deepEqual(freshSync.request().postDataJSON().changes, []);
+  assert.equal(await page.evaluate(key => localStorage.getItem(key), marker), 'pending');
+  await page.locator('flt-semantics-placeholder').evaluate(element => element.click());
   const [logout] = await Promise.all([
     page.waitForResponse(origin + '/api/auth/logout'),
     page.getByRole('button', { name: 'Sign out' }).click(),
   ]);
-  assert.equal(logout.request().headers()['x-vokoma-device'], current.deviceId);
+  assert.equal(logout.request().headers()['x-vokoma-device'], freshId);
   assert.equal(logout.status(), 204);
   await page.waitForURL(origin + '/login.html');
   assert.equal((await inspect('/api/auth/session')).status, 401);
   assert.equal((await inspect(media.url(), 'GET', { Range: 'bytes=0-1' })).status, 401);
+  await page.click('#signin');
+  await page.locator('#proceed').waitFor();
+  assert.match(await page.innerText('#status'), /haven’t synced/);
   const [returned] = await Promise.all([
-    page.waitForResponse(origin + '/api/auth/session'), page.click('#signin'),
+    page.waitForResponse(origin + '/api/auth/session'), page.click('#proceed'),
   ]);
   assert.equal(returned.status(), 200);
   assert.notEqual((await returned.json()).deviceId, current.deviceId);

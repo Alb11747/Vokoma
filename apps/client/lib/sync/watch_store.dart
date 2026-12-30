@@ -690,6 +690,12 @@ SELECT v.*,i.* FROM visible v LEFT JOIN described_item i ON i.id=v.item_id
   String get _sendable =>
       _bookmarkSupport ? "$_knownItem AND type <> 'bookmarkAck'" : '$_knownItem AND bookmark_id IS NULL';
 
+  /// Leaving a session also strands edits awaiting file identity or support.
+  /// Keep this separate from the retry predicate to avoid futile sync loops.
+  bool get hasLocalEdits =>
+      _db.select("SELECT 1 FROM change WHERE type <> 'bookmarkAck' LIMIT 1").isNotEmpty ||
+      _db.select('SELECT 1 FROM series_change WHERE acknowledged<>1 LIMIT 1').isNotEmpty;
+
   // Retry a failed first capability probe, and finish fetching a paged
   // acknowledgement even if there is nothing left to upload.
   bool get hasUnsent {

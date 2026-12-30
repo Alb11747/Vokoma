@@ -16,6 +16,9 @@ void main() {
     expect(script, contains('startRegistration'));
     expect(script, contains('startAuthentication'));
     expect(script, isNot(contains('/api/auth/login')));
-    expect(script, isNot(matches(RegExp('localStorage|sessionStorage|location.search'))));
+    expect(script, isNot(matches(RegExp('setItem|sessionStorage|location.search|indexedDB'))));
+    expect(script, contains('vokoma-history-'));
+    expect(script, contains('reviewHistory("confirm")'));
+    expect(script, contains('reviewHistory("signIn")'));
   });
 }
