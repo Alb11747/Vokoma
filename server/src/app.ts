@@ -660,8 +660,17 @@ export async function buildApp(
       response: { ...errors, 416: errorSchema },
     },
     handler: async (req, reply) => {
-      const { handle, remote, row } = await files.get(req.params.fileId);
-      await sendContent(req, reply, handle, remote, mediaType(row.path));
+      const file = await files.get(req.params.fileId);
+      const { handle, remote, row } = file;
+      await sendContent(req, reply, handle, remote, (stat) =>
+        mediaType(
+          row.path,
+          row.size === Number(stat.size) &&
+            row.mtime === (remote ? file.sourceMtime : stat.mtimeNs.toString())
+            ? row.probe
+            : null,
+        ),
+      );
       return reply;
     },
   });

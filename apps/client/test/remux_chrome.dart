@@ -5,6 +5,7 @@ import 'package:sqlite3/wasm.dart';
 import 'package:vokoma/api/library.dart';
 import 'package:vokoma/api/sync_api.dart';
 import 'package:vokoma/engine/browser_engine.dart';
+import 'package:vokoma/engine/player_engine.dart';
 import 'package:vokoma/engine/web_engine.dart';
 import 'package:vokoma/features/player/player_controller.dart';
 import 'package:vokoma/features/player/watch_recorder.dart';
@@ -98,6 +99,19 @@ Future<void> exercise() async {
   await controller.seeksIdle;
   recorder.dispose();
   check(engine.failure == PlaybackFailure.transfer && store.item('item')!.position!.ms == last, 'stale revision');
+  await open(86600);
+  at(86600);
+  await engine.setSpeed(4);
+  final ended = engine.stateStream.firstWhere((s) => s == EngineState.ended);
+  await engine.play();
+  await ended.timeout(const Duration(seconds: 8));
+  await engine.setSpeed(1);
+  await controller.togglePlay();
+  await engine.positionStream
+      .firstWhere((p) => engine.playing && p.inMilliseconds > 100 && p.inMilliseconds < 1000)
+      .timeout(const Duration(seconds: 3));
+  await engine.pause();
+  check(engine.remuxing && engine.duration.inMilliseconds == 102000, 'replay');
   await open(36000);
   at(42000);
   await Future<void>.delayed(const Duration(milliseconds: 100));
@@ -110,6 +124,18 @@ Future<void> exercise() async {
   await engine.seekAndSettle(const Duration(seconds: 1));
   at(1000);
   check(!engine.remuxing && engine.duration.inSeconds == 2, 'direct');
+  await engine.open(Uri.base.resolve('/api/files/unsupported/content'), play: false, fileName: 'unsupported.ts');
+  check(engine.failure == PlaybackFailure.format, 'ineligible transport');
+  await engine.open(
+    Uri.base.resolve('/api/files/replaced/content'),
+    play: false,
+    fileName: 'replaced.ts',
+    start: const Duration(seconds: 1),
+  );
+  at(1000);
+  check(!engine.remuxing && engine.videoSize != null, 'MP4 under transport name');
+  await engine.seekAndSettle(const Duration(milliseconds: 500));
+  at(500);
   controller.dispose();
   await engine.dispose();
   sync.close();

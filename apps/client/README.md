@@ -61,7 +61,7 @@ Pass the same-origin `/api/files/{fileId}/content` URI to `open` without headers
 
 `open` settles when the first frame is available, loading fails, the source changes or the engine closes. Initial failure reports the original URI and a message. A later failure reports only a message. `failure` in `engine/browser_engine.dart` tells a format problem from a broken transfer and a timeout. A blocked autoplay request leaves playback available through a Play gesture. For resume, use `play: false` and supply `start`.
 
-Pass the original `fileName` too. For .ts, .mts and .m2ts recordings WebEngine reads metadata and uses the [server remux protocol](../../server/README.md#browser-playback-of-transport-streams). Other files stay on direct playback. The browser needs MediaSource with the advertised H.264 and AAC codecs. Unsupported recordings offer the native app. A changed revision stops playback. Retry probes the new revision and starts from the last confirmed position.
+Pass the original `fileName` too. For .ts, .mts and .m2ts recordings WebEngine checks the container first. An MP4 under a .ts name plays directly. Actual transport streams use the [server remux protocol](../../server/README.md#browser-playback-of-transport-streams). Other files stay on direct playback. The browser needs MediaSource with the advertised H.264 and AAC codecs. Unsupported recordings offer the native app. A changed revision stops playback. Retry probes the new revision and starts from the last confirmed position.
 
 The player keeps both tracks on their source timeline and presents time relative to the first picture. It pauses fetch around 25 seconds ahead and trims back to about 15 seconds behind when more than 30 seconds accumulate. Actual byte use depends on bitrate, browser queues and keyframe spacing. Unbuffered seeks replace the stream. Only confirmed landings update history. Picture gaps signaled by the server are excluded from watch ranges, including when the browser reports continuous buffering. Gaps outside the responses fetched so far are unknown.
 
@@ -75,7 +75,7 @@ printf 'invalid video' > test/engine_invalid.webm
 flutter test --platform chrome test/web_engine_chrome.dart
 ```
 
-The offline remux gate uses the synthetic 102-second recording from the server test. From the repository root, generate all four clips before the test replaces the file or moves it to overflow storage. Choose a new output directory outside Git. Only the five playback headers are saved. The harness rejects mixed revisions and extra headers.
+The offline remux gate uses the synthetic 102-second recording from the server test. Run the server test from the repository root. It exports four clips from one revision before moving the file, then generates a direct-play MP4 with the original .ts name. Choose a new output directory outside Git. Only the five playback headers are saved. The harness rejects mixed revisions and extra headers.
 
 ```sh
 export WIRE="$(mktemp -d)/wire"
@@ -86,7 +86,7 @@ Build the standalone test target in a disposable checkout. Run the browser phase
 
 ```sh
 cd apps/client
-flutter build web --no-web-resources-cdn --target test/remux_chrome.dart
+flutter build web --no-web-resources-cdn --no-wasm-dry-run --target test/remux_chrome.dart
 cd test
 CHROME=/path/to/chrome node remux.cjs
 ```

@@ -522,7 +522,13 @@ export class Files {
     };
     try {
       await stat();
-      return { row, handle, remote: true as const, stat };
+      return {
+        row,
+        handle,
+        remote: true as const,
+        stat,
+        sourceMtime: entry.mtime,
+      };
     } catch (error) {
       await handle.close();
       throw error;
