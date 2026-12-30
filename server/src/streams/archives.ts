@@ -275,6 +275,7 @@ export class Archives {
     this.archives = archives;
   }
 
+  /** Undefined without an archive, null if none could have chapters. */
   private find(fileId: string) {
     const row = this.db
       .prepare(
@@ -285,15 +286,17 @@ export class Archives {
     if (!row) throw new HttpError(404, "not_found", "File not found");
     const info =
       row.kind === "stream" ? recording(String(row.name)) : undefined;
-    const archive = info && archiveOf(this.archives.values(), info);
-    if (!archive?.chapters.length) return;
+    if (!info) return null;
+    const archive = archiveOf(this.archives.values(), info);
+    if (!archive) return;
+    if (!archive.chapters.length) return null;
     return {
       source: `${row.size}:${row.mtime}`,
       probe: row.probe === null ? null : String(row.probe),
       place: (durationMs: number | null) =>
         durationMs === null
           ? []
-          : placeChapters(archive, info!.start, durationMs, this.next(info!)),
+          : placeChapters(archive, info.start, durationMs, this.next(info)),
     };
   }
   /** When the next recording started. Its file can be gone by now. */
@@ -322,7 +325,13 @@ export class Archives {
     fileId: string,
     metadata: () => Promise<Metadata>,
   ): Promise<StreamChapter[]> {
-    const found = this.find(fileId);
+    let found = this.find(fileId);
+    // Players ask once, so an empty answer must not come too early. An update
+    // always ends: it has a time limit, never throws, and stops at shutdown.
+    if (found === undefined && this.working) {
+      await this.working;
+      found = this.find(fileId);
+    }
     if (!found) return [];
     const { durationMs } = await metadata();
     return found.place(durationMs);

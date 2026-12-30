@@ -171,7 +171,7 @@ async function library(t: TestContext) {
       )
       .run(randomUUID(), itemName, kind);
   add(name(created));
-  let reply: () => Response = () => Response.json(answer());
+  let reply: () => Response | Promise<Response> = () => Response.json(answer());
   const asked: { variables: { login: string } }[] = [];
   const warnings: unknown[] = [];
   const open = (streamChapters = true) => {
@@ -183,7 +183,13 @@ async function library(t: TestContext) {
         assert.equal(String(url), "https://gql.twitch.tv/gql");
         assert.equal(new Headers(init!.headers).get("authorization"), null);
         asked.push(JSON.parse(String(init!.body)));
-        return reply();
+        // Like fetch, end with an error when the server stops.
+        const stopped = new Promise<never>((_, reject) =>
+          init!.signal!.addEventListener("abort", () =>
+            reject(new Error("aborted")),
+          ),
+        );
+        return Promise.race([stopped, (async () => reply())()]);
       },
     );
     t.after(() => archives.close());
@@ -194,6 +200,7 @@ async function library(t: TestContext) {
     await rm(dataDirectory, { recursive: true, force: true });
   });
   return {
+    db,
     file,
     add,
     open,
@@ -292,6 +299,69 @@ test("an update replaces the saved file by a complete one", async (t) => {
   } finally {
     await reader.close();
   }
+});
+
+test("a first answer waits for a running update, but only if it could help", async (t) => {
+  const f = await library(t);
+  const later = created + 24 * hour;
+  f.add(name(later));
+  f.add(name(created + 48 * hour));
+  f.add("Mock Show S01E01", "anime");
+  const metadata = async () => ({ durationMs: 3 * hour }) as never;
+  const ids = f.db.prepare("SELECT id FROM item ORDER BY rowid").all();
+  for (const [i, { id }] of ids.entries())
+    f.db
+      .prepare(
+        "INSERT INTO media_file(id,root_id,path,size,mtime,probe,item_id) VALUES(?,'s',?,1,'2','{}',?)",
+      )
+      .run("f" + i, "file" + i, id!);
+  const at = (id: string, start: number, more = {}) =>
+    archive({ id, createdAt: new Date(start).toISOString(), ...more });
+  await writeFile(
+    f.file,
+    JSON.stringify({
+      version: 1,
+      archives: [
+        at("1", created),
+        at("2", created + 48 * hour, { chapters: [] }),
+      ],
+    }),
+  );
+  let release!: (response: Response) => void;
+  const hold = () =>
+    f.reply(() => new Promise<Response>((resolve) => (release = resolve)));
+  hold();
+  const archives = f.open();
+  await archives.start();
+  const count = async (id: string) =>
+    (await archives.chapters(id, metadata)).length;
+  // These would never settle if they waited.
+  assert.equal(await count("f0"), 3);
+  assert.equal(await count("f2"), 0, "its archive has no chapters");
+  assert.equal(await count("f3"), 0, "not a recording");
+  assert.equal(archives.cached("f1", "1:2"), undefined);
+  // A failed update still leads to an answer.
+  const failed = count("f1");
+  release(new Response("busy", { status: 503 }));
+  assert.equal(await failed, 0);
+  f.reply(() => new Response("busy", { status: 503 }));
+  await archives.update();
+  hold();
+  const updated = archives.update();
+  const waiting = count("f1");
+  release(Response.json(answer(node(at("3", later)))));
+  assert.equal(await waiting, 3);
+  await updated;
+  // So does stopping the server.
+  f.add(name(created + 72 * hour));
+  f.db.exec(
+    "UPDATE media_file SET item_id=(SELECT id FROM item ORDER BY rowid DESC LIMIT 1) WHERE id='f1'",
+  );
+  hold();
+  void archives.update();
+  const stopped = count("f1");
+  await archives.close();
+  assert.equal(await stopped, 0);
 });
 
 test("a small fault that lasts does not hide a complete failure", async (t) => {
