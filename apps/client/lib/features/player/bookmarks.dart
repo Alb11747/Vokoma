@@ -71,12 +71,14 @@ class PlayerBookmarks extends ValueNotifier<List<Bookmark>> {
 
   void add(Duration position, {required String name, required String? subfolder}) {
     final target = timeline?.locate(_ms(position));
-    _write((store) => store.addBookmark(
-      target?.part.itemId ?? _item,
-      positionMs: target?.positionMs ?? _ms(position),
-      name: name,
-      subfolder: subfolder,
-    ));
+    _write(
+      (store) => store.addBookmark(
+        target?.part.itemId ?? _item,
+        positionMs: target?.positionMs ?? _ms(position),
+        name: name,
+        subfolder: subfolder,
+      ),
+    );
   }
 
   void edit(Bookmark bookmark, Duration position, {required String name, required String? subfolder}) {

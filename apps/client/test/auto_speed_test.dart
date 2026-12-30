@@ -32,9 +32,11 @@ void main() {
 
   test('the speed rises and falls smoothly, and is normal at both ends', () {
     final auto = AutoSpeed(enabled: true)
-      ..use(silenceByTrack: [
-        [window(10, 40)],
-      ])
+      ..use(
+        silenceByTrack: [
+          [window(10, 40)],
+        ],
+      )
       ..track = 0;
     double at(double seconds) => auto.speedAt(Duration(milliseconds: (seconds * 1000).round()), maxSpeed: 3)!;
     expect([0.0, 9.9, 10.0, 11.0, 12.0, 14.0, 25.0, 38.0, 39.0, 39.9, 40.0].map(at), [
