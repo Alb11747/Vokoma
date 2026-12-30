@@ -109,6 +109,27 @@ class Remux {
   static const _backoffMs = [250, 500, 1000, 2000, 4000, 8000, 10000];
   static const _limit = Duration(seconds: 30);
   final _budget = Stopwatch();
+  final _idle = Stopwatch();
+  bool _paused = false;
+  bool _active = false;
+
+  // Only the engine knows when a picture has opened. A new element also
+  // starts paused, and must still time out if it never decodes a frame.
+  void playbackChanged(bool paused) {
+    _paused = paused;
+    _updateClocks();
+  }
+
+  void _updateClocks() {
+    if (_active && !_paused) {
+      _idle.start();
+      if (recovering) _budget.start();
+    } else {
+      _idle.stop();
+      _budget.stop();
+    }
+  }
+
   int _attempts = 0;
   double? _failedEnd;
 
@@ -145,27 +166,30 @@ class Remux {
       } on _Interrupted {
         // Transient status, timeout or a truncated response.
       } finally {
+        _active = false;
+        _updateClocks();
         _cancelTransfer();
       }
       if (_abort.isCompleted) return;
       recovering = true;
       _failedEnd ??= math.max(_frontier, math.max(confirmed(_clock), target.inMilliseconds / 1000));
-      _budget.stop();
       // Let the existing element play down its buffer. A paused frame can
       // wait indefinitely without burning retries or losing play permission.
       // EOF can arrive while the initial seek is decoding an already
       // buffered target. Check the timeline even before the first frame.
-      while (!_abort.isCompleted &&
-          (_ahead > 5 ||
-              (!video.seeking && video.paused && video.readyState >= web.HTMLMediaElement.HAVE_CURRENT_DATA))) {
+      while (!_abort.isCompleted && (_ahead > 5 || _paused)) {
         await Future<void>.delayed(const Duration(milliseconds: 200));
       }
       if (_abort.isCompleted) return;
       if (_attempts >= _backoffMs.length || _budget.elapsed >= _limit) throw const _Interrupted();
-      _budget.start();
+      _active = true;
+      _updateClocks();
       final delay = Duration(milliseconds: _backoffMs[_attempts++]);
       final remaining = _limit - _budget.elapsed;
       await Future.any([_abort.future, Future<void>.delayed(delay < remaining ? delay : remaining)]);
+      while (!_abort.isCompleted && _paused) {
+        await Future<void>.delayed(const Duration(milliseconds: 200));
+      }
       if (_abort.isCompleted) return;
       if (_budget.elapsed >= _limit) throw const _Interrupted();
       // Keep the playhead fixed. Re-feed the preceding GOP so the decoder
@@ -180,11 +204,12 @@ class Remux {
     final uri = content.resolve('remux').replace(queryParameters: {'startMs': start.toString(), 'revision': revision!});
     // The open timer still bounds the first picture. Once recovering, even
     // a trickle of bytes must make progress within the shared retry budget.
-    final deadline = recovering
-        ? Timer.periodic(const Duration(milliseconds: 250), (_) {
-            if (_budget.elapsed >= _limit) _cancelTransfer();
-          })
-        : null;
+    _idle.reset();
+    _active = true;
+    _updateClocks();
+    final deadline = Timer.periodic(const Duration(milliseconds: 250), (_) {
+      if (_active && !_paused && (_idle.elapsed >= _limit || _budget.elapsed >= _limit)) _cancelTransfer();
+    });
     try {
       final response = await _client.send(
         http.AbortableRequest('GET', uri, abortTrigger: request.future)..followRedirects = false,
@@ -220,20 +245,15 @@ class Remux {
       }
       await _append(response);
     } finally {
-      deadline?.cancel();
+      deadline.cancel();
     }
   }
 
   Future<void> _append(http.StreamedResponse response) async {
     final buffer = _buffer!;
     final boxes = _Boxes((end) => _pictureEnd = math.max(_pictureEnd ?? end, end));
-    await for (final chunk in response.stream.timeout(
-      const Duration(seconds: 30),
-      onTimeout: (sink) {
-        _cancelTransfer();
-        sink.addError(const _Interrupted());
-      },
-    )) {
+    await for (final chunk in response.stream) {
+      _idle.reset();
       for (final bytes in boxes.split(chunk, gaps)) {
         while (!_abort.isCompleted) {
           final ranges = buffer.buffered;
@@ -243,11 +263,13 @@ class Remux {
             await _event(buffer, 'updateend', () => buffer.remove(0, clock - 15));
           }
           if (confirmed(ranges.end(ranges.length - 1) - origin) < _clock + 25) break;
-          _budget.stop();
+          _active = false;
+          _updateClocks();
           await Future<void>.delayed(const Duration(milliseconds: 250));
         }
         if (_abort.isCompleted) return;
-        if (recovering) _budget.start();
+        _active = true;
+        _updateClocks();
         await _event(buffer, 'updateend', () => buffer.appendBuffer(bytes.toJS));
         if (_abort.isCompleted) return;
         if (_failedEnd case final end? when _newCoverage(end) >= 10) {

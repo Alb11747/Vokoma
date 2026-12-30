@@ -147,6 +147,8 @@ async function recovery(browser) {
   const waiting = new Map();
   const cancelled = new Set();
   const partial = new Map();
+  const stalled = new Map();
+  const inflight = ['headers', 'body', 'timeout'];
   let pausedCut;
   let releaseGap;
   const refused = new Map();
@@ -204,6 +206,13 @@ async function recovery(browser) {
       releaseGap = null;
       return res.end();
     }
+    if (api === 'resume') {
+      const retry = stalled.get(files);
+      if (!retry || retry.destroyed) return res.writeHead(409).end();
+      if (!retry.headersSent) retry.writeHead(200, headers(0));
+      retry.end(original.subarray(files === 'body' ? 8 : 0));
+      return res.end();
+    }
     if (api === 'cut') {
       const open = partial.get(files);
       if (!open || open.destroyed) return res.writeHead(409).end();
@@ -239,6 +248,14 @@ async function recovery(browser) {
       return;
     }
     const fields = headers(clip);
+    if (inflight.includes(name)) {
+      if (attempt === 1) return res.writeHead(200, fields).end(original.subarray(0, media[2][0] + media[2][1]));
+      if (name === 'body') res.writeHead(200, fields).write(original.subarray(0, 8));
+      stalled.set(name, res);
+      waiting.get(name)?.end();
+      waiting.set(name, null);
+      return;
+    }
     if (name === 'legacy') {
       delete fields['x-vokoma-completion'];
       return res.writeHead(200, fields).end(original.subarray(0, -12));
@@ -293,7 +310,7 @@ async function recovery(browser) {
         if (!(raw > Number(headers(12700)['x-vokoma-origin-ms']) / 1000 + 30)) errors.push('gap not exercised: ' + raw);
         return route.continue();
       }
-      if (/^\/(api|pending|cut)\//.test(url.pathname)) return route.continue();
+      if (/^\/(api|pending|cut|resume)\//.test(url.pathname)) return route.continue();
       const name = url.pathname.slice(1) || 'index.html';
       const file = name === 'sqlite3.wasm' ? name : path.join(web, name);
       return fs.existsSync(file) ? route.fulfill({ path: file }) : route.fulfill({ status: 404 });
@@ -306,6 +323,12 @@ async function recovery(browser) {
         return el;
       };
     });
+    await page.goto(origin + '/?inflight');
+    await page.waitForFunction(() => /^(passed|failed)/.test(document.title), null, { timeout: 60000 });
+    console.log(requests);
+    assert.equal(await page.title(), 'passed');
+    assert.deepEqual(errors, []);
+    for (const name of inflight) assert.equal(requests[name].length, 2, name);
     await page.goto(origin + '/?recover');
     await page.waitForFunction(() => /^(passed|failed)/.test(document.title), null, { timeout: 150000 });
     console.log(requests, cancelled);

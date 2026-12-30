@@ -26,7 +26,9 @@ void check(bool ok, String detail) {
 
 Future<void> main() async {
   try {
-    if (Uri.base.query == 'refusals') {
+    if (Uri.base.query == 'inflight') {
+      await Future.wait(['headers', 'body', 'timeout'].map(inflight));
+    } else if (Uri.base.query == 'refusals') {
       await refusals();
     } else if (Uri.base.query == 'recover') {
       await recovery();
@@ -274,6 +276,37 @@ Future<void> refusals() async {
         check(engine.failure == PlaybackFailure.transfer && engine.state == EngineState.idle, 'unbounded $name');
       }
     }
+  } finally {
+    await engine.dispose();
+  }
+}
+
+// All three retries stall at the server. Only the actively playing one
+// should time out before we release the other two.
+Future<void> inflight(String name) async {
+  final engine = WebEngine();
+  try {
+    await engine.setSpeed(2);
+    await engine.setMuted(true);
+    await engine.open(Uri.base.resolve('/api/files/$name/content'), fileName: 'fixture.ts', play: false);
+    await engine.play();
+    await web.window.fetch('/pending/$name'.toJS).toDart.timeout(const Duration(seconds: 12));
+    if (name == 'timeout') {
+      final active = Stopwatch()..start();
+      await engine.stateStream.firstWhere((s) => s == EngineState.idle).timeout(const Duration(seconds: 33));
+      check(active.elapsed.inSeconds >= 28 && engine.failure == PlaybackFailure.transfer, 'wrong active deadline');
+      return;
+    }
+    await engine.pause();
+    final held = engine.position;
+    check(held.inSeconds >= 10 && engine.videoSize != null, 'missing retry frame $name');
+    await Future<void>.delayed(const Duration(seconds: 34));
+    check(engine.position == held && engine.failure == null && !engine.playing, 'lost paused retry $name');
+    await engine.play();
+    final release = await web.window.fetch('/resume/$name'.toJS).toDart.timeout(const Duration(seconds: 3));
+    check(release.ok, 'abandoned paused retry $name');
+    await engine.positionStream.firstWhere((p) => p.inSeconds >= 20).timeout(const Duration(seconds: 10));
+    check(engine.failure == null && engine.playing, 'failed after resume $name');
   } finally {
     await engine.dispose();
   }

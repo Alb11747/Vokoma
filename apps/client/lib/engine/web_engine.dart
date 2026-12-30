@@ -177,6 +177,7 @@ class WebEngine implements BrowserEngine, TransportPlayback {
       }
       if (source.seeked) source.finishSeek(true);
     }
+    if (source.opened.isCompleted) remux?.playbackChanged(video.paused);
     _emit();
   }
 
