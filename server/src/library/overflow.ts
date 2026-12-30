@@ -31,6 +31,7 @@ export type Recording = {
   path: string;
   size: number;
   mtime: string;
+  digest: string;
 };
 type Tree = Map<string, Map<string, Recording | "folder">>;
 export type Inventory = { tree: Tree; current: () => Promise<boolean> };
@@ -62,6 +63,7 @@ export async function inventory(file: string): Promise<Inventory> {
               path: row.relative_path,
               size: row.size_bytes,
               mtime: row.mtime_ns,
+              digest: row.sha256.toLowerCase(),
             }
           : "folder",
       );
