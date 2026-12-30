@@ -139,21 +139,17 @@ export class Passkeys {
     this.db.prepare("DELETE FROM passkey_limit WHERE reset<=?").run(now);
     const count = this.db.prepare(`INSERT INTO passkey_limit VALUES (?,1,?)
       ON CONFLICT(bucket) DO UPDATE SET attempts=attempts+1 RETURNING attempts`);
-    for (const [bucket, max] of [
-      ["total", 300],
-      ["peer:" + ip, 60],
-      ...(register
-        ? [
-            ["setup", 50],
-            ["setup:" + ip, 5],
-          ]
-        : []),
-    ] as [string, number][]) {
+    const charge = (bucket: string, max: number) => {
       if (
         (count.get(bucket, now + minute) as { attempts: number }).attempts > max
       )
         throw limited();
-    }
+    };
+    // A throttled peer must not consume another peer's shared allowance.
+    charge("peer:" + ip, 60);
+    if (register) charge("setup:" + ip, 5);
+    if (register) charge("setup", 50);
+    charge("total", 300);
   }
   private start(
     req: FastifyRequest,
