@@ -6,6 +6,8 @@ import path from "node:path";
 export const keptBenchmarkUploads = 20;
 
 const prefix = "benchmark-";
+/** The time in the newest name. */
+let latest = 0;
 
 /** A short filename part: ASCII letters, digits, `.`, `_` and `-` only. */
 function sanitize(text: string): string {
@@ -20,17 +22,20 @@ function sanitize(text: string): string {
 /**
  * Writes an uploaded engine benchmark results file as a new file under
  * `<dataDirectory>/diagnostics` and removes all but the newest uploads.
- * Names start with a UTC timestamp so they sort by upload time; the random
- * part keeps two uploads in the same millisecond apart. Returns the name.
+ * Names start with a UTC timestamp so they sort by upload time. The random
+ * part keeps them apart after a restart or a change of the clock. Returns the
+ * name.
  */
 export async function saveBenchmarkUpload(
   dataDirectory: string,
   upload: { device: string; appVersion: string; content: string },
-  now = new Date(),
 ): Promise<string> {
+  // Never the same millisecond twice, or the random part would decide which
+  // upload counts as older.
+  latest = Math.max(Date.now(), latest + 1);
+  const stamp = new Date(latest).toISOString().replace(/[-:]/g, "");
   const directory = path.join(dataDirectory, "diagnostics");
   await mkdir(directory, { recursive: true });
-  const stamp = now.toISOString().replace(/[-:]/g, "");
   const name = `${prefix}${stamp}-${sanitize(upload.device)}-${sanitize(upload.appVersion)}-${randomBytes(3).toString("hex")}.jsonl`;
   // "wx": never overwrite an existing file.
   await writeFile(path.join(directory, name), upload.content, { flag: "wx" });
