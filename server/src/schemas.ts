@@ -98,6 +98,12 @@ export const chatSpikesSchema = windows
   .describe(
     "Protected chat bursts including a 15-second lead, in half-open part-local milliseconds. Omitted without cached chat.",
   );
+export const streamChapterSchema = z.object({
+  startMs: z.int().nonnegative(),
+  endMs: z.int().positive(),
+  title: z.string(),
+});
+export type StreamChapter = z.infer<typeof streamChapterSchema>;
 export const previewsSchema = z.object({
   previewId: z.string(),
   state: z.enum(["queued", "running", "ready", "failed"]),
@@ -117,6 +123,12 @@ export const previewsSchema = z.object({
       "Image n shows the time from n times `intervalMs`, counted like positions. Later times show the last one. The images are in JPEG sheets of `columns` times `rows`, row by row, which start at `offsets` in the content. Every image is stretched to `width` times `height`, whatever the shape of the video. Null until ready, and for a file without video.",
     ),
   chatSpikes: chatSpikesSchema,
+  streamChapters: z
+    .array(streamChapterSchema)
+    .optional()
+    .describe(
+      "The same as from the file's `chapters`, to keep with a download. Omitted when none are known.",
+    ),
   silenceByTrack: z
     .array(windows)
     .optional()

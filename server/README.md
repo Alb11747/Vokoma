@@ -232,6 +232,32 @@ Settings, both optional, under `previews` in the configuration:
 
 Images are in `previews/` in the data directory. They are made again when they are missing, so leave them out of backups.
 
+## Stream chapters
+
+With `"streamChapters": true` the server asks Twitch for the category changes of recorded broadcasts, at start and then every hour. It is off by default. The request goes to the interface of Twitch's website, because the official API has no chapters. It needs no account, names the channels from the stream file names, and can stop working when Twitch changes it. Then recordings without a saved archive have no chapters, and nothing else changes.
+
+`GET /api/files/{fileId}/chapters` finds the archive by time: a file name has the time of its first segment, and a channel has one broadcast at a time. The recording must also end within 30 s of its archive or of the start of the next recording. Otherwise footage may be missing inside it and the list is empty. The first request for a recording may have to read its duration from the file.
+
+Twitch deletes archives after about two months. What it said about them stays in `stream-archives.json` in the data directory. **Include this file in backups**; it cannot be made again. The server replaces it by renaming a complete file. If it is unreadable at start, the server leaves it alone and offers no chapters until it is repaired and the server restarted. To add archives saved elsewhere, stop the server and place a file with this format:
+
+```json
+{
+  "version": 1,
+  "archives": [
+    {
+      "id": "1001",
+      "broadcastId": null,
+      "channel": "mock_cast",
+      "createdAt": "2025-03-04T05:06:10Z",
+      "lengthMs": 10800000,
+      "chapters": [
+        { "startMs": 0, "durationMs": 10800000, "title": "Sky Garden" }
+      ]
+    }
+  ]
+}
+```
+
 ## Web image
 
 Published images include the Flutter web build. Follow Browser access above to enable the separate browser origin. The standalone build remains the default and has no web files. To reproduce the packaged image on Linux from the repository root with the Flutter version pinned in the client pubspec, run the following commands.
