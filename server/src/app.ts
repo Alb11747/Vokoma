@@ -157,19 +157,16 @@ export async function buildApp(
   ) => {
     const { row, handle, remote, stat } = await files.get(fileId, localOnly);
     try {
+      const identityOf = (s: Awaited<ReturnType<typeof stat>>) =>
+        "digest" in s
+          ? s.digest
+          : [s.dev, s.ino, s.size, s.mtimeNs, s.ctimeNs].join(":");
       const before = await stat();
-      const verify = (s: { size: bigint; mtimeNs: bigint }) => {
-        if (
-          expected &&
-          sourceRevision(fileId, `${s.size}:${s.mtimeNs}`) !== expected
-        )
-          throw new HttpError(
-            409,
-            "source_changed",
-            "Reload recording metadata",
-          );
-      };
-      verify(before);
+      const identity = identityOf(before);
+      const changed = () =>
+        new HttpError(409, "source_changed", "Reload recording metadata");
+      if (expected && sourceRevision(fileId, identity) !== expected)
+        throw changed();
       // A new duration can change what counts as watched.
       const metadata = await probe(
         db,
@@ -177,12 +174,17 @@ export async function buildApp(
         handle,
         () => items.publish(row.item_id),
         before,
+        identity,
         !!expected,
       );
-      const { size, mtimeNs } = await stat();
-      verify({ size, mtimeNs });
+      const after = await stat();
+      // Growing recordings remain available to direct players. Metadata
+      // carries the pre-probe identity, which a later remux must still match.
+      if (expected && identityOf(after) !== identity) throw changed();
+      const { size, mtimeNs } = after;
       return {
         metadata,
+        identity,
         row,
         handle,
         remote,
@@ -530,7 +532,7 @@ export async function buildApp(
       const item = items.get(row.item_id)!;
       return {
         ...metadata,
-        remuxRevision: revision(metadata, file.source),
+        remuxRevision: revision(metadata, file.identity),
         itemId: item.id,
         rootId: item.root_id,
         folder: item.folder,
@@ -560,7 +562,7 @@ export async function buildApp(
     async (req, reply) => {
       const file = await readFile(req.params.fileId, false, req.query.revision);
       try {
-        const rev = revision(file.metadata, file.source);
+        const rev = revision(file.metadata, file.identity);
         if (!rev)
           throw new HttpError(
             422,
@@ -573,6 +575,7 @@ export async function buildApp(
           file.metadata,
           rev,
           Number(req.query.startMs),
+          file.remote,
         );
       } finally {
         await file.handle.close();

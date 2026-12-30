@@ -18,7 +18,8 @@ import { test } from "node:test";
 import argon2 from "argon2";
 import { buildApp } from "../src/app.js";
 import { configSchema } from "../src/config.js";
-import { remuxArgs, revision } from "../src/media/remux.js";
+import { patience } from "../src/media/ffmpeg.js";
+import { remuxArgs, revision, startupBudget } from "../src/media/remux.js";
 import { boxes } from "../src/media/fragment.js";
 import { Readable } from "node:stream";
 
@@ -96,6 +97,7 @@ test("browser TS playback retains PTS, audio lead and gaps through local and ove
     "73",
     file,
   ]);
+  await utimes(file, 10, 10);
   const { size, mtimeNs } = await stat(file, { bigint: true });
   await writeFile(
     inventoryFile,
@@ -147,7 +149,7 @@ test("browser TS playback retains PTS, audio lead and gaps through local and ove
   };
   const list = await app.inject({ url: "/api/roots/s/entries", headers });
   const base = "/api/files/" + list.json().entries[0].fileId;
-  const m = (await app.inject({ url: base, headers })).json();
+  let m = (await app.inject({ url: base, headers })).json();
   assert.equal(m.tsClock.originMs, 73320);
   assert.ok(m.remuxRevision);
   assert.equal(
@@ -239,19 +241,50 @@ test("browser TS playback retains PTS, audio lead and gaps through local and ove
   const children = async () =>
     (await readFile(`/proc/self/task/${process.pid}/children`, "utf8")).trim();
   const before = await children();
+  const stalled = patience.stalled;
+  t.after(() => {
+    patience.stalled = stalled;
+  });
+  patience.stalled = 400;
   for (const seek of [0, 5000, 2000]) {
     const response = await fetch(address + url(seek), { headers });
     assert.equal(response.status, 200);
-    await sleep(100);
+    await sleep(seek ? 100 : 900);
     assert.notEqual(await children(), before);
-    await response.body!.cancel();
+    if (!seek) {
+      const resumed = await response.arrayBuffer();
+      assert.ok(resumed.byteLength > Number(size) / 2);
+    } else await response.body!.cancel();
     for (let i = 0; i < 100 && (await children()) !== before; i++)
       await sleep(10);
     assert.equal(await children(), before);
   }
+  patience.stalled = stalled;
+  // Identical size and mtime, different descriptor identity.
+  await rename(file, path.join(scratch, "old"));
+  await writeFile(file, await readFile(path.join(scratch, "old")));
+  await utimes(file, 10, 10);
+  assert.equal((await get(0)).statusCode, 409);
+  m = (await app.inject({ url: base, headers })).json();
   await rename(file, path.join(mount, name));
-  await check(86600);
+  assert.equal((await get(0)).statusCode, 409);
+  m = (await app.inject({ url: base, headers })).json();
+  assert.equal(m.tsClock, undefined);
+  // Exercise the production path without a test-only output cutoff. A
+  // deliberately tiny allowance must fail before sending a partial 200.
+  const budget = startupBudget.bytes;
+  try {
+    startupBudget.bytes = 1;
+    assert.equal((await get(86600)).statusCode, 422);
+    startupBudget.bytes = Number(size) / 2;
+    await check(86600);
+  } finally {
+    startupBudget.bytes = budget;
+  }
   await check(12700);
+  const index = await readFile(inventoryFile, "utf8");
+  await writeFile(inventoryFile, index.replace("a".repeat(64), "b".repeat(64)));
+  assert.equal((await get(0)).statusCode, 409);
   await rename(path.join(mount, name), file);
   await utimes(file, 1, 1);
   assert.equal((await get(0)).statusCode, 409);

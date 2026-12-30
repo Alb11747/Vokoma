@@ -58,6 +58,7 @@ export async function probe(
   /** Called in the same transaction after a new result was stored. */
   onStored: () => void,
   effective?: { size: bigint; mtimeNs: bigint },
+  identity?: string,
   needClock = false,
 ): Promise<Metadata> {
   const stat = effective ?? (await handle.stat({ bigint: true }));
@@ -66,21 +67,23 @@ export async function probe(
     row.size === Number(stat.size) &&
     row.mtime === stat.mtimeNs.toString()
   ) {
-    const cached = metadataSchema.parse(JSON.parse(row.probe));
+    const stored = JSON.parse(row.probe);
+    const cached = metadataSchema.parse(stored);
     // Only a browser remux needs to upgrade an old TS probe.
     if (
-      !needClock ||
       cached.container !== "mpegts" ||
-      cached.tsClock !== undefined
+      (cached.tsClock === undefined
+        ? !needClock
+        : stored.clockIdentity === identity)
     )
       return cached;
   }
-  const key = `${row.id}:${stat.size}:${stat.mtimeNs}`;
+  const key = `${row.id}:${stat.size}:${stat.mtimeNs}:${identity}`;
   let pending = inFlight.get(key);
   if (!pending) {
-    pending = limit(() => run(db, row, handle, stat, onStored)).finally(() =>
-      inFlight.delete(key),
-    );
+    pending = limit(() =>
+      run(db, row, handle, stat, onStored, identity),
+    ).finally(() => inFlight.delete(key));
     inFlight.set(key, pending);
   }
   return pending;
@@ -91,6 +94,7 @@ async function run(
   handle: FileHandle,
   stat: { size: bigint; mtimeNs: bigint },
   onStored: () => void,
+  identity?: string,
 ) {
   const output = await new Promise<string>((resolve, reject) => {
     // Inherit only this read-only descriptor. ffprobe never resolves the library path again.
@@ -196,7 +200,11 @@ async function run(
     db.prepare("UPDATE media_file SET size=?,mtime=?,probe=? WHERE id=?").run(
       Number(stat.size),
       stat.mtimeNs.toString(),
-      JSON.stringify(result),
+      JSON.stringify(
+        result.container === "mpegts"
+          ? { ...result, clockIdentity: identity }
+          : result,
+      ),
       row.id,
     );
     onStored();

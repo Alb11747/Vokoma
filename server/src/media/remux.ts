@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
 import type { FileHandle } from "node:fs/promises";
 import { Readable } from "node:stream";
 import type { FastifyReply } from "fastify";
@@ -64,6 +65,11 @@ export function remuxArgs(m: Metadata, seekMs: number) {
   ];
 }
 
+// Limit speculative reads before delivery, including a demuxer that ignores
+// -ss or a damaged GOP with no next keyframe. rchar includes cached reads.
+// Linux reports bytes already read, so one sampling interval can overshoot.
+export const startupBudget = { bytes: 64 * 1024 * 1024 };
+
 const failed = () =>
   new HttpError(422, "remux_failed", "Cannot start playback at this position");
 
@@ -73,6 +79,7 @@ export async function remux(
   m: Metadata,
   rev: string,
   startMs: number,
+  remote: boolean,
 ) {
   const clock = m.tsClock;
   if (!clock || !m.durationMs) throw failed();
@@ -89,7 +96,16 @@ export async function remux(
     child.stderr!.resume();
     const stdout = child.stdout!;
     let bytes = 0;
-    const { done, kill } = supervise(child, () => bytes);
+    // A suspended yield is downstream backpressure, not a producer stall.
+    let waiting = true;
+    const { done, kill } = supervise(child, () =>
+      waiting ? bytes : Date.now(),
+    );
+    function* deliver(data: Buffer) {
+      waiting = false;
+      yield data;
+      waiting = true;
+    }
     // Observe spawn failures even if the client goes away during startup.
     const finished = done.then(
       (result) => result.code === 0,
@@ -103,6 +119,27 @@ export async function remux(
       stdout.destroy();
     };
     reply.raw.once("close", cancel);
+    let overBudget = false;
+    function checkBudget() {
+      if (
+        !remote ||
+        !child.pid ||
+        child.exitCode !== null ||
+        child.signalCode !== null
+      )
+        return;
+      try {
+        const io = readFileSync(`/proc/${child.pid}/io`, "utf8");
+        const used = Number(/^rchar: (\d+)/m.exec(io)?.[1]);
+        if (used <= startupBudget.bytes) return;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") return; // child exited
+        reply.log.error({ error }, "Cannot measure remux reads");
+      }
+      overBudget = true;
+      cancel();
+    }
+    const meter = remote ? setInterval(checkBudget, 20) : undefined;
     const startup = setTimeout(cancel, 30000);
     async function* output() {
       let timeline: Timeline | undefined;
@@ -136,6 +173,9 @@ export async function remux(
                 if (lead === 6000 && seek) return;
                 throw failed();
               }
+              checkBudget();
+              if (overBudget) throw failed();
+              clearInterval(meter);
               clearTimeout(startup);
               reply
                 .header("X-Vokoma-Revision", rev)
@@ -146,15 +186,19 @@ export async function remux(
                 .header("X-Accel-Buffering", "no")
                 .type("video/mp4");
               first = false;
-              yield Buffer.concat(prefix);
+              yield* deliver(Buffer.concat(prefix));
               prefix.length = 0;
             }
-            if (part?.gaps.length) yield gapBox(part.gaps);
+            if (part?.gaps.length) yield* deliver(gapBox(part.gaps));
           }
-          if (!first) yield box.data;
+          if (!first) yield* deliver(box.data);
         }
         if (first || !(await finished)) throw failed();
+      } catch (error) {
+        if (overBudget) throw failed();
+        throw error;
       } finally {
+        clearInterval(meter);
         clearTimeout(startup);
         reply.raw.off("close", cancel);
         cancel();
