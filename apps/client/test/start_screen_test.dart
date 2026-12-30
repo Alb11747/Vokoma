@@ -135,13 +135,13 @@ void main() {
     'ignored': <Object>[],
   };
 
-  WatchItem fromServer(String id, {int minutes = 10, bool gone = false}) => WatchItem(
+  WatchItem fromServer(String id, {int minutes = 10, bool gone = false, int? at}) => WatchItem(
     itemId: id,
     name: 'Episode $id',
     place: place,
     file: gone ? null : fileOf(id),
     durationMs: 24 * 60000,
-    position: (ms: minutes * 60000, at: DateTime.now().millisecondsSinceEpoch + 1000),
+    position: (ms: minutes * 60000, at: at ?? DateTime.now().millisecondsSinceEpoch + 1000),
   );
 
   Future<void> start(WidgetTester tester, {bool? unmetered = true, bool open = true}) async {
@@ -455,7 +455,10 @@ void main() {
 
   testWidgets('a bookmark opens its saved copy there, and Continue still goes on where the user left', (tester) async {
     // The server has no file any more; the item leads to the copy.
-    answers['/api/sync'] = () => answer([fromServer('i1', gone: true), fromServer('i2')]);
+    // Continue shows only the most recent episode. Keep i1 newer even
+    // when constructing the two server rows crosses a millisecond boundary.
+    final latest = DateTime.now().millisecondsSinceEpoch + 1000;
+    answers['/api/sync'] = () => answer([fromServer('i1', gone: true, at: latest), fromServer('i2', at: latest - 1)]);
     downloads = [download('i1')];
     store.addBookmark('i1', positionMs: 754000, name: 'the fight');
     await start(tester, open: false);
