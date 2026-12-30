@@ -340,6 +340,38 @@ final cases = <String, Future<void> Function(Player)>{
       await p.engine.pause();
     }
   },
+  // Silence for minutes, and more picture in it than the browser may keep.
+  'quiet': (p) async {
+    for (final (name, from, seeks, sound) in [
+      ('quiet-hole.mkv', 16.0, [35.0, 60.0, 100.0, 165.0], 171.0),
+      ('quiet-end.mkv', 16.0, [45.0, 100.0, 190.0], null),
+      ('quiet-rate.mkv', 8.0, [20.0, 30.0], 76.0),
+    ]) {
+      final aac = name.contains('hole');
+      await p.open(name, at: from, change: aac ? null : copied);
+      await p.engine.setSpeed(2);
+      await p.engine.play();
+      // Past what fits after the last sound.
+      final to = name.contains('rate') ? 50.0 : 80.0;
+      final clock = Stopwatch()..start();
+      await p.reach(to, limit: const Duration(seconds: 45));
+      await p.engine.pause();
+      await p.engine.setSpeed(1);
+      final requests = await sent();
+      await note('$name $requests ${clock.elapsed}');
+      check(clock.elapsedMilliseconds < (to - from) * 500 + 4000, '$name stalled ${clock.elapsed}');
+      for (final to in seeks) {
+        await p.seek(to);
+        await p.landed(to, '$name at $to');
+        await p.play(1);
+      }
+      if (sound == null) continue;
+      await p.seek(sound - 1.5);
+      await p.play(3);
+      check(beeps.isNotEmpty && (beeps.first - sound).abs() < 0.12, '$name beep after the silence $beeps');
+      await sent();
+    }
+  },
   'switch': (p) async {
     await p.open('holes-rate.mkv', at: 2, change: copied);
     listen();

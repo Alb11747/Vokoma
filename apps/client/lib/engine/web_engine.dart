@@ -80,9 +80,10 @@ class WebEngine implements BrowserEngine, TransportPlayback {
     });
     _attach(opening, uri, href, start, route, previous: previous);
     await opening.done.future;
-    // A file that the browser opens itself is already playing.
+    // Only a file that went straight to the browser is already playing. A `.ts`
+    // name can turn out to be something else later.
     final source = _source;
-    if (opening.play && source?.opening == opening && source!.remux != null) unawaited(this.play());
+    if (opening.play && source?.opening == opening && source!.route is! _Direct) unawaited(this.play());
   }
 
   /// Makes a new element the current one. [opening] can need two, when the
