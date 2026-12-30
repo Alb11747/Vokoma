@@ -59,48 +59,49 @@ test("browser TS playback retains PTS, audio lead and gaps through local and ove
   const name = "generated.ts",
     file = path.join(root, name);
   // Non-zero MPEG clock, audio lead, irregular GOPs, reordered pictures,
-  // and a 12s gap at 30s in both streams.
-  execFileSync("ffmpeg", [
-    "-v",
-    "error",
-    "-f",
-    "lavfi",
-    "-i",
-    "testsrc2=s=240x136:r=25:d=90",
-    "-f",
-    "lavfi",
-    "-i",
-    "sine=sample_rate=48000:duration=90",
-    "-vf",
-    "setpts=PTS+0.32/TB+12/TB*gte(T\\,30)",
-    "-af",
-    "asetpts=PTS+12/TB*gte(T\\,30)",
-    "-fps_mode",
-    "passthrough",
-    "-c:v",
-    "libx264",
-    "-threads",
-    "1",
-    "-preset",
-    "veryfast",
-    "-b:v",
-    "900k",
-    "-g",
-    "115",
-    "-bf",
-    "3",
-    "-x264-params",
-    "scenecut=0:open-gop=0:b-adapt=0",
-    "-force_key_frames",
-    "1.92,6.04,28.2,42.32,60.64,85.52",
-    "-c:a",
-    "aac",
-    "-muxdelay",
-    "0",
-    "-output_ts_offset",
-    "73",
-    file,
-  ]);
+  // and a 12s picture gap at 30s with either continuous or interrupted audio.
+  const generate = (paired: boolean) =>
+    execFileSync("ffmpeg", [
+      "-v",
+      "error",
+      "-f",
+      "lavfi",
+      "-i",
+      "testsrc2=s=240x136:r=25:d=90",
+      "-f",
+      "lavfi",
+      "-i",
+      `sine=sample_rate=48000:duration=${paired ? 90 : 102}`,
+      "-vf",
+      "setpts=PTS+0.32/TB+12/TB*gte(T\\,30)",
+      ...(paired ? ["-af", "asetpts=PTS+12/TB*gte(T\\,30)"] : []),
+      "-fps_mode",
+      "passthrough",
+      "-c:v",
+      "libx264",
+      "-threads",
+      "1",
+      "-preset",
+      "veryfast",
+      "-b:v",
+      "900k",
+      "-g",
+      "250",
+      "-bf",
+      "3",
+      "-x264-params",
+      "scenecut=0:open-gop=0:b-adapt=0",
+      "-force_key_frames",
+      "1.92,6.04,28.2,42.32,60.64,80.64,85.52",
+      "-c:a",
+      "aac",
+      "-muxdelay",
+      "0",
+      "-output_ts_offset",
+      "73",
+      file,
+    ]);
+  generate(false);
   await utimes(file, 10, 10);
   const { size, mtimeNs } = await stat(file, { bigint: true });
   await writeFile(
@@ -189,6 +190,9 @@ test("browser TS playback retains PTS, audio lead and gaps through local and ove
       res.rawPayload.subarray(0, 200).toString(),
     );
     assert.equal(res.headers["x-vokoma-revision"], m.remuxRevision);
+    assert.equal(res.headers["x-vokoma-completion"], "VOKE");
+    assert.equal(res.rawPayload.subarray(-8).toString(), "freeVOKE");
+    assert.ok(res.rawPayload.includes("freeVOK2"));
     assert.equal(Number(res.headers["x-vokoma-origin-ms"]), 73320);
     assert.match(
       String(res.headers["x-vokoma-codecs"]),
@@ -245,13 +249,14 @@ test("browser TS playback retains PTS, audio lead and gaps through local and ove
   // Later checks deliberately exercise different revisions of these bytes.
   const wire = process.env.VOKOMA_REMUX_FIXTURES;
   if (wire) await mkdir(wire);
-  for (const ms of wire ? [0, 36000, 86600, 12700] : [0, 36000]) {
+  async function capture(ms: number, label = String(ms)) {
     const res = await check(ms);
-    if (!wire) continue;
+    if (!wire) return;
     const fields: Record<string, string> = {};
     for (const key of [
       "x-vokoma-revision",
       "x-vokoma-codecs",
+      "x-vokoma-completion",
       "x-vokoma-origin-ms",
       "x-vokoma-first-ms",
       "x-vokoma-duration-ms",
@@ -260,12 +265,14 @@ test("browser TS playback retains PTS, audio lead and gaps through local and ove
       assert.ok(typeof value === "string" || typeof value === "number");
       fields[key] = String(value);
     }
-    await writeFile(path.join(wire, ms + ".mp4"), res.rawPayload);
+    await writeFile(path.join(wire, label + ".mp4"), res.rawPayload);
     await writeFile(
-      path.join(wire, ms + ".json"),
+      path.join(wire, label + ".json"),
       JSON.stringify({ headers: fields }),
     );
   }
+  for (const ms of wire ? [0, 36000, 86600, 12700] : [0, 36000])
+    await capture(ms);
   // Measure demuxer I/O for a distant seek, stopping at a short output window.
   const args = remuxArgs(m, 80000);
   args[args.indexOf("error")] = "verbose";
@@ -288,7 +295,7 @@ test("browser TS playback retains PTS, audio lead and gaps through local and ove
     patience.stalled = stalled;
   });
   patience.stalled = 400;
-  for (const seek of [0, 5000, 2000]) {
+  for (const seek of [0, 5000, 2000, 3000]) {
     // Node fetch overwrites Host. Preserve the proxy authority on this socket.
     const response = await new Promise<IncomingMessage>((resolve, reject) => {
       // A reused TCP connection can buffer the next clip after the first
@@ -304,6 +311,31 @@ test("browser TS playback retains PTS, audio lead and gaps through local and ove
     if (!seek) {
       const resumed = await buffer(response);
       assert.ok(resumed.byteLength > Number(size) / 2);
+      assert.equal(resumed.subarray(-8).toString(), "freeVOKE");
+    } else if (seek === 3000) {
+      // Fail the fixture's own blocked FFmpeg after the 200 response.
+      const added = (await children())
+        .split(/\s+/)
+        .filter((id) => !before.split(/\s+/).includes(id));
+      assert.equal(added.length, 1);
+      const pid = Number(added[0]);
+      assert.ok(pid > 1);
+      const command = await readFile(`/proc/${pid}/comm`, "utf8");
+      assert.equal(command.trim(), "ffmpeg");
+      // The HTTP server destroys the response when the producer fails.
+      const chunks: Buffer[] = [];
+      response.on("error", (error: NodeJS.ErrnoException) => {
+        assert.equal(error.code, "ECONNRESET");
+      });
+      response.on("data", (chunk: Buffer) => chunks.push(chunk));
+      const closed = new Promise<void>((resolve) =>
+        response.once("close", resolve),
+      );
+      process.kill(pid, "SIGKILL");
+      await closed;
+      const partial = Buffer.concat(chunks);
+      assert.ok(partial.includes("moof"));
+      assert.ok(!partial.includes("freeVOKE"));
     } else response.destroy();
     for (let i = 0; i < 100 && (await children()) !== before; i++)
       await sleep(10);
@@ -367,5 +399,11 @@ test("browser TS playback retains PTS, audio lead and gaps through local and ove
   assert.equal(content.statusCode, 206);
   assert.equal(content.headers["content-type"], "video/mp4");
   assert.deepEqual(content.rawPayload, await readFile(file));
-  if (wire) await writeFile(path.join(wire, "direct.mp4"), content.rawPayload);
+  if (wire) {
+    await writeFile(path.join(wire, "direct.mp4"), content.rawPayload);
+    await rename(file, path.join(scratch, "direct"));
+    generate(true);
+    m = (await app.inject({ url: base, headers })).json();
+    await capture(12700, "paired");
+  }
 });

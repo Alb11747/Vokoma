@@ -79,14 +79,18 @@ printf 'invalid video' > test/engine_invalid.webm
 flutter test --platform chrome test/web_engine_chrome.dart
 ```
 
-The offline remux gate uses the synthetic 102-second recording from the server test. Run the server test from the repository root. It exports four clips from one revision before moving the file, then generates a direct-play MP4 with the original .ts name. Choose a new output directory outside Git. Only the five playback headers are saved. The harness rejects mixed revisions and extra headers.
+When a remux connection breaks, playback can continue on the existing element until roughly five seconds remain. A paused picture defers recovery until playback resumes. The client requests overlapping data against the pinned revision, retaining the original clock, codec, duration and watch recorder. The initial remux GET and interrupted transfers share a limit of seven retries within 30 seconds of active recovery. Backoff grows from 250 ms to 10 seconds for transient failures including HTTP 429 and 502. Ten seconds of new buffered timeline beyond the break replenishes the budget. Authentication and revision failures require explicit action. The original first-picture timeout still applies.
+
+For direct content the browser manages the range requests. The media element exposes general network and format errors, without the HTTP status or Retry-After header. The existing availability check can only describe its own later request. Direct playback adds no rate-limit probes or automatic retries.
+
+The offline remux gate uses the synthetic 102-second recording from the server test. Run the server test from the repository root. It exports four clips with continuous audio from one revision before moving the file, then generates a direct-play MP4 with the original .ts name and a separate recording with a gap in both tracks. Each recording retains its own revision. The Chrome fixture stretches one video sample in the interrupted prefix to exercise a media clock that runs into missing picture time. The paired-gap prefix is unmodified. Choose a new output directory outside Git. Only the six playback headers are saved. The harness rejects mixed revisions and extra headers.
 
 ```sh
 export WIRE="$(mktemp -d)/wire"
 (cd server && VOKOMA_REMUX_FIXTURES="$WIRE" pnpm exec tsx --test test/remux.test.ts)
 ```
 
-Build the standalone test target in a disposable checkout. Run the browser phase separately with Playwright, a codec-capable Chrome and the generated WebM and pinned SQLite WASM in the test directory. The harness intercepts all requests. It exercises the real engine, controller, recorder and SQL store with an offline sync client.
+Build the standalone test target in a disposable checkout. Run the browser phase separately with Playwright, a codec-capable Chrome and the generated WebM and pinned SQLite WASM in the test directory. The harness confines requests to fixtures, including a temporary loopback HTTP server for mid-body socket resets and clean early EOF. Allow for a real 70-second pause. It exercises the real engine, controller, recorder and SQL store with an offline sync client.
 
 ```sh
 cd apps/client

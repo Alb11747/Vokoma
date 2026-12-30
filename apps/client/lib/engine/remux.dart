@@ -2,12 +2,17 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:js_interop';
 import 'dart:js_interop_unsafe';
+import 'dart:math' as math;
 import 'dart:typed_data';
 
 import 'package:http/http.dart' as http;
 import 'package:web/web.dart' as web;
 
-/// One request and MediaSource per unbuffered seek. The element, stream and
+class _Interrupted implements Exception {
+  const _Interrupted();
+}
+
+/// One MediaSource per unbuffered seek. The element, stream and
 /// object URL have the same lifetime. The browser supplies its origin cookie.
 class Remux {
   Remux(this.video, this.content, this.target, this.revision);
@@ -29,6 +34,7 @@ class Remux {
   void close() {
     if (_pending case final pending? when !pending.isCompleted) pending.complete();
     _abort.complete();
+    _cancelTransfer();
     _client.close();
     if (_url case final url?) web.URL.revokeObjectURL(url);
   }
@@ -68,51 +74,197 @@ class Remux {
     return true;
   }
 
+  web.MediaSource? _media;
+  web.SourceBuffer? _buffer;
+  String? _type;
+  bool _marked = false;
+  double? _pictureEnd;
+  Completer<void>? _transfer;
+  bool recovering = false;
+
+  void _cancelTransfer() {
+    if (_transfer case final request? when !request.isCompleted) request.complete();
+  }
+
+  // A last frame can have a very long duration. Until we receive the next
+  // VOK1, neither recovery nor the recorder may count that as new footage.
+  double confirmed(double seconds) => math.min(seconds, _pictureEnd ?? seconds);
+
+  double get _clock =>
+      video.readyState == 0 || video.currentTime < origin ? target.inMilliseconds / 1000 : video.currentTime - origin;
+
+  double get _ahead {
+    final ranges = video.buffered;
+    final at = origin + _clock;
+    for (var i = 0; i < ranges.length; i++) {
+      if (ranges.start(i) <= at && at < ranges.end(i)) {
+        return confirmed(ranges.end(i) - origin) - _clock;
+      }
+    }
+    return 0;
+  }
+
+  // Fast refusals should leave time for the upstream to come back. The
+  // first retries fit inside a short buffer and the last lands at 25.75s.
+  static const _backoffMs = [250, 500, 1000, 2000, 4000, 8000, 10000];
+  static const _limit = Duration(seconds: 30);
+  final _budget = Stopwatch();
+  int _attempts = 0;
+  double? _failedEnd;
+
+  double get _frontier {
+    final ranges = video.buffered;
+    return ranges.length == 0 ? 0 : confirmed(ranges.end(ranges.length - 1) - origin);
+  }
+
+  // A discontinuity or repeated overlap is not new playable material.
+  double _newCoverage(double edge) {
+    final ranges = video.buffered;
+    var total = 0.0;
+    for (var i = 0; i < ranges.length; i++) {
+      final start = math.max(edge, ranges.start(i) - origin);
+      final end = confirmed(ranges.end(i) - origin);
+      if (end <= start) continue;
+      total += end - start;
+      for (final gap in gaps) {
+        final overlap = math.min(end, gap.endMs / 1000) - math.max(start, gap.startMs / 1000);
+        if (overlap > 0) total -= overlap;
+      }
+    }
+    return total;
+  }
+
   Future<void> run() async {
-    final response = await _get(
-      content
-          .resolve('remux')
-          .replace(queryParameters: {'startMs': target.inMilliseconds.toString(), 'revision': revision!}),
-    );
-    // A retry starts a fresh open, probing metadata again even after a 409.
-    if (response.statusCode == 422) throw UnsupportedError('Unsafe seek');
-    final headers = response.headers;
-    if (response.statusCode != 200 || headers['x-vokoma-revision'] != revision) throw const FormatException();
-    final type = 'video/mp4; codecs="${headers['x-vokoma-codecs']}"';
-    if (!web.window.has('MediaSource') || !web.MediaSource.isTypeSupported(type)) throw UnsupportedError(type);
-    origin = double.parse(headers['x-vokoma-origin-ms']!) / 1000;
-    if (!origin.isFinite || origin < 0) throw const FormatException();
-    first = int.parse(headers['x-vokoma-first-ms']!) / 1000;
-    duration = Duration(milliseconds: int.parse(headers['x-vokoma-duration-ms']!));
-    if (_abort.isCompleted) return;
-    final media = web.MediaSource();
-    _url = web.URL.createObjectURL(media);
-    await _event(media, 'sourceopen', () => video.src = _url!);
-    if (_abort.isCompleted) return;
-    final buffer = media.addSourceBuffer(type);
-    media.duration = origin + duration.inMilliseconds / 1000;
-    final boxes = _Boxes();
-    await for (final chunk in response.stream.timeout(const Duration(seconds: 30))) {
+    var start = target.inMilliseconds;
+    while (!_abort.isCompleted) {
+      try {
+        await _receive(start);
+        return;
+      } on http.ClientException {
+        // Browser fetch rejected or its body broke off.
+      } on _Interrupted {
+        // Transient status, timeout or a truncated response.
+      } finally {
+        _cancelTransfer();
+      }
+      if (_abort.isCompleted) return;
+      recovering = true;
+      _failedEnd ??= math.max(_frontier, math.max(confirmed(_clock), target.inMilliseconds / 1000));
+      _budget.stop();
+      // Let the existing element play down its buffer. A paused frame can
+      // wait indefinitely without burning retries or losing play permission.
+      // EOF can arrive while the initial seek is decoding an already
+      // buffered target. Check the timeline even before the first frame.
+      while (!_abort.isCompleted &&
+          (_ahead > 5 ||
+              (!video.seeking && video.paused && video.readyState >= web.HTMLMediaElement.HAVE_CURRENT_DATA))) {
+        await Future<void>.delayed(const Duration(milliseconds: 200));
+      }
+      if (_abort.isCompleted) return;
+      if (_attempts >= _backoffMs.length || _budget.elapsed >= _limit) throw const _Interrupted();
+      _budget.start();
+      final delay = Duration(milliseconds: _backoffMs[_attempts++]);
+      final remaining = _limit - _budget.elapsed;
+      await Future.any([_abort.future, Future<void>.delayed(delay < remaining ? delay : remaining)]);
+      if (_abort.isCompleted) return;
+      if (_budget.elapsed >= _limit) throw const _Interrupted();
+      // Keep the playhead fixed. Re-feed the preceding GOP so the decoder
+      // gets a random access point and the timeline sees both sides of a gap.
+      if (_frontier > 0) start = math.max(0, (confirmed(_clock) * 1000).floor() - 2000);
+      _buffer?.abort();
+    }
+  }
+
+  Future<void> _receive(int start) async {
+    final request = _transfer = Completer<void>();
+    final uri = content.resolve('remux').replace(queryParameters: {'startMs': start.toString(), 'revision': revision!});
+    // The open timer still bounds the first picture. Once recovering, even
+    // a trickle of bytes must make progress within the shared retry budget.
+    final deadline = recovering
+        ? Timer.periodic(const Duration(milliseconds: 250), (_) {
+            if (_budget.elapsed >= _limit) _cancelTransfer();
+          })
+        : null;
+    try {
+      final response = await _client.send(
+        http.AbortableRequest('GET', uri, abortTrigger: request.future)..followRedirects = false,
+      );
+      if (_abort.isCompleted) return;
+      if (const {408, 429, 502, 503, 504}.contains(response.statusCode)) throw const _Interrupted();
+      if (response.statusCode == 422) throw UnsupportedError('Unsafe seek');
+      final headers = response.headers;
+      if (response.statusCode != 200 || headers['x-vokoma-revision'] != revision) throw const FormatException();
+      final type = 'video/mp4; codecs="${headers['x-vokoma-codecs']}"';
+      final clock = double.parse(headers['x-vokoma-origin-ms']!) / 1000;
+      final length = Duration(milliseconds: int.parse(headers['x-vokoma-duration-ms']!));
+      final firstMs = int.parse(headers['x-vokoma-first-ms']!);
+      final marked = headers['x-vokoma-completion'] == 'VOKE';
+      if (!clock.isFinite || clock < 0 || length <= Duration.zero || firstMs > start + 40) {
+        throw const FormatException();
+      }
+      if (_media == null) {
+        if (!web.window.has('MediaSource') || !web.MediaSource.isTypeSupported(type)) throw UnsupportedError(type);
+        origin = clock;
+        duration = length;
+        first = firstMs / 1000;
+        _type = type;
+        _marked = marked;
+        final media = _media = web.MediaSource();
+        _url = web.URL.createObjectURL(media);
+        await _event(media, 'sourceopen', () => video.src = _url!);
+        if (_abort.isCompleted) return;
+        _buffer = media.addSourceBuffer(type);
+        media.duration = origin + duration.inMilliseconds / 1000;
+      } else if (clock != origin || length != duration || type != _type || marked != _marked) {
+        throw const FormatException();
+      }
+      await _append(response);
+    } finally {
+      deadline?.cancel();
+    }
+  }
+
+  Future<void> _append(http.StreamedResponse response) async {
+    final buffer = _buffer!;
+    final boxes = _Boxes((end) => _pictureEnd = math.max(_pictureEnd ?? end, end));
+    await for (final chunk in response.stream.timeout(
+      const Duration(seconds: 30),
+      onTimeout: (sink) {
+        _cancelTransfer();
+        sink.addError(const _Interrupted());
+      },
+    )) {
       for (final bytes in boxes.split(chunk, gaps)) {
-        // Pause fetch while ahead. Never wait on the element's initial clock
-        // (zero) while still loading a distant resume position.
         while (!_abort.isCompleted) {
           final ranges = buffer.buffered;
           if (ranges.length == 0) break;
-          final clock = video.readyState == 0 ? origin + target.inMilliseconds / 1000 : video.currentTime;
+          final clock = origin + _clock;
           if (ranges.start(0) < clock - 30 && ranges.end(ranges.length - 1) > clock) {
             await _event(buffer, 'updateend', () => buffer.remove(0, clock - 15));
           }
-          if (ranges.end(ranges.length - 1) < clock + 25) break;
+          if (confirmed(ranges.end(ranges.length - 1) - origin) < _clock + 25) break;
+          _budget.stop();
           await Future<void>.delayed(const Duration(milliseconds: 250));
         }
         if (_abort.isCompleted) return;
+        if (recovering) _budget.start();
         await _event(buffer, 'updateend', () => buffer.appendBuffer(bytes.toJS));
+        if (_abort.isCompleted) return;
+        if (_failedEnd case final end? when _newCoverage(end) >= 10) {
+          _failedEnd = null;
+          recovering = false;
+          _attempts = 0;
+          _budget
+            ..stop()
+            ..reset();
+        }
       }
     }
     if (_abort.isCompleted) return;
-    if (!boxes.complete) throw const FormatException();
-    media.endOfStream();
+    if (!boxes.complete || (_marked && !boxes.finished)) throw const _Interrupted();
+    _pictureEnd = null;
+    recovering = false;
+    _media!.endOfStream();
   }
 
   Future<void> _event(web.EventTarget sender, String name, void Function() start) async {
@@ -134,6 +286,9 @@ class Remux {
 /// Headers can straddle reads. Only retain the small free box, never a whole
 /// mdat. The server's muxer uses 32-bit big-endian sizes.
 class _Boxes {
+  _Boxes(this.pictureEnd);
+  final void Function(double) pictureEnd;
+  bool finished = false;
   final _header = Uint8List(8);
   int _used = 0;
   int _left = 0;
@@ -144,6 +299,7 @@ class _Boxes {
     final bytes = input is Uint8List ? input : Uint8List.fromList(input);
     var i = 0;
     while (i < bytes.length) {
+      if (finished) throw const FormatException();
       if (_left == 0) {
         while (i < bytes.length && _used < 8) {
           _header[_used++] = bytes[i++];
@@ -168,7 +324,11 @@ class _Boxes {
         if (_left == 0) {
           _free = null;
           final payload = free.takeBytes();
-          if (payload.length < 4 || String.fromCharCodes(payload, 0, 4) != 'VOK1') continue;
+          if (payload.length < 4) continue;
+          final tag = String.fromCharCodes(payload, 0, 4);
+          if (tag == 'VOKE' && payload.length == 4) finished = true;
+          if (tag == 'VOK2') pictureEnd(int.parse(ascii.decode(payload.sublist(4))) / 1000);
+          if (tag != 'VOK1') continue;
           for (final gap in jsonDecode(utf8.decode(payload.sublist(4))) as List) {
             final interval = (startMs: gap['startMs'] as int, endMs: gap['endMs'] as int);
             if (!gaps.contains(interval)) gaps.add(interval);

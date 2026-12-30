@@ -147,7 +147,11 @@ export class Timeline {
         gaps.push({ startMs: Math.round(this.next), endMs: Math.round(t) });
       this.next = t + cadence;
     }
-    return { firstMs: Math.round(times[0]!), gaps };
+    return {
+      firstMs: Math.round(times[0]!),
+      endMs: Math.round(this.next!),
+      gaps,
+    };
   }
 }
 

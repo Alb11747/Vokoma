@@ -84,8 +84,14 @@ class WebApi implements SyncApi {
 
   /// Whether the server can send the file now. A media element does not say
   /// why it failed, so this tells a missing file from an unsupported one.
-  Future<bool> contentAvailable(String fileId) async =>
-      (await _send(http.Request('HEAD', contentUri(fileId)))).statusCode == 200;
+  Future<bool> contentAvailable(String fileId) async {
+    final status = (await _send(http.Request('HEAD', contentUri(fileId)))).statusCode;
+    // A busy server says nothing about whether the file still exists.
+    if (status == 429 || status >= 500 && status < 600) {
+      throw http.ClientException('Media temporarily unavailable.');
+    }
+    return status == 200;
+  }
 
   Future<Map<String, dynamic>> _getJson(List<String> path, {Map<String, String>? query}) async =>
       decodeResponse(await _send(http.Request('GET', _uri(path, query: query))));
