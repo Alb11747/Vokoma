@@ -108,6 +108,27 @@ try {
       description: "Chat image",
       content: { "image/*": { schema: { type: "string", format: "binary" } } },
     };
+  const remux = doc.paths?.["/api/files/{fileId}/remux"]?.get;
+  if (!remux) throw new Error("Missing browser remux operation");
+  remux.responses["200"] = {
+    description:
+      "Fragmented MP4. Apply the first picture origin to part-local positions. A top-level free box prefixed VOK1 contains a JSON array of gaps {startMs,endMs} before the affected fragment.",
+    headers: Object.fromEntries(
+      Object.entries({
+        "X-Vokoma-Revision": "Effective source revision",
+        "X-Vokoma-Origin-Ms":
+          "Original first picture presentation timestamp in MP4 milliseconds",
+        "X-Vokoma-First-Ms":
+          "Part-local first video presentation time in this response",
+        "X-Vokoma-Duration-Ms": "Duration from original first picture",
+        "X-Vokoma-Codecs": "MSE codecs parameter for video/mp4",
+      }).map(([name, description]) => [
+        name,
+        { description, schema: { type: "string" as const } },
+      ]),
+    ),
+    content: { "video/mp4": { schema: { type: "string", format: "binary" } } },
+  };
   const direct = doc.paths?.["/api/files/{fileId}/content"];
   const contents = [
     direct,

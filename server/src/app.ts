@@ -37,6 +37,7 @@ import { probe } from "./media/probe.js";
 import { Copies, smallerCopyBytes } from "./media/copies.js";
 import { Previews } from "./media/previews.js";
 import type { Encoder } from "./media/ffmpeg.js";
+import { revision, remux, sourceRevision } from "./media/remux.js";
 import { sendContent } from "./media/content.js";
 import { indexWeb } from "./web.js";
 import { HttpError } from "./errors.js";
@@ -149,18 +150,37 @@ export async function buildApp(
     files = new Files(config, db, items, app.log),
     sync = new Sync(db, items, files);
   /** Metadata of a file and the open file it was read from. */
-  const readFile = async (fileId: string, localOnly = false) => {
+  const readFile = async (
+    fileId: string,
+    localOnly = false,
+    expected?: string,
+  ) => {
     const { row, handle, remote, stat } = await files.get(fileId, localOnly);
     try {
+      const before = await stat();
+      const verify = (s: { size: bigint; mtimeNs: bigint }) => {
+        if (
+          expected &&
+          sourceRevision(fileId, `${s.size}:${s.mtimeNs}`) !== expected
+        )
+          throw new HttpError(
+            409,
+            "source_changed",
+            "Reload recording metadata",
+          );
+      };
+      verify(before);
       // A new duration can change what counts as watched.
       const metadata = await probe(
         db,
         row,
         handle,
         () => items.publish(row.item_id),
-        await stat(),
+        before,
+        !!expected,
       );
       const { size, mtimeNs } = await stat();
+      verify({ size, mtimeNs });
       return {
         metadata,
         row,
@@ -510,6 +530,7 @@ export async function buildApp(
       const item = items.get(row.item_id)!;
       return {
         ...metadata,
+        remuxRevision: revision(metadata, file.source),
         itemId: item.id,
         rootId: item.root_id,
         folder: item.folder,
@@ -518,6 +539,45 @@ export async function buildApp(
             ? smallerCopyBytes(item.kind, metadata.sizeBytes, metadata)
             : null,
       };
+    },
+  );
+  app.get(
+    "/api/files/:fileId/remux",
+    {
+      exposeHeadRoute: false,
+      preHandler: secured,
+      schema: {
+        description:
+          "Stream fragmented MP4 from an earlier keyframe. startMs is relative to the original first picture. Supply the revision from file metadata.",
+        params: z.object({ fileId: z.string() }),
+        querystring: z.object({
+          startMs: z.string().regex(/^\d{1,12}$/),
+          revision: z.string().regex(/^[a-f0-9]{64}$/),
+        }),
+        response: { ...errors, 409: errorSchema, 503: errorSchema },
+      },
+    },
+    async (req, reply) => {
+      const file = await readFile(req.params.fileId, false, req.query.revision);
+      try {
+        const rev = revision(file.metadata, file.source);
+        if (!rev)
+          throw new HttpError(
+            422,
+            "unsupported_remux",
+            "Expected H.264 8-bit MPEG-TS with AAC-LC audio and a usable clock",
+          );
+        await remux(
+          reply,
+          file.handle,
+          file.metadata,
+          rev,
+          Number(req.query.startMs),
+        );
+      } finally {
+        await file.handle.close();
+      }
+      return reply;
     },
   );
   app.route({

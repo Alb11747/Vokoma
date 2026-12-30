@@ -455,7 +455,12 @@ export class Files {
       return;
     const current = await this.source(id);
     if (current.remote && current.metadata)
-      return { row, remote: true as const, metadata: current.metadata };
+      return {
+        row,
+        remote: true as const,
+        metadata: current.metadata,
+        source: current.source,
+      };
   }
   // Cached derivatives remain useful even while the mount is offline.
   async source(id: string) {

@@ -13,6 +13,8 @@ const stream = z.object({
   codec_name: z.string().default("unknown"),
   width: z.number().optional(),
   height: z.number().optional(),
+  profile: z.string().optional(),
+  start_time: z.string().optional(),
   pix_fmt: z.string().optional(),
   avg_frame_rate: z.string().optional(),
   channels: z.number().optional(),
@@ -30,6 +32,7 @@ const stream = z.object({
 });
 const probeSchema = z.object({
   format: z.object({
+    start_time: z.string().optional(),
     format_name: z.string().default("unknown"),
     duration: z.string().optional(),
   }),
@@ -55,14 +58,23 @@ export async function probe(
   /** Called in the same transaction after a new result was stored. */
   onStored: () => void,
   effective?: { size: bigint; mtimeNs: bigint },
+  needClock = false,
 ): Promise<Metadata> {
   const stat = effective ?? (await handle.stat({ bigint: true }));
   if (
     row.probe &&
     row.size === Number(stat.size) &&
     row.mtime === stat.mtimeNs.toString()
-  )
-    return metadataSchema.parse(JSON.parse(row.probe));
+  ) {
+    const cached = metadataSchema.parse(JSON.parse(row.probe));
+    // Only a browser remux needs to upgrade an old TS probe.
+    if (
+      !needClock ||
+      cached.container !== "mpegts" ||
+      cached.tsClock !== undefined
+    )
+      return cached;
+  }
   const key = `${row.id}:${stat.size}:${stat.mtimeNs}`;
   let pending = inFlight.get(key);
   if (!pending) {
@@ -134,7 +146,18 @@ async function run(
     default: s.disposition?.default === 1,
     forced: s.disposition?.forced === 1,
   });
+  const originMs = Number(video?.start_time) * 1000;
+  const leadMs = originMs - Number(p.format.start_time) * 1000;
   const result = metadataSchema.parse({
+    tsClock:
+      p.format.format_name !== "mpegts"
+        ? undefined
+        : Number.isFinite(leadMs) &&
+            originMs >= 0 &&
+            leadMs >= 0 &&
+            p.streams.find((s) => s.codec_type === "audio")?.profile === "LC"
+          ? { originMs, leadMs }
+          : null,
     fileId: row.id,
     name: path.posix.basename(row.path),
     sizeBytes: Number(stat.size),

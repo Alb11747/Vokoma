@@ -1,0 +1,185 @@
+import { createHash } from "node:crypto";
+import type { FileHandle } from "node:fs/promises";
+import { Readable } from "node:stream";
+import type { FastifyReply } from "fastify";
+import { HttpError } from "../errors.js";
+import type { Metadata } from "../schemas.js";
+import { spawnFfmpeg, supervise } from "./ffmpeg.js";
+import { boxes, gapBox, init, Timeline } from "./fragment.js";
+
+export function sourceRevision(id: string, source: string) {
+  return createHash("sha256")
+    .update(id + ":" + source)
+    .digest("hex");
+}
+
+export function revision(m: Metadata, source: string) {
+  if (
+    m.tsClock !== null &&
+    m.container === "mpegts" &&
+    m.video?.codec === "h264" &&
+    m.video.pixelFormat === "yuv420p" &&
+    m.audioTracks[0]?.codec === "aac" &&
+    m.durationMs &&
+    m.durationMs > 0
+  )
+    return sourceRevision(m.fileId, source);
+}
+
+export function remuxArgs(m: Metadata, seekMs: number) {
+  return [
+    "-nostdin",
+    "-hide_banner",
+    "-loglevel",
+    "error",
+    "-copyts",
+    "-probesize",
+    "512k",
+    "-analyzeduration",
+    "1000000",
+    "-format_whitelist",
+    "mpegts",
+    "-protocol_whitelist",
+    "file,pipe",
+    ...(seekMs > 0 ? ["-ss", String(seekMs / 1000)] : []),
+    "-i",
+    "/proc/self/fd/3",
+    "-map",
+    "0:" + m.video!.index,
+    "-map",
+    "0:" + m.audioTracks[0]!.index,
+    "-c",
+    "copy",
+    "-bsf:a",
+    "aac_adtstoasc",
+    "-video_track_timescale",
+    "90000",
+    "-movie_timescale",
+    "90000",
+    "-movflags",
+    "+frag_keyframe+default_base_moof+delay_moov+skip_trailer",
+    "-f",
+    "mp4",
+    "pipe:1",
+  ];
+}
+
+const failed = () =>
+  new HttpError(422, "remux_failed", "Cannot start playback at this position");
+
+export async function remux(
+  reply: FastifyReply,
+  handle: FileHandle,
+  m: Metadata,
+  rev: string,
+  startMs: number,
+) {
+  const clock = m.tsClock;
+  if (!clock || !m.durationMs) throw failed();
+  const { originMs, leadMs } = clock;
+  const durationMs = Math.round(m.durationMs - leadMs);
+  if (startMs >= durationMs)
+    throw new HttpError(400, "invalid_position", "Outside recording");
+  // Input seeking may skip to the next GOP. Try a wider lead once for long
+  // GOPs and reconnect gaps. Never fall back to scanning a distant prefix.
+  for (const lead of [6000, 30000]) {
+    if (reply.raw.destroyed) return;
+    const seek = startMs > lead ? startMs + leadMs - lead : 0;
+    const child = spawnFfmpeg(remuxArgs(m, seek), handle);
+    child.stderr!.resume();
+    const stdout = child.stdout!;
+    let bytes = 0;
+    const { done, kill } = supervise(child, () => bytes);
+    // Observe spawn failures even if the client goes away during startup.
+    const finished = done.then(
+      (result) => result.code === 0,
+      (err) => {
+        reply.log.error({ err }, "Browser remux process failed");
+        return false;
+      },
+    );
+    const cancel = () => {
+      if (child.exitCode === null && child.signalCode === null) kill();
+      stdout.destroy();
+    };
+    reply.raw.once("close", cancel);
+    const startup = setTimeout(cancel, 30000);
+    async function* output() {
+      let timeline: Timeline | undefined;
+      let codec: string | undefined;
+      let first = true;
+      const prefix: Buffer[] = [];
+      let length = 0;
+      try {
+        for await (const box of boxes(stdout)) {
+          bytes += box.data.length;
+          if (first && box.type !== "moof") {
+            length += box.data.length;
+            if (length > 2 * 1024 * 1024 || box.type === "mdat") throw failed();
+            prefix.push(box.data);
+          }
+          if (box.type === "moov") {
+            const info = init(box.data);
+            codec = info.codec;
+            timeline = new Timeline(info.base, originMs);
+          }
+          if (box.type === "moof") {
+            const part = timeline?.fragment(box.data);
+            if (first) {
+              if (
+                !part ||
+                !codec ||
+                part.firstMs < Math.max(0, seek - leadMs) - 10000
+              )
+                throw failed();
+              if (part.firstMs > startMs + 40) {
+                if (lead === 6000 && seek) return;
+                throw failed();
+              }
+              clearTimeout(startup);
+              reply
+                .header("X-Vokoma-Revision", rev)
+                .header("X-Vokoma-Origin-Ms", originMs)
+                .header("X-Vokoma-First-Ms", part.firstMs)
+                .header("X-Vokoma-Duration-Ms", durationMs)
+                .header("X-Vokoma-Codecs", codec)
+                .header("X-Accel-Buffering", "no")
+                .type("video/mp4");
+              first = false;
+              yield Buffer.concat(prefix);
+              prefix.length = 0;
+            }
+            if (part?.gaps.length) yield gapBox(part.gaps);
+          }
+          if (!first) yield box.data;
+        }
+        if (first || !(await finished)) throw failed();
+      } finally {
+        clearTimeout(startup);
+        reply.raw.off("close", cancel);
+        cancel();
+        await finished;
+      }
+    }
+    const stream = output();
+    // Validate the first fragment before committing a 200. Only the small
+    // initialization boxes may precede it. Fastify consumes the rest on demand.
+    const next = await stream.next();
+    if (next.done) continue;
+    const body = Readable.from(
+      (async function* () {
+        try {
+          yield next.value;
+          yield* stream;
+        } finally {
+          await stream.return(undefined);
+        }
+      })(),
+      { objectMode: false },
+    );
+    body.once("close", cancel);
+    reply.send(body);
+    return;
+  }
+  throw failed();
+}
