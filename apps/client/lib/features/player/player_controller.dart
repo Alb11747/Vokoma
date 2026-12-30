@@ -548,6 +548,13 @@ class PlayerController {
       if (scrubbing) _scrubResumes = request.play;
       return;
     }
+    final parts = timeline?.parts;
+    if (parts != null && parts.length > 1 && activePart == parts.last && engine.state == EngineState.ended) {
+      // Replay is an EOF transition, not a seek within the last recording.
+      pauseRequested = false;
+      _touchSeek(Duration.zero, mode: SeekMode.exact, scrubbing: false, advance: true);
+      return;
+    }
     final command = ++_toggle;
     _wantedPlaying = !(_wantedPlaying ?? engine.playing);
     pauseRequested = !_wantedPlaying!;

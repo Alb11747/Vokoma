@@ -738,6 +738,30 @@ void main() {
     await tester.pumpWidget(const SizedBox());
   });
 
+  testWidgets('replay at final EOF starts the whole broadcast at zero', (tester) async {
+    await open(tester, play: true);
+    controller.touchSeek(const Duration(seconds: 66));
+    await tester.pump();
+    expect(controller.activePart, timeline.parts.last);
+    engine
+      ..position = engine.duration
+      ..positions.add(engine.duration)
+      ..playing = false
+      ..ended = true
+      ..states.add(EngineState.ended);
+    await tester.pump();
+    expect(controller.position, controller.duration);
+    final played = recordPlayback();
+    await controller.togglePlay();
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 1));
+    expect(controller.activePart, timeline.parts.first);
+    expect(controller.position, Duration.zero);
+    expect(played, ['f0.ts']);
+    expect(engine.playing, isTrue);
+    await tester.pumpWidget(const SizedBox());
+  });
+
   testWidgets('only a genuine intermediate EOF advances and a stale EOF cannot skip another file', (tester) async {
     await open(tester, play: true);
     engine
