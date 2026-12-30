@@ -19,11 +19,19 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { test } from "node:test";
 import argon2 from "argon2";
 import { openDatabase } from "../src/db.js";
-import { webConfig, proxy, Browser, TestKey } from "./passkey-fixture.js";
+import {
+  webConfig,
+  proxy,
+  origin,
+  Browser,
+  TestKey,
+} from "./passkey-fixture.js";
 import { buildApp } from "../src/app.js";
 import { configSchema } from "../src/config.js";
 import { patience } from "../src/media/ffmpeg.js";
 import { remuxArgs, revision, startupBudget } from "../src/media/remux.js";
+import { RemuxParts } from "../src/media/parts.js";
+import Fastify from "fastify";
 import { boxes } from "../src/media/fragment.js";
 import { Readable } from "node:stream";
 
@@ -290,6 +298,45 @@ test("browser TS playback retains PTS, audio lead and gaps through local and ove
   const children = async () =>
     (await readFile(`/proc/self/task/${process.pid}/children`, "utf8")).trim();
   const before = await children();
+  const partUrl = (id: string, index: number | string) =>
+    url(0).replace("startMs=0", "startMs=p0") + "&part=" + id + "." + index;
+  const part = (id: string, index: number | string) =>
+    app.inject({ url: partUrl(id, index), headers });
+  const id = randomUUID(),
+    other = randomUUID();
+  assert.equal(
+    (await app.inject({ url: base, headers })).headers["x-vokoma-parts"],
+    "1",
+  );
+  assert.equal(
+    (await app.inject({ url: partUrl(id, 0), headers: proxy })).statusCode,
+    401,
+  );
+  assert.equal((await part(id, 1)).statusCode, 410);
+  const first = await part(id, 0);
+  assert.equal(first.statusCode, 200);
+  assert.equal(first.rawPayload.length, 2 * 1024 * 1024);
+  assert.equal(first.headers["x-vokoma-part"], "0/more");
+  const started = await children();
+  assert.notEqual(started, before);
+  assert.equal((await part(id, 2)).statusCode, 409);
+  assert.equal((await part(other, 0)).statusCode, 200);
+  assert.equal((await part(other, "close")).statusCode, 204);
+  assert.deepEqual((await part(id, 0)).rawPayload, first.rawPayload);
+  assert.equal(await children(), started);
+  const all = [first.rawPayload];
+  for (let i = 1; i < 20; i++) {
+    const next = await part(id, i);
+    assert.equal(next.statusCode, 200);
+    assert.ok(next.rawPayload.length <= 2 * 1024 * 1024);
+    assert.equal((await part(id, i - 1)).statusCode, 409);
+    all.push(next.rawPayload);
+    if (next.headers["x-vokoma-part"] === i + "/end") break;
+    assert.equal(next.headers["x-vokoma-part"], i + "/more");
+  }
+  assert.deepEqual(Buffer.concat(all), (await get(0)).rawPayload);
+  assert.equal((await part(id, "close")).statusCode, 204);
+  assert.equal(await children(), before);
   const stalled = patience.stalled;
   t.after(() => {
     patience.stalled = stalled;
@@ -342,8 +389,44 @@ test("browser TS playback retains PTS, audio lead and gaps through local and ove
     assert.equal(await children(), before);
   }
   patience.stalled = stalled;
+  // A transfer identifier is not authorization. Recheck the browser
+  // session even on a replay of already buffered bytes.
+  const second = new Browser(app);
+  assert.equal((await second.login(key)).statusCode, 204);
+  const secondHeaders = {
+    ...proxy,
+    cookie: "__Host-vokoma=" + second.jar.get("__Host-vokoma"),
+  };
+  const session = await app.inject({
+    url: "/api/auth/session",
+    headers: secondHeaders,
+  });
+  const revoked = randomUUID();
+  const another = (index: number | string) =>
+    app.inject({ url: partUrl(revoked, index), headers: secondHeaders });
+  assert.equal((await another(0)).statusCode, 200);
+  assert.equal((await part(revoked, "close")).statusCode, 409);
+  assert.equal(
+    (
+      await app.inject({
+        method: "POST",
+        url: "/api/auth/logout",
+        headers: {
+          ...secondHeaders,
+          origin,
+          "x-vokoma-device": session.json().deviceId,
+        },
+      })
+    ).statusCode,
+    204,
+  );
+  assert.equal((await another(0)).statusCode, 401);
+  assert.equal((await another(1)).statusCode, 401);
+  const changed = randomUUID();
+  assert.equal((await part(changed, 0)).statusCode, 200);
   // Identical size and mtime, different descriptor identity.
   await rename(file, path.join(scratch, "old"));
+  assert.equal((await part(changed, 1)).statusCode, 409);
   await writeFile(file, await readFile(path.join(scratch, "old")));
   await utimes(file, 10, 10);
   assert.equal((await get(0)).statusCode, 409);
@@ -364,9 +447,12 @@ test("browser TS playback retains PTS, audio lead and gaps through local and ove
     startupBudget.bytes = budget;
   }
   await check(12700);
+  const overflow = randomUUID();
+  assert.equal((await part(overflow, 0)).statusCode, 200);
   const index = await readFile(inventoryFile, "utf8");
   await writeFile(inventoryFile, index.replace("a".repeat(64), "b".repeat(64)));
   assert.equal((await get(0)).statusCode, 409);
+  assert.equal((await part(overflow, 1)).statusCode, 409);
   await rename(path.join(mount, name), file);
   await utimes(file, 1, 1);
   assert.equal((await get(0)).statusCode, 409);
@@ -406,4 +492,51 @@ test("browser TS playback retains PTS, audio lead and gaps through local and ove
     m = (await app.inject({ url: base, headers })).json();
     await capture(12700, "paired");
   }
+});
+
+test("part leases isolate devices and scopes, bound capacity and reap abandoned producers", async (t) => {
+  const app = Fastify();
+  const pool = new RemuxParts(500);
+  let opens = 0,
+    closed = 0;
+  app.get<{
+    Params: { device: string; scope: string; id: string; index: string };
+  }>("/:device/:scope/:id/:index", async (req, reply) => {
+    const { device, scope, id, index } = req.params;
+    await pool.send(reply, device, scope, id, index, async (signal) => {
+      opens++;
+      return {
+        headers: {},
+        prefix: Buffer.alloc(1),
+        stream: (async function* () {
+          yield Buffer.alloc(3 * 1024 * 1024);
+        })(),
+        validate: async () => {},
+        close: async () => {
+          assert.ok(signal.aborted);
+          closed++;
+        },
+      };
+    });
+    return reply;
+  });
+  t.after(async () => {
+    await pool.close();
+    await app.close();
+  });
+  const status = async (url: string) => (await app.inject({ url })).statusCode;
+  assert.equal(await status("/a/media/one/0"), 200);
+  assert.equal(await status("/b/media/one/close"), 409);
+  assert.equal(await status("/a/different/one/1"), 409);
+  assert.equal(await status("/a/media/one/0"), 200);
+  assert.equal(opens, 1);
+  for (const id of ["two", "three", "four"])
+    assert.equal(await status("/a/media/" + id + "/0"), 200);
+  assert.equal(await status("/a/media/five/0"), 429);
+  assert.equal(await status("/a/media/two/close"), 204);
+  assert.equal(closed, 1);
+  for (let i = 0; closed < 4 && i < 100; i++) await sleep(20);
+  assert.equal(closed, 4);
+  assert.equal(await status("/a/media/one/1"), 410);
+  assert.equal(opens, 4);
 });

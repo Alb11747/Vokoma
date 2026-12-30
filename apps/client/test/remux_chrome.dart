@@ -135,6 +135,8 @@ Future<void> exercise() async {
   check(!engine.remuxing && engine.duration.inSeconds == 2, 'direct');
   await engine.open(Uri.base.resolve('/api/files/unsupported/content'), play: false, fileName: 'unsupported.ts');
   check(engine.failure == PlaybackFailure.format, 'ineligible transport');
+  await engine.open(Uri.base.resolve('/api/files/old/content'), play: false, fileName: 'old.ts');
+  check(engine.failure == PlaybackFailure.format, 'unbounded server');
   await engine.open(
     Uri.base.resolve('/api/files/replaced/content'),
     play: false,
@@ -236,6 +238,8 @@ Future<void> recovery() async {
     await open(name);
     check(engine.failure == PlaybackFailure.transfer, 'unexpected recovery for $name');
   }
+  await open('padding');
+  check(engine.failure == PlaybackFailure.format, 'no playable progress');
   for (final name in ['seek', 'replace', 'dispose']) {
     await open(name);
     await engine.play();
@@ -246,7 +250,7 @@ Future<void> recovery() async {
       await engine.seekAndSettle(const Duration(milliseconds: 86600));
       check(engine.position.inMilliseconds >= 86600 && engine.failure == null, 'seek lost');
     } else if (name == 'replace') {
-      await open('legacy');
+      await open('replacement');
       check(engine.failure == null && engine.videoSize != null, 'replacement lost');
     } else {
       await engine.dispose();

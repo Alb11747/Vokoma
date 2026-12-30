@@ -103,11 +103,25 @@ try {
     };
   const remux = doc.paths?.["/api/files/{fileId}/remux"]?.get;
   if (!remux) throw new Error("Missing browser remux operation");
+  const metadata = doc.paths?.["/api/files/{fileId}"]?.get?.responses["200"];
+  if (!metadata || "$ref" in metadata)
+    throw new Error("Missing media metadata");
+  metadata.headers = {
+    ...metadata.headers,
+    "X-Vokoma-Parts": {
+      description: "Version 1 supports bounded remux parts",
+      schema: { type: "string" },
+    },
+  };
+  remux.responses["204"] = { description: "Recording transfer closed" };
   remux.responses["200"] = {
     description:
       "Fragmented MP4. Apply the first picture origin to part-local positions. A top-level free box prefixed VOK1 contains a JSON array of gaps {startMs,endMs} before the affected fragment.",
     headers: Object.fromEntries(
       Object.entries({
+        "X-Vokoma-Part":
+          "Sequential wire part number followed by /more or /end for bounded requests",
+        "X-Vokoma-Completion": "VOKE when successful completion is marked",
         "X-Vokoma-Revision": "Effective source revision",
         "X-Vokoma-Origin-Ms":
           "Original first picture presentation timestamp in MP4 milliseconds",

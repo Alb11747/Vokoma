@@ -24,6 +24,20 @@ for (const ms of [0, 12700, 36000, 86600, 'paired']) {
   ]);
 }
 
+const partSize = 2 * 1024 * 1024;
+const support = { 'x-vokoma-parts': '1' };
+function piece(body, index, fields) {
+  const offset = index * partSize;
+  const bytes = body.subarray(offset, offset + partSize);
+  return {
+    body: bytes,
+    headers: {
+      ...fields,
+      'content-length': String(bytes.length),
+      'x-vokoma-part': index + (offset + bytes.length === body.length ? '/end' : '/more'),
+    },
+  };
+}
 async function test() {
   const browser = await chromium.launch({ executablePath: process.env.CHROME });
   try {
@@ -39,7 +53,7 @@ async function test() {
       const fetch = window.fetch;
       window.aborted = false;
       window.fetch = (url, init) => {
-        if (String(url).includes('startMs=60000')) {
+        if (String(url).includes('startMs=p60000') && !String(url).includes('.close')) {
           init.signal.addEventListener('abort', () => {
             window.aborted = true;
           });
@@ -68,8 +82,10 @@ async function test() {
       const url = new URL(route.request().url());
       if (url.origin !== 'https://fixture.invalid') return route.abort();
       const name = url.pathname.slice(1) || 'index.html';
-      if (name === 'api/files/test') return route.fulfill({ json: { container: 'mpegts', remuxRevision: revision } });
-      if (name === 'api/files/unsupported') return route.fulfill({ json: { container: 'mpegts' } });
+      if (name === 'api/files/test')
+        return route.fulfill({ headers: support, json: { container: 'mpegts', remuxRevision: revision } });
+      if (name === 'api/files/unsupported') return route.fulfill({ headers: support, json: { container: 'mpegts' } });
+      if (name === 'api/files/old') return route.fulfill({ json: { container: 'mpegts', remuxRevision: revision } });
       if (name === 'api/files/replaced') return route.fulfill({ json: { container: 'mov,mp4,m4a,3gp,3g2,mj2' } });
       if (name === 'api/files/replaced/content') {
         const file = path.join(wire, 'direct.mp4');
@@ -83,8 +99,10 @@ async function test() {
       }
       if (name === 'api/files/test/remux') {
         assert.equal(url.searchParams.get('revision'), revision);
-        const ms = url.searchParams.get('startMs');
-        requests.push(ms);
+        const [, part] = url.searchParams.get('part').split('.');
+        if (part === 'close') return route.fulfill({ status: 204 });
+        const ms = url.searchParams.get('startMs').slice(1);
+        if (part === '0') requests.push(ms);
         if (ms === '60000') return;
         if (ms === '75000' || ms === '70000') return route.fulfill({ status: ms === '75000' ? 409 : 422 });
         assert.ok(['0', '12700', '36000', '86600'].includes(ms));
@@ -92,7 +110,24 @@ async function test() {
         // A 90 kHz transport clock can put the first picture between milliseconds.
         // Exercise a one-tick offset on the resumed clip, leaving integer cases too.
         if (ms === '12700') fields['x-vokoma-origin-ms'] = String(Number(fields['x-vokoma-origin-ms']) + 1 / 90);
-        return route.fulfill({ path: path.join(wire, ms + '.mp4'), headers: fields });
+        const body = fs.readFileSync(path.join(wire, ms + '.mp4'));
+        if (ms === '86600' || ms === '36000') {
+          // Split through all three markers, even inside the box header.
+          const split = [0, body.indexOf('freeVOK2') + 6, body.length - 10, body.length - 1, body.length];
+          for (let i = partSize; i < body.length; i += partSize) split.push(i);
+          if (ms === '36000') split.push(body.indexOf('freeVOK1') + 7);
+          split.sort((a, b) => a - b);
+          const data = body.subarray(split[+part], split[+part + 1]);
+          return route.fulfill({
+            body: data,
+            headers: {
+              ...fields,
+              'content-length': String(data.length),
+              'x-vokoma-part': part + (+part === split.length - 2 ? '/end' : '/more'),
+            },
+          });
+        }
+        return route.fulfill(piece(body, Number(part), fields));
       }
       const file = ['sqlite3.wasm', 'engine_fixture.webm'].includes(name) ? name : path.join(web, name);
       if (!fs.existsSync(file)) return route.fulfill({ status: 404 });
@@ -148,6 +183,8 @@ async function recovery(browser) {
   const cancelled = new Set();
   const partial = new Map();
   const stalled = new Map();
+  const leases = new Map();
+  const replay = new Map();
   const inflight = ['headers', 'body', 'timeout'];
   let pausedCut;
   let releaseGap;
@@ -197,7 +234,7 @@ async function recovery(browser) {
   const gapCut = Buffer.concat([expanded.subarray(0, base), samples, expanded.subarray(base + count * 8)]);
   const page = await browser.newPage();
   page.on('pageerror', (e) => errors.push(String(e)));
-  const server = http.createServer((req, res) => {
+  const server = http.createServer(async (req, res) => {
     const url = new URL(req.url, 'http://localhost');
     const [, api, files, name, action] = url.pathname.split('/');
     if (api === 'release') {
@@ -208,13 +245,14 @@ async function recovery(browser) {
     }
     if (api === 'resume') {
       const retry = stalled.get(files);
-      if (!retry || retry.destroyed) return res.writeHead(409).end();
-      if (!retry.headersSent) retry.writeHead(200, headers(0));
-      retry.end(original.subarray(files === 'body' ? 8 : 0));
+      if (!retry || retry.res.destroyed) return res.writeHead(409).end();
+      retry.resume();
       return res.end();
     }
     if (api === 'cut') {
-      const open = partial.get(files);
+      // The element can decode part zero before the server sees part one.
+      // Join the player signal and the actual partial write in either order.
+      const open = await partial.get(files)?.promise;
       if (!open || open.destroyed) return res.writeHead(409).end();
       partial.delete(files);
       if (files === 'paused') pausedCut = Date.now();
@@ -228,60 +266,101 @@ async function recovery(browser) {
     }
     if (api !== 'api' || files !== 'files') return res.writeHead(404).end();
     const pinned = name === 'paired' ? headers('paired')['x-vokoma-revision'] : revision;
-    if (!action) return res.end(JSON.stringify({ container: 'mpegts', remuxRevision: pinned }));
+    if (!action) return res.writeHead(200, support).end(JSON.stringify({ container: 'mpegts', remuxRevision: pinned }));
     if (action !== 'remux' || url.searchParams.get('revision') !== pinned) {
       errors.push('unexpected media request');
       return res.writeHead(400).end();
     }
-    const ms = Number(url.searchParams.get('startMs'));
-    const attempt = (requests[name] ??= []).push(ms);
+    const ms = Number(url.searchParams.get('startMs').slice(1));
+    const [id, part] = url.searchParams.get('part').split('.');
+    if (part === 'close') {
+      leases.delete(id);
+      return res.writeHead(204).end();
+    }
+    const index = Number(part);
     const clip = ms === 86600 ? 86600 : name === 'gap' || ms === 12700 ? 12700 : 0;
+    const fields = headers(name === 'paired' ? 'paired' : clip);
+    const body = name === 'paired' ? paired : clip ? fs.readFileSync(path.join(wire, clip + '.mp4')) : original;
+    const emit = ({ headers, body }) => res.writeHead(200, headers).end(body);
+    const send = () => emit(piece(body, index, fields));
+    const previous = leases.get(id);
+    if (name === 'padding') {
+      // Valid but unplayable free boxes count against the wire budget.
+      const data = Buffer.alloc(partSize);
+      for (let i = 0; i < partSize; i += partSize / 2) {
+        data.writeUInt32BE(partSize / 2, i);
+        data.write('free', i + 4);
+      }
+      (requests.padding ??= []).push(index);
+      return res
+        .writeHead(200, { ...fields, 'content-length': data.length, 'x-vokoma-part': index + '/more' })
+        .end(data);
+    }
+    if (previous === 'expired') return res.writeHead(410).end();
+    if (previous === 'normal') return send();
+    if (previous === 'cut' && index === 1) {
+      const data = piece(body, index, fields);
+      if (!replay.has(name)) {
+        replay.set(name, id);
+
+        res.writeHead(200, data.headers);
+        // A real mid-mdat reset after the first part has decoded.
+        res.write(data.body.subarray(0, 65536), () => partial.get(name).resolve(res));
+        return;
+      }
+      assert.equal(replay.get(name), id);
+    }
+    if (previous === 'prefix') {
+      const prefix = name === 'gap' ? gapCut : paired.subarray(0, pairedCut);
+      const data = piece(prefix, index, fields);
+      if ((index + 1) * partSize >= prefix.length) leases.set(id, 'expired');
+      data.headers['x-vokoma-part'] = index + '/more';
+      return emit(data);
+    }
+    const attempt = (requests[name] ??= []).push(ms);
     if (name.startsWith('temporary') || name.startsWith('persistent')) {
       if (!refused.has(name)) refused.set(name, Date.now());
       if (name.startsWith('persistent') || Date.now() - refused.get(name) < 3000) {
         return res.writeHead(name.endsWith('429') ? 429 : 502, { 'content-type': 'application/json' }).end('{}');
       }
     }
-    if (name === 'paired') {
-      if (attempt === 1) return res.writeHead(200, headers('paired')).end(paired.subarray(0, pairedCut));
-      releaseGap = () => res.writeHead(200, headers('paired')).end(paired);
+    leases.set(id, 'normal');
+    if (name.startsWith('temporary')) return send();
+    if (name === 'paired' || name === 'gap') {
+      if (attempt === 1) {
+        leases.set(id, 'prefix');
+        return emit(piece(name === 'gap' ? gapCut : paired.subarray(0, pairedCut), index, fields));
+      }
+      releaseGap = send;
       return;
     }
-    const fields = headers(clip);
     if (inflight.includes(name)) {
-      if (attempt === 1) return res.writeHead(200, fields).end(original.subarray(0, media[2][0] + media[2][1]));
-      if (name === 'body') res.writeHead(200, fields).write(original.subarray(0, 8));
-      stalled.set(name, res);
+      if (attempt === 1) {
+        leases.set(id, 'expired');
+        const bytes = original.subarray(0, media[2][0] + media[2][1]);
+        return res.writeHead(200, { ...fields, 'content-length': bytes.length, 'x-vokoma-part': '0/more' }).end(bytes);
+      }
+      const data = piece(body, index, fields);
+      if (name === 'body') res.writeHead(200, data.headers).write(data.body.subarray(0, 8));
+      stalled.set(name, { res, resume: () => (name === 'body' ? res.end(data.body.subarray(8)) : emit(data)) });
       waiting.get(name)?.end();
       waiting.set(name, null);
       return;
     }
-    if (name === 'legacy') {
-      delete fields['x-vokoma-completion'];
-      return res.writeHead(200, fields).end(original.subarray(0, -12));
-    }
-    if (attempt === 2 && name === 'gap') {
-      releaseGap = () => res.writeHead(200, fields).end(resume);
-      return;
-    }
-    if (attempt === 1 && name === 'gap') {
-      return res.writeHead(200, fields).end(gapCut);
-    }
+    if (name === 'replacement') return send();
     if (attempt === 1 && ['paused', 'seek', 'replace', 'dispose'].includes(name)) {
-      // Cut a long GOP in half with playable media already delivered.
-      // An immediate reset can discard the entire response in the browser.
-      // Wait for the player to confirm it decoded the prefix before cutting.
-      partial.set(name, res);
-      const [offset, size] = media[3];
-      res.writeHead(200, { ...fields, 'content-length': original.length });
-      res.write(original.subarray(0, offset + Math.floor(size / 2)));
-      return;
+      partial.set(name, Promise.withResolvers());
+      leases.set(id, 'cut');
+      return send();
     }
     if (name === 'paused' && Date.now() - pausedCut < 70000) errors.push('retried while paused');
     if (attempt === 1 || name === 'exhaust') {
-      // No playable picture. A complete initialization segment is not EOF.
-      const body = clip === 12700 ? resume : original;
-      return res.writeHead(200, fields).end(body.subarray(0, body.indexOf('freeVOK2') - 4));
+      // Break off a declared part just after the initialization segment.
+      leases.delete(id);
+      const data = piece(body, index, fields);
+      res.writeHead(200, data.headers);
+      res.write(body.subarray(0, body.indexOf('freeVOK2') - 4), () => res.destroy());
+      return;
     }
     if (attempt === 2 && ['seek', 'replace', 'dispose'].includes(name)) {
       waiting.get(name)?.end();
@@ -293,7 +372,7 @@ async function recovery(browser) {
     if (['revision', 'duration-ms', 'origin-ms', 'codecs'].includes(name)) {
       fields['x-vokoma-' + name] = name === 'codecs' ? 'avc1.42001E' : '1';
     }
-    res.writeHead(200, fields).end(clip ? fs.readFileSync(path.join(wire, clip + '.mp4')) : original);
+    return send();
   });
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   try {
@@ -337,9 +416,11 @@ async function recovery(browser) {
     assert.deepEqual(cancelled, new Set(['seek', 'replace', 'dispose']));
 
     assert.equal(partial.size, 0);
-    assert.ok(requests.paused[1] > 0 && requests.paused[1] < 25720);
+    assert.deepEqual(requests.paused, [0, 0]);
+    assert.deepEqual([...replay.keys()], ['paused', 'seek', 'replace', 'dispose']);
     assert.equal(requests.exhaust.length, 8);
-    assert.equal(requests.legacy.length, 1);
+    assert.equal(requests.replacement.length, 1);
+    assert.equal(requests.padding.length, 32);
     assert.equal(requests.seek[2], 86600);
     assert.ok(requests.gap[1] > 12700 && requests.gap[1] < 30000);
     for (const name of [

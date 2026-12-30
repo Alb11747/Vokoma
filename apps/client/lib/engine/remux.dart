@@ -8,6 +8,8 @@ import 'dart:typed_data';
 import 'package:http/http.dart' as http;
 import 'package:web/web.dart' as web;
 
+class _Expired implements Exception {}
+
 class _Interrupted implements Exception {
   const _Interrupted();
 }
@@ -36,6 +38,7 @@ class Remux {
     _abort.complete();
     _cancelTransfer();
     _client.close();
+    _release();
     if (_url case final url?) web.URL.revokeObjectURL(url);
   }
 
@@ -69,6 +72,7 @@ class Remux {
     if (response.statusCode != 200) throw const FormatException();
     final metadata = jsonDecode(response.body) as Map;
     if ((metadata['container'] as String) != 'mpegts') return false;
+    if (response.headers['x-vokoma-parts'] != '1') throw UnsupportedError('Bounded remux required');
     revision = metadata['remuxRevision'] as String?;
     if (revision == null) throw UnsupportedError('Unsupported recording');
     return true;
@@ -77,7 +81,51 @@ class Remux {
   web.MediaSource? _media;
   web.SourceBuffer? _buffer;
   String? _type;
-  bool _marked = false;
+  String? _id;
+  int _part = 0;
+  late int _start;
+  late _Boxes _boxes;
+  int _withoutProgress = 0;
+  double _progress = 0;
+  bool _restarted = false;
+
+  Uri _uri(String part) => content
+      .resolve('remux')
+      .replace(
+        queryParameters: {
+          // An older server must reject the request even after a rolling downgrade.
+          'startMs': 'p$_start', 'revision': revision!, 'part': '$_id.$part',
+        },
+      );
+
+  void _release() {
+    if (_id == null) return;
+    final uri = _uri('close');
+    _id = null;
+    unawaited(_closeLease(uri));
+  }
+
+  Future<void> _closeLease(Uri uri) async {
+    // Best effort on navigation. Server expiry always owns final cleanup.
+    final client = http.Client();
+    try {
+      await client.send(http.Request('GET', uri)..followRedirects = false).timeout(const Duration(seconds: 5));
+    } on http.ClientException {
+      // Offline. The lease will expire.
+    } on TimeoutException {
+      // The server may already have closed the lease.
+    } finally {
+      client.close();
+    }
+  }
+
+  void _begin(int start) {
+    _start = start;
+    _part = 0;
+    _id = web.window.crypto.randomUUID();
+    _boxes = _Boxes((end) => _pictureEnd = math.max(_pictureEnd ?? end, end));
+  }
+
   double? _pictureEnd;
   Completer<void>? _transfer;
   bool recovering = false;
@@ -156,11 +204,19 @@ class Remux {
   }
 
   Future<void> run() async {
-    var start = target.inMilliseconds;
+    _begin(target.inMilliseconds);
     while (!_abort.isCompleted) {
       try {
-        await _receive(start);
-        return;
+        if (await _receive()) {
+          _release();
+          return;
+        }
+        _part++;
+        continue;
+      } on _Expired {
+        if (_restarted || _part == 0) throw const FormatException();
+        _restarted = true;
+        _id = null;
       } on http.ClientException {
         // Browser fetch rejected or its body broke off.
       } on _Interrupted {
@@ -192,16 +248,16 @@ class Remux {
       }
       if (_abort.isCompleted) return;
       if (_budget.elapsed >= _limit) throw const _Interrupted();
-      // Keep the playhead fixed. Re-feed the preceding GOP so the decoder
-      // gets a random access point and the timeline sees both sides of a gap.
-      if (_frontier > 0) start = math.max(0, (confirmed(_clock) * 1000).floor() - 2000);
-      _buffer?.abort();
+      if (_id == null) {
+        _buffer?.abort();
+        _begin(math.max(0, (confirmed(_clock) * 1000).floor() - 2000));
+      }
     }
   }
 
-  Future<void> _receive(int start) async {
+  Future<bool> _receive() async {
     final request = _transfer = Completer<void>();
-    final uri = content.resolve('remux').replace(queryParameters: {'startMs': start.toString(), 'revision': revision!});
+    final uri = _uri('$_part');
     // The open timer still bounds the first picture. Once recovering, even
     // a trickle of bytes must make progress within the shared retry budget.
     _idle.reset();
@@ -214,7 +270,8 @@ class Remux {
       final response = await _client.send(
         http.AbortableRequest('GET', uri, abortTrigger: request.future)..followRedirects = false,
       );
-      if (_abort.isCompleted) return;
+      if (_abort.isCompleted) return true;
+      if (response.statusCode == 410) throw _Expired();
       if (const {408, 429, 502, 503, 504}.contains(response.statusCode)) throw const _Interrupted();
       if (response.statusCode == 422) throw UnsupportedError('Unsafe seek');
       final headers = response.headers;
@@ -223,8 +280,10 @@ class Remux {
       final clock = double.parse(headers['x-vokoma-origin-ms']!) / 1000;
       final length = Duration(milliseconds: int.parse(headers['x-vokoma-duration-ms']!));
       final firstMs = int.parse(headers['x-vokoma-first-ms']!);
-      final marked = headers['x-vokoma-completion'] == 'VOKE';
-      if (!clock.isFinite || clock < 0 || length <= Duration.zero || firstMs > start + 40) {
+      final label = headers['x-vokoma-part'];
+      final last = label == '$_part/end';
+      if ((!last && label != '$_part/more') || headers['x-vokoma-completion'] != 'VOKE') throw const FormatException();
+      if (!clock.isFinite || clock < 0 || length <= Duration.zero || firstMs > _start + 40) {
         throw const FormatException();
       }
       if (_media == null) {
@@ -233,60 +292,87 @@ class Remux {
         duration = length;
         first = firstMs / 1000;
         _type = type;
-        _marked = marked;
+
         final media = _media = web.MediaSource();
         _url = web.URL.createObjectURL(media);
         await _event(media, 'sourceopen', () => video.src = _url!);
-        if (_abort.isCompleted) return;
+        if (_abort.isCompleted) return true;
         _buffer = media.addSourceBuffer(type);
         media.duration = origin + duration.inMilliseconds / 1000;
-      } else if (clock != origin || length != duration || type != _type || marked != _marked) {
+      } else if (clock != origin ||
+          length != duration ||
+          type != _type ||
+          firstMs != (first * 1000).round() && _part != 0) {
         throw const FormatException();
       }
-      await _append(response);
+      if (_part == 0) first = firstMs / 1000;
+      // Commit only complete parts to the parser. Retrying a partial body
+      // replays the same bytes without touching MSE or resetting the parser.
+      final lengthBytes = response.contentLength;
+      if (lengthBytes == null || lengthBytes > 2 * 1024 * 1024 || lengthBytes < 0 || (!last && lengthBytes == 0)) {
+        throw const FormatException();
+      }
+      final bytes = Uint8List(lengthBytes);
+      var offset = 0;
+      await for (final chunk in response.stream) {
+        _idle.reset();
+        bytes.setAll(offset, chunk);
+        offset += chunk.length;
+      }
+      if (_abort.isCompleted) return true;
+      if (offset != lengthBytes) throw const _Interrupted();
+      await _append(bytes);
+      if (_abort.isCompleted) return true;
+      // Count all wire bytes, including stripped markers. Empty ranges,
+      // repeated overlap, and data beyond a hole cannot unlock more reads.
+      final edge = _clock + _ahead;
+      if (_ahead > 0 && edge >= _progress + 1) {
+        _progress = edge;
+        _withoutProgress = 0;
+      } else if ((_withoutProgress += lengthBytes) >= 64 * 1024 * 1024) {
+        throw UnsupportedError('No playable progress');
+      }
+      if (!last) return false;
+      if (!_boxes.complete || !_boxes.finished) throw const FormatException();
+      _pictureEnd = null;
+      recovering = false;
+      _media!.endOfStream();
+      return true;
     } finally {
       deadline.cancel();
     }
   }
 
-  Future<void> _append(http.StreamedResponse response) async {
+  Future<void> _append(Uint8List chunk) async {
     final buffer = _buffer!;
-    final boxes = _Boxes((end) => _pictureEnd = math.max(_pictureEnd ?? end, end));
-    await for (final chunk in response.stream) {
-      _idle.reset();
-      for (final bytes in boxes.split(chunk, gaps)) {
-        while (!_abort.isCompleted) {
-          final ranges = buffer.buffered;
-          if (ranges.length == 0) break;
-          final clock = origin + _clock;
-          if (ranges.start(0) < clock - 30 && ranges.end(ranges.length - 1) > clock) {
-            await _event(buffer, 'updateend', () => buffer.remove(0, clock - 15));
-          }
-          if (confirmed(ranges.end(ranges.length - 1) - origin) < _clock + 25) break;
-          _active = false;
-          _updateClocks();
-          await Future<void>.delayed(const Duration(milliseconds: 250));
+    for (final bytes in _boxes.split(chunk, gaps)) {
+      while (!_abort.isCompleted) {
+        final ranges = buffer.buffered;
+        if (ranges.length == 0) break;
+        final clock = origin + _clock;
+        if (ranges.start(0) < clock - 30 && ranges.end(ranges.length - 1) > clock) {
+          await _event(buffer, 'updateend', () => buffer.remove(0, clock - 15));
         }
-        if (_abort.isCompleted) return;
-        _active = true;
+        if (confirmed(ranges.end(ranges.length - 1) - origin) < _clock + 25) break;
+        _active = false;
         _updateClocks();
-        await _event(buffer, 'updateend', () => buffer.appendBuffer(bytes.toJS));
-        if (_abort.isCompleted) return;
-        if (_failedEnd case final end? when _newCoverage(end) >= 10) {
-          _failedEnd = null;
-          recovering = false;
-          _attempts = 0;
-          _budget
-            ..stop()
-            ..reset();
-        }
+        await Future<void>.delayed(const Duration(milliseconds: 250));
+      }
+      if (_abort.isCompleted) return;
+      _active = true;
+      _updateClocks();
+      await _event(buffer, 'updateend', () => buffer.appendBuffer(bytes.toJS));
+      if (_abort.isCompleted) return;
+      if (_failedEnd case final end? when _newCoverage(end) >= 10) {
+        _failedEnd = null;
+        _restarted = false;
+        recovering = false;
+        _attempts = 0;
+        _budget
+          ..stop()
+          ..reset();
       }
     }
-    if (_abort.isCompleted) return;
-    if (!boxes.complete || (_marked && !boxes.finished)) throw const _Interrupted();
-    _pictureEnd = null;
-    recovering = false;
-    _media!.endOfStream();
   }
 
   Future<void> _event(web.EventTarget sender, String name, void Function() start) async {
