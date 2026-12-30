@@ -77,8 +77,11 @@ async function test() {
         if (ms === '60000') return;
         if (ms === '75000' || ms === '70000') return route.fulfill({status: ms === '75000' ? 409 : 422});
         assert.ok(['0', '12700', '36000', '86600'].includes(ms));
-        const fields = Object.entries(headers(ms)).filter(([k]) => k.startsWith('x-vokoma-'));
-        return route.fulfill({path: path.join(wire, ms + '.mp4'), headers: Object.fromEntries(fields)});
+        const fields = Object.fromEntries(Object.entries(headers(ms)).filter(([k]) => k.startsWith('x-vokoma-')));
+        // A 90 kHz transport clock can put the first picture between milliseconds.
+        // Exercise a one-tick offset on the resumed clip, leaving integer cases too.
+        if (ms === '12700') fields['x-vokoma-origin-ms'] = String(Number(fields['x-vokoma-origin-ms']) + 1 / 90);
+        return route.fulfill({path: path.join(wire, ms + '.mp4'), headers: fields});
       }
       const file = ['sqlite3.wasm', 'engine_fixture.webm'].includes(name) ? name : path.join(web, name);
       if (!fs.existsSync(file)) return route.fulfill({status: 404});

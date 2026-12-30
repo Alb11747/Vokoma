@@ -80,7 +80,8 @@ class Remux {
     if (response.statusCode != 200 || headers['x-vokoma-revision'] != revision) throw const FormatException();
     final type = 'video/mp4; codecs="${headers['x-vokoma-codecs']}"';
     if (!web.window.has('MediaSource') || !web.MediaSource.isTypeSupported(type)) throw UnsupportedError(type);
-    origin = int.parse(headers['x-vokoma-origin-ms']!) / 1000;
+    origin = double.parse(headers['x-vokoma-origin-ms']!) / 1000;
+    if (!origin.isFinite || origin < 0) throw const FormatException();
     first = int.parse(headers['x-vokoma-first-ms']!) / 1000;
     duration = Duration(milliseconds: int.parse(headers['x-vokoma-duration-ms']!));
     if (_abort.isCompleted) return;
