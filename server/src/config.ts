@@ -74,6 +74,13 @@ export const configSchema = z.object({
       keepDays: z.number().positive().default(7),
     })
     .prefault({}),
+  // What the server changes so that a browser can play more files.
+  conversion: z
+    .object({
+      // Copy the picture of MKV and MP4 files and convert audio when needed.
+      copy: z.boolean().default(false),
+    })
+    .prefault({}),
   chat: z
     .object({
       rustlogUrl: z

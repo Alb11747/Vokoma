@@ -33,6 +33,22 @@ export const metadataSchema = z.object({
     .object({ originMs: z.number(), leadMs: z.number() })
     .nullable()
     .optional(),
+  /** Only for the server. Null if the picture cannot be copied for a browser. */
+  copySource: z
+    .object({
+      startMs: z.number(),
+      videoCodec: z.string(),
+      firstPictureMs: z.number(),
+      audio: z.array(
+        z.object({
+          index: z.number().int(),
+          codec: z.string().nullable(),
+          startMs: z.number().nullable(),
+        }),
+      ),
+    })
+    .nullable()
+    .optional(),
   video: z
     .object({
       index: z.number().int(),
@@ -59,7 +75,34 @@ export const metadataSchema = z.object({
   ),
 });
 export type Metadata = z.infer<typeof metadataSchema>;
-export const fileSchema = metadataSchema.extend({
+export const conversionSchema = z
+  .object({
+    revision: z.string().describe("Pass this on each remux request."),
+    videoCodec: z.string().describe("For MediaSource. Estimated."),
+    containerStartMs: z
+      .number()
+      .describe("Where playback position 0 is in the file's own timestamps."),
+    firstPictureMs: z.number().describe("Playback position."),
+    mediaOffsetMs: z
+      .number()
+      .describe("Added to the file's own timestamps in every transfer."),
+    audioTracks: z.array(
+      z.object({
+        index: z.number().int(),
+        codec: z
+          .string()
+          .nullable()
+          .describe("For MediaSource. Null if it cannot be copied into MP4."),
+        startMs: z.number().nullable().describe("Playback position."),
+        copy: z.boolean().describe("Whether convert may ask for copy."),
+      }),
+    ),
+  })
+  .describe(
+    "Eligible MKV or MP4 file. Only sent when asked for and enabled on the server.",
+  );
+export const fileSchema = metadataSchema.omit({ copySource: true }).extend({
+  conversion: conversionSchema.optional(),
   remuxRevision: z
     .string()
     .optional()

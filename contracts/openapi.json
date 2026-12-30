@@ -2319,6 +2319,13 @@
                         ],
                         "additionalProperties": false
                       }
+                    },
+                    "conversion": {
+                      "description": "A browser may ask for `conversion` of MKV and MP4.",
+                      "type": "boolean",
+                      "enum": [
+                        true
+                      ]
                     }
                   },
                   "required": [
@@ -3654,6 +3661,18 @@
         "parameters": [
           {
             "schema": {
+              "type": "string",
+              "enum": [
+                "1"
+              ]
+            },
+            "in": "query",
+            "name": "conversion",
+            "required": false,
+            "description": "Adds `conversion`. Only finds files on the local disk."
+          },
+          {
+            "schema": {
               "type": "string"
             },
             "in": "path",
@@ -3852,6 +3871,75 @@
                         ],
                         "additionalProperties": false
                       }
+                    },
+                    "conversion": {
+                      "type": "object",
+                      "properties": {
+                        "revision": {
+                          "type": "string",
+                          "description": "Pass this on each remux request."
+                        },
+                        "videoCodec": {
+                          "type": "string",
+                          "description": "For MediaSource. Estimated."
+                        },
+                        "containerStartMs": {
+                          "type": "number",
+                          "description": "Where playback position 0 is in the file's own timestamps."
+                        },
+                        "firstPictureMs": {
+                          "type": "number",
+                          "description": "Playback position."
+                        },
+                        "mediaOffsetMs": {
+                          "type": "number",
+                          "description": "Added to the file's own timestamps in every transfer."
+                        },
+                        "audioTracks": {
+                          "type": "array",
+                          "items": {
+                            "type": "object",
+                            "properties": {
+                              "index": {
+                                "type": "integer",
+                                "minimum": -9007199254740991,
+                                "maximum": 9007199254740991
+                              },
+                              "codec": {
+                                "nullable": true,
+                                "description": "For MediaSource. Null if it cannot be copied into MP4.",
+                                "type": "string"
+                              },
+                              "startMs": {
+                                "nullable": true,
+                                "description": "Playback position.",
+                                "type": "number"
+                              },
+                              "copy": {
+                                "type": "boolean",
+                                "description": "Whether convert may ask for copy."
+                              }
+                            },
+                            "required": [
+                              "index",
+                              "codec",
+                              "startMs",
+                              "copy"
+                            ],
+                            "additionalProperties": false
+                          }
+                        }
+                      },
+                      "required": [
+                        "revision",
+                        "videoCodec",
+                        "containerStartMs",
+                        "firstPictureMs",
+                        "mediaOffsetMs",
+                        "audioTracks"
+                      ],
+                      "additionalProperties": false,
+                      "description": "Eligible MKV or MP4 file. Only sent when asked for and enabled on the server."
                     },
                     "remuxRevision": {
                       "description": "Eligible MPEG-TS source. Pass this revision on each remux request.",
@@ -4482,6 +4570,16 @@
             "in": "query",
             "name": "revision",
             "required": true
+          },
+          {
+            "schema": {
+              "type": "string",
+              "pattern": "^copy\\.\\d{1,4}\\.(copy|aac)$"
+            },
+            "in": "query",
+            "name": "convert",
+            "required": false,
+            "description": "For a file with `conversion`: copy.<audio stream index>.<copy or aac>. Needs part."
           },
           {
             "schema": {
