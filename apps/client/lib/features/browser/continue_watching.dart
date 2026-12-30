@@ -4,15 +4,6 @@ import '../../format.dart';
 import '../../sync/watch_state.dart';
 import '../player/player_settings.dart';
 
-/// What the start screen offers to go on with: the last unfinished stream and
-/// the last unfinished anime, movie or episode, the most recent first.
-/// [recent] is sorted, newest first.
-List<WatchItem> itemsToContinue(List<WatchItem> recent) {
-  final unfinished = recent.where((i) => i.continuable);
-  return [?unfinished.where((i) => i.isStream).firstOrNull, ?unfinished.where((i) => !i.isStream).firstOrNull]
-    ..sort((a, b) => b.position!.at.compareTo(a.position!.at));
-}
-
 /// What the app opens when it starts, or null for the start screen.
 ///
 /// Only the very last video counts. If that was finished, opening an older one

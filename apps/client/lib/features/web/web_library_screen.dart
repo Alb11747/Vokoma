@@ -1,17 +1,19 @@
 import 'dart:async';
+import 'dart:math';
 
 import 'package:flutter/material.dart';
 import 'package:http/http.dart' as http;
 
 import '../../api/web_api.dart';
 import '../../engine/browser_engine.dart';
-import '../../format.dart';
 import '../../platform/web_page.dart';
 import '../../sync/watch_state.dart';
+import '../../sync/watch_store.dart';
+import 'web_library_rows.dart';
 import 'web_player_screen.dart';
 import 'web_watch.dart';
 
-/// The media roots, then the folders inside one, in the order of the server.
+/// What to continue and the media roots, then the folders inside one, in the order of the server.
 /// The native `BrowserScreen` also has downloads, updates and the benchmark,
 /// which do not exist in a browser.
 class WebLibraryScreen extends StatefulWidget {
@@ -49,10 +51,16 @@ class _WebLibraryScreenState extends State<WebLibraryScreen> {
   void _start() {
     final root = _root;
     // The builder below shows an error. It can come before that listens.
-    _load = (root == null ? widget.api.roots() : _loadFolder(root, _folders.join('/')))..ignore();
+    _load = (root == null ? _loadRoots() : _loadFolder(root, _folders.join('/')))..ignore();
   }
 
   void _reload() => setState(_start);
+
+  Future<List<MediaRoot>> _loadRoots() async {
+    final roots = widget.api.roots()..ignore();
+    await widget.watch.ready;
+    return roots;
+  }
 
   Future<Listing> _loadFolder(MediaRoot root, String path) async {
     final listing = await widget.api.entries(root.id, path: path);
@@ -65,6 +73,14 @@ class _WebLibraryScreenState extends State<WebLibraryScreen> {
   void _openRoot(MediaRoot root) {
     _root = root;
     _folders.clear();
+    _reload();
+  }
+
+  void _openPlace(MediaRoot root, MediaPlace place) {
+    _root = root;
+    _folders
+      ..clear()
+      ..addAll(place.folder.split('/').where((name) => name.isNotEmpty));
     _reload();
   }
 
@@ -153,7 +169,19 @@ class _WebLibraryScreenState extends State<WebLibraryScreen> {
       child: Scaffold(
         appBar: AppBar(
           leading: root == null ? null : IconButton(tooltip: 'Up', icon: const Icon(Icons.arrow_back), onPressed: _up),
-          title: Text(root == null ? 'Vokoma' : [root.name, ..._folders].join(' / '), overflow: TextOverflow.ellipsis),
+          // The rows leave out the series or channel because it is here. Two
+          // lines and no name of the library keep it readable on a phone.
+          toolbarHeight: 68,
+          title: Text(
+            root == null
+                ? 'Vokoma'
+                : _folders.isEmpty
+                ? root.name
+                : _folders.join(' / '),
+            maxLines: 2,
+            overflow: TextOverflow.ellipsis,
+            style: _folders.isEmpty ? null : Theme.of(context).textTheme.titleMedium,
+          ),
           actions: [
             IconButton(tooltip: 'Reload', icon: const Icon(Icons.refresh), onPressed: _reload),
             IconButton(tooltip: 'Sign out', icon: const Icon(Icons.logout), onPressed: _signingOut ? null : _signOut),
@@ -191,57 +219,85 @@ class _WebLibraryScreenState extends State<WebLibraryScreen> {
     );
   }
 
-  Widget _rootList(List<MediaRoot> roots) {
-    if (roots.isEmpty) return const Center(child: Text('The server has no media folders.'));
-    return ListView(
-      children: [
-        for (final r in roots)
-          ListTile(
-            leading: const Icon(Icons.video_library_outlined),
-            title: Text(r.name),
-            subtitle: Text(r.kind),
-            onTap: () => _openRoot(r),
-          ),
-      ],
-    );
-  }
+  Widget _rootList(List<MediaRoot> roots) => _list([
+    ListenableBuilder(
+      listenable: Listenable.merge([widget.watch.changes]),
+      builder: (context, _) {
+        final items = itemsToContinue(widget.watch.recent());
+        if (items.isEmpty) return const SizedBox.shrink();
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            const _Heading('Continue'),
+            ContinueCards(
+              items: items,
+              onOpen: (item) => _openFile(item.file!, item.place!),
+              onOpenFolder: (item) {
+                final place = item.place;
+                final root = roots.where((r) => r.id == place?.rootId).firstOrNull;
+                return place == null || root == null ? null : () => _openPlace(root, place);
+              },
+            ),
+            const SizedBox(height: 8),
+          ],
+        );
+      },
+    ),
+    const _Heading('Library'),
+    if (roots.isEmpty) const ListTile(title: Text('The server has no media folders.')),
+    for (final r in roots)
+      ListTile(leading: const Icon(Icons.video_library_outlined), title: Text(r.name), onTap: () => _openRoot(r)),
+  ]);
 
   Widget _entryList(MediaRoot root, Listing listing) {
     if (listing.entries.isEmpty) return const Center(child: Text('This folder is empty.'));
     final place = _placeOf(root, listing);
-    return ListView.builder(
-      itemCount: listing.entries.length,
-      itemBuilder: (context, i) => switch (listing.entries[i]) {
-        FolderEntry(:final name) => ListTile(
-          leading: const Icon(Icons.folder_outlined),
-          title: Text(name),
-          onTap: () => _openFolder(name),
-        ),
-        final FileEntry file => _fileTile(file, place),
+    final files = listing.entries.whereType<FileEntry>().toList();
+    final labels = Map.fromIterables(files, folderLabels(files, isRoot: listing.path.isEmpty));
+    return ListenableBuilder(
+      listenable: Listenable.merge([widget.watch.changes]),
+      builder: (context, _) {
+        final watch = widget.watch.folder(place);
+        return _centred(
+          (padding) => ListView.builder(
+            padding: padding,
+            itemCount: listing.entries.length,
+            itemBuilder: (context, i) => switch (listing.entries[i]) {
+              FolderEntry(:final name) => ListTile(
+                leading: const Icon(Icons.folder_outlined),
+                title: Text(name),
+                onTap: () => _openFolder(name),
+              ),
+              final FileEntry file => FileRow(
+                file: file,
+                label: labels[file]!,
+                watch: watch[file.itemId ?? WatchStore.provisionalId(file.fileId)],
+                onTap: () => _openFile(file, place),
+              ),
+            },
+          ),
+        );
       },
     );
   }
 
-  Widget _fileTile(FileEntry file, MediaPlace place) {
-    final series = file.series;
-    return ListTile(
-      leading: const Icon(Icons.movie_outlined),
-      title: Text(series?.title ?? file.name),
-      subtitle: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          if (series != null) ...[
-            if (series.details case final details?)
-              Text(details, style: TextStyle(color: Theme.of(context).colorScheme.onSurface)),
-            // Versions of one episode differ only here.
-            Text(file.name),
-          ],
-          Text([formatSize(file.sizeBytes), if (file.duration != null) formatDuration(file.duration!)].join(' · ')),
-        ],
-      ),
-      onTap: () => _openFile(file, place),
-    );
-  }
+  Widget _list(List<Widget> children) => _centred((padding) => ListView(padding: padding, children: children));
+
+  /// Lines stay short on a wide screen, and the whole width still scrolls.
+  static Widget _centred(Widget Function(EdgeInsets padding) list) => LayoutBuilder(
+    builder: (context, box) => list(EdgeInsets.symmetric(horizontal: max(0, (box.maxWidth - 960) / 2), vertical: 8)),
+  );
+}
+
+class _Heading extends StatelessWidget {
+  const _Heading(this.text);
+  final String text;
+
+  @override
+  Widget build(BuildContext context) => Padding(
+    padding: const EdgeInsets.fromLTRB(16, 12, 16, 8),
+    child: Semantics(header: true, child: Text(text, style: Theme.of(context).textTheme.titleSmall)),
+  );
 }
 
 class WebErrorView extends StatelessWidget {
