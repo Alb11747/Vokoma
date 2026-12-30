@@ -378,7 +378,13 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
       var uri = widget.localFile;
       var headers = const <String, String>{};
       if (uri == null) {
-        final proxy = await MediaProxy.start(widget.api);
+        final proxy = await MediaProxy.start(
+          widget.api,
+          keepEndsOf: _engine is DirectSeekEngine && _engine.seeksDirectly(widget.file.name)
+              ? (fileId: widget.file.fileId, size: widget.file.sizeBytes)
+              : null,
+          startsLater: position > Duration.zero,
+        );
         if (outdated()) return unawaited(proxy.close());
         _proxy = proxy;
         uri = proxy.uriFor(widget.file.fileId);

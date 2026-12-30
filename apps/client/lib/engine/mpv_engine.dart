@@ -9,12 +9,13 @@ import 'package:media_kit/media_kit.dart';
 import 'package:media_kit_video/media_kit_video.dart';
 import 'package:path_provider/path_provider.dart';
 
+import 'direct_seek.dart';
 import 'mpv_client.dart';
 import 'player_engine.dart';
 
 /// [PlayerEngine] on libmpv through media_kit. The only code in the app that
 /// may touch mpv or media_kit.
-class MpvEngine implements PlayerEngine {
+class MpvEngine implements DirectSeekEngine {
   MpvEngine() {
     _player = Player(
       configuration: const PlayerConfiguration(
@@ -28,7 +29,10 @@ class MpvEngine implements PlayerEngine {
       configuration: VideoControllerConfiguration(hwdec: defaultHwdec(Platform.operatingSystem)),
     );
     _subscriptions.addAll([
-      _player.stream.playing.listen((_) => _emitState()),
+      _player.stream.playing.listen((playing) {
+        _emitState();
+        if (_held == null) _emit(_playingController, playing);
+      }),
       _player.stream.buffering.listen((_) => _emitState()),
       _player.stream.completed.listen((_) => _emitState()),
       _player.stream.height.listen((_) => _videoSizeController.add(videoSize)),
@@ -44,7 +48,11 @@ class MpvEngine implements PlayerEngine {
       _native.mpv,
       _native.ctx,
       onError: (property) => _emit(_errorController, 'The player did not accept a setting ($property).'),
-      onSeeking: (seeking) => _emit(_seekingController, _seeking = seeking),
+      onSeeking: (seeking) {
+        _emit(_rawSeekingController, _seeking = seeking);
+        // A seek in steps is one seek for everybody else.
+        if (seeking || _held == null) _emit(_seekingController, seeking);
+      },
       onFailed: _onFailed,
     );
     // media_kit's own track list lacks the forced mark and is emptied when a
@@ -62,7 +70,7 @@ class MpvEngine implements PlayerEngine {
       // Not from media_kit: only on one handle the order with [_seeking] is
       // known, and it tells whether a seek has arrived.
       ..observe('time-pos', (value) {
-        if (value != null) _emit(_positionController, _position = _duration(value));
+        if (value != null && _held == null) _emit(_positionController, _position = _duration(value));
       });
     for (final property in _seekFacts.keys) {
       client.observe(property, (value) => _seekFacts[property] = value ?? '');
@@ -110,6 +118,10 @@ class MpvEngine implements PlayerEngine {
   final _chaptersController = StreamController<List<Chapter>>.broadcast();
   final _videoSizeController = StreamController<Size?>.broadcast();
   final _seekingController = StreamController<bool>.broadcast();
+
+  /// Every seek of mpv, for [_untilShown].
+  final _rawSeekingController = StreamController<bool>.broadcast();
+  final _playingController = StreamController<bool>.broadcast();
   final _positionController = StreamController<Duration>.broadcast();
   final _failedController = StreamController<Uri>.broadcast();
   final _errorController = StreamController<String>.broadcast();
@@ -143,6 +155,31 @@ class MpvEngine implements PlayerEngine {
   int? _entry;
   final _failedEntries = <int>{};
 
+  /// Whether far seeks in the open file go through [_seekDirectly].
+  bool _direct = false;
+
+  /// Whether to seek directly in a file with this name: only in `.ts` files
+  /// from the network, and only on Windows until it was measured on a phone.
+  @override
+  bool seeksDirectly(String fileName) => (debugDirect ?? Platform.isWindows) && isMpegTs(fileName);
+
+  @visibleForTesting
+  static bool? debugDirect;
+
+  /// Set while a seek takes several steps. mpv is paused then, and nobody is
+  /// told about the places in between. The value is whether playback goes on
+  /// afterwards; [play] and [pause] change only that.
+  bool? _held;
+
+  /// Hides the picture of the beginning until the video is at its start place.
+  final _covered = ValueNotifier(false);
+
+  /// mpv's own values of [_readAheadOptions], once known.
+  Map<String, String>? _readAhead;
+
+  /// Whether mpv may not read ahead now.
+  bool _readingHeld = false;
+
   void _onFailed(int entry) {
     _failedEntries.add(entry);
     if (entry == _entry) _emit(_failedController, _uri);
@@ -163,6 +200,11 @@ class MpvEngine implements PlayerEngine {
     final name = fileName ?? uri.path;
     _isMpegTs = isMpegTs(name);
     _demuxerSeekOffset = hrSeekDemuxerOffsetFor(name);
+    _direct = seeksDirectly(name) && uri.scheme == 'http';
+    final jump = _direct && start > Duration.zero;
+    // Also forgets the steps of a seek in the last file.
+    _held = jump ? play : null;
+    _covered.value = jump;
     if (Platform.isAndroid) {
       await _useSystemFont();
       await (_effect ??= _startEffect());
@@ -176,6 +218,12 @@ class MpvEngine implements PlayerEngine {
       await _set('cache-on-disk', 'no');
       await _set('demuxer-max-bytes', '${64 * 1024 * 1024}');
     }
+    // Without this mpv would already wait for data after the beginning, and a
+    // seek has to wait for that, too. Allowed again in [_seekDirectly].
+    if (_disposed || opening != _openings) return;
+    jump ? await _holdReading(opening) : await _allowReading();
+    // A replacement can finish opening while mpv applies these settings.
+    if (_disposed || opening != _openings) return;
     // The lists of the previous file must not pass for those of this one.
     _emit(_tracksController, _tracks = const []);
     _emit(_chaptersController, _chapters = const []);
@@ -185,12 +233,14 @@ class MpvEngine implements PlayerEngine {
       Media(
         uri.scheme == 'file' ? uri.toFilePath() : uri.toString(),
         httpHeaders: httpHeaders,
-        start: start > Duration.zero ? start : null,
+        start: start > Duration.zero && !jump ? start : null,
       ),
-      play: play,
+      play: play && !jump,
     );
+    if (_disposed || opening != _openings) return;
     _opened = true;
     _emitState();
+    if (jump) _inTurn(() => _openAt(start)).ignore();
     // Another file can have been opened meanwhile, and the entry is then its.
     if (opening != _openings) return;
     final entry = int.tryParse(await _get('playlist/0/id'));
@@ -246,6 +296,138 @@ class MpvEngine implements PlayerEngine {
     return turn;
   }
 
+  static const _readAheadOptions = ['cache-secs', 'demuxer-readahead-secs'];
+
+  /// The two options change together, so that a file opened meanwhile never takes
+  /// a held value for mpv's own.
+  Future<void> _setReading(Map<String, String> values) =>
+      Future.wait([for (final MapEntry(:key, :value) in values.entries) _set(key, value)]);
+
+  Future<void> _holdReading(int opening) async {
+    final own = _readAhead ??= {
+      for (final option in _readAheadOptions)
+        if (await _get(option) case final value when value.isNotEmpty) option: value,
+    };
+    if (opening != _openings) return;
+    _readingHeld = true;
+    await _setReading({for (final option in own.keys) option: '0'});
+  }
+
+  Future<void> _allowReading() async {
+    if (!_readingHeld) return;
+    _readingHeld = false;
+    await _setReading(_readAhead!);
+  }
+
+  /// Goes to [start] in the file that was just opened at its beginning.
+  Future<bool> _openAt(Duration start) async {
+    final replaced = _replaced();
+    // It is known once the file is loaded.
+    final loaded = Stopwatch();
+    while (await _length() == null && loaded.elapsed < const Duration(seconds: 2)) {
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      if (replaced() || _failedEntries.contains(_entry)) return false;
+      if (_tracks.isNotEmpty) loaded.start();
+    }
+    if (replaced()) return false;
+    return _inSteps(() => _seekDirectly(start, SeekMode.exact, replaced), replaced);
+  }
+
+  Future<Duration?> _length() async {
+    final value = double.tryParse(await _get('duration')) ?? 0;
+    return value > 0 ? _duration('$value') : null;
+  }
+
+  /// Runs a seek of several steps as [_held] says. Only for [_inTurn].
+  Future<bool> _inSteps(Future<bool> Function() run, bool Function() replaced) async {
+    if (_held == null) {
+      _held = _player.state.playing;
+      _emitState();
+      if (_player.state.playing) await _player.pause();
+    }
+    try {
+      final shown = replaced() ? false : await run();
+      final at = replaced() ? null : await currentPosition();
+      if (at != null && !replaced()) _position = at;
+      return shown;
+    } finally {
+      // Otherwise [open] has set everything for the new file.
+      if (!replaced()) await _allowReading();
+      if (!replaced()) {
+        _covered.value = false;
+        // The user can change it meanwhile. Another file clears or replaces it.
+        while (!replaced() && _held != _player.state.playing) {
+          await (_held! ? _player.play() : _player.pause());
+        }
+        if (!replaced()) {
+          _held = null;
+          _emit(_seekingController, _seeking);
+          _emit(_positionController, _position);
+          _emitState();
+        }
+      }
+    }
+  }
+
+  /// Seeks with few requests: jumps to where the time should be in the file,
+  /// corrects that if needed, and for an exact seek goes on inside mpv's cache.
+  Future<bool> _seekDirectly(Duration target, SeekMode mode, bool Function() replaced) async {
+    Future<bool> seek(List<String> command) => _untilShown(FrameCommand.seek, () async {
+      // Before the seek, because only that makes a paused mpv read on. By now it
+      // has what it needs for its first picture and has stopped, so it does not
+      // begin to read here.
+      await _allowReading();
+      return !replaced() && await _command(command);
+    }, replaced: replaced);
+    return runDirectSeek(
+      target: target,
+      length: await _length(),
+      exact: mode == SeekMode.exact,
+      // In a file whose time stamps can jump, as in every `.ts`, mpv takes
+      // percent as bytes, but only with the keyframe flag.
+      jump: (percent) => seek(['seek', percent.toStringAsFixed(9), 'absolute-percent+keyframes']),
+      position: currentPosition,
+      untilCached: () => _untilCached(target, replaced),
+      seekInCache: () => _seekInCache(target, replaced),
+      ordinary: () => seek(seekCommand(target, relative: false, mode: mode)),
+      replaced: replaced,
+    );
+  }
+
+  /// mpv's cache has an index, so the offset for `.ts` files is not needed. With
+  /// it the seek could leave the cache. False unless it ended at [target], which
+  /// is then [_position].
+  Future<bool> _seekInCache(Duration target, bool Function() replaced) async {
+    await _set('hr-seek-demuxer-offset', '0');
+    if (replaced()) return false;
+    try {
+      final shown = await _untilShown(
+        FrameCommand.seek,
+        () => _command(seekCommand(target, relative: false, mode: SeekMode.exact)),
+        replaced: replaced,
+      );
+      if (!shown || replaced()) return false;
+      final at = await currentPosition();
+      if (replaced() || !isExact(at, target, playing: _player.state.playing)) return false;
+      _position = at;
+      return true;
+    } finally {
+      // mpv reads the option when it carries out the seek, which is over now.
+      if (!replaced()) await _set('hr-seek-demuxer-offset', _demuxerSeekOffset);
+    }
+  }
+
+  /// False if the data does not come. An ordinary seek then waits for it.
+  Future<bool> _untilCached(Duration target, bool Function() replaced) async {
+    final clock = Stopwatch()..start();
+    while (clock.elapsed < const Duration(seconds: 10)) {
+      if (isCached(await _get('demuxer-cache-state'), target)) return !replaced();
+      if (replaced()) return false;
+      await Future<void>.delayed(const Duration(milliseconds: 30));
+    }
+    return false;
+  }
+
   /// Tells from now on whether another file was opened or the engine closed.
   bool Function() _replaced() {
     final opening = _openings;
@@ -255,26 +437,56 @@ class MpvEngine implements PlayerEngine {
   @override
   Future<void> play() async {
     await _restartFromEnd();
-    await _player.play();
+    if (!_keepFor(true)) await _player.play();
   }
 
   @override
-  Future<void> pause() => _player.pause();
+  Future<void> pause() async {
+    if (!_keepFor(false)) await _player.pause();
+  }
+
+  /// While a seek takes several steps, notes what to do after it. False
+  /// otherwise.
+  bool _keepFor(bool playing) {
+    if (_held == null) return false;
+    if (_held != playing) {
+      _held = playing;
+      _emitState();
+      _emit(_playingController, playing);
+    }
+    return true;
+  }
 
   @override
   Future<void> playOrPause() async {
     await _restartFromEnd();
-    await _player.playOrPause();
+    if (!_keepFor(!playing)) await _player.playOrPause();
   }
 
   @override
   Future<void> seekAndSettle(Duration position, {SeekMode mode = SeekMode.responsive}) async {
     await _inTurn(() async {
+      final how = _resolve(mode);
+      // Not after the end: see [_seekFromEnd].
+      if (_direct && !_offsetOverridden && !_player.state.completed) {
+        final replaced = _replaced();
+        final cached = isCached(await _get('demuxer-cache-state'), position);
+        if (replaced()) return false;
+        if (!cached) return _inSteps(() => _seekDirectly(position, how, replaced), replaced);
+        if (how == SeekMode.exact) {
+          final done = await _seekInCache(position, replaced);
+          if (replaced()) return false;
+          if (done) {
+            _emit(_positionController, _position);
+            return true;
+          }
+        }
+      }
       final shown = await _untilShown(
         FrameCommand.seek,
         () => _player.state.completed
             ? _seekFromEnd(position).then((_) => true)
-            : _command(seekCommand(position, relative: false, mode: _resolve(mode))),
+            : _command(seekCommand(position, relative: false, mode: how)),
       );
       // mpv may have told only the target so far.
       if (shown) _emit(_positionController, _position = await currentPosition());
@@ -345,18 +557,19 @@ class MpvEngine implements PlayerEngine {
   );
 
   /// Only for [_inTurn].
-  Future<bool> _untilShown(FrameCommand kind, Future<bool> Function() send) => runUntilFrameShown(
-    kind: kind,
-    send: send,
-    replaced: _replaced(),
-    askSeeking: () async => await _get('seeking') == 'yes',
-    askAfter: askAfter,
-    positions: positionStream,
-    position: () => _position,
-    seeking: _seekingController.stream,
-    isSeeking: () => _seeking,
-    timeout: stepTimeout,
-  );
+  Future<bool> _untilShown(FrameCommand kind, Future<bool> Function() send, {bool Function()? replaced}) =>
+      runUntilFrameShown(
+        kind: kind,
+        send: send,
+        replaced: replaced ?? _replaced(),
+        askSeeking: () async => await _get('seeking') == 'yes',
+        askAfter: askAfter,
+        positions: positionStream,
+        position: () => _position,
+        seeking: _rawSeekingController.stream,
+        isSeeking: () => _seeking,
+        timeout: stepTimeout,
+      );
 
   @override
   Future<Duration> currentPosition() async {
@@ -466,7 +679,7 @@ class MpvEngine implements PlayerEngine {
   @override
   EngineState get state => _state;
   @override
-  bool get playing => _player.state.playing;
+  bool get playing => _held ?? _player.state.playing;
   @override
   double get speed => _player.state.rate;
   @override
@@ -489,7 +702,7 @@ class MpvEngine implements PlayerEngine {
   @override
   Stream<EngineState> get stateStream => _stateController.stream;
   @override
-  Stream<bool> get playingStream => _player.stream.playing;
+  Stream<bool> get playingStream => _playingController.stream;
   @override
   Stream<bool> get seekingStream => _seekingController.stream;
   @override
@@ -512,7 +725,17 @@ class MpvEngine implements PlayerEngine {
       // Video also keeps the screen on while playing, and pauses when Android
       // stops the activity (left without picture-in-picture, screen off, or
       // picture-in-picture closed). Both are its defaults.
-      Video(controller: _video, controls: NoVideoControls, fill: Colors.black, fit: fit);
+      ValueListenableBuilder(
+        valueListenable: _covered,
+        builder: (context, covered, video) => Stack(
+          fit: StackFit.passthrough,
+          children: [
+            video!,
+            if (covered) const Positioned.fill(child: ColoredBox(color: Colors.black)),
+          ],
+        ),
+        child: Video(controller: _video, controls: NoVideoControls, fill: Colors.black, fit: fit),
+      );
 
   @override
   Future<void> dispose() async {
@@ -531,6 +754,8 @@ class MpvEngine implements PlayerEngine {
     await _chaptersController.close();
     await _videoSizeController.close();
     await _seekingController.close();
+    await _rawSeekingController.close();
+    await _playingController.close();
     await _errorController.close();
     await _positionController.close();
     await _failedController.close();
@@ -543,7 +768,12 @@ class MpvEngine implements PlayerEngine {
 
   void _emitState() {
     final s = _player.state;
-    final next = engineStateOf(opened: _opened, playing: s.playing, buffering: s.buffering, completed: s.completed);
+    final next = engineStateOf(
+      opened: _opened,
+      playing: playing,
+      buffering: s.buffering || _held != null,
+      completed: s.completed,
+    );
     if (next == _state) return;
     _state = next;
     _emit(_stateController, next);
@@ -746,8 +976,8 @@ Future<bool> runUntilFrameShown({
 }) async {
   if (isSeeking()) {
     await Future.any([seeking.firstWhere((s) => !s, orElse: () => false), Future<void>.delayed(timeout)]);
-    if (replaced()) return false;
   }
+  if (replaced()) return false;
   final from = position();
   final done = Completer<bool>();
   var sawSeek = false;
