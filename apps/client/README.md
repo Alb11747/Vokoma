@@ -57,11 +57,15 @@ Only a per-device status flag in local storage tells the sign-in page that chang
 
 ### Browser playback
 
-Pass the same-origin `/api/files/{fileId}/content` URI to `open` without headers, user information, query or fragment. The server must authorize range requests with its HttpOnly cookie. The browser sends same-origin cookies even with the media element's anonymous CORS setting. The runner restricts media to the page origin. No loopback proxy is involved.
+Pass the same-origin `/api/files/{fileId}/content` URI to `open` without headers, user information, query or fragment. The server must authorize range requests with its HttpOnly cookie. The browser sends same-origin cookies even with the media element's anonymous CORS setting. The runner allows same-origin media and local blob URLs for MediaSource. No loopback proxy is involved.
 
 `open` settles when the first frame is available, loading fails, the source changes or the engine closes. Initial failure reports the original URI and a message. A later failure reports only a message. `failure` in `engine/browser_engine.dart` tells a format problem from a broken transfer and a timeout. A blocked autoplay request leaves playback available through a Play gesture. For resume, use `play: false` and supply `start`.
 
-Playback depends on the browser's container and codec support. There is no conversion or track picker. Chapters, audio filters and demuxer settings are unavailable. All seek modes use the browser's time seek. A step pauses and seeks by 1/30 second in either direction, so it can repeat or skip a frame.
+Pass the original `fileName` too. For .ts, .mts and .m2ts recordings WebEngine reads metadata and uses the [server remux protocol](../../server/README.md#browser-playback-of-transport-streams). Other files stay on direct playback. The browser needs MediaSource with the advertised H.264 and AAC codecs. Unsupported recordings offer the native app. A changed revision stops playback. Retry probes the new revision and starts from the last confirmed position.
+
+The player keeps both tracks on their source timeline and presents time relative to the first picture. It pauses fetch around 25 seconds ahead and trims back to about 15 seconds behind when more than 30 seconds accumulate. Actual byte use depends on bitrate, browser queues and keyframe spacing. Unbuffered seeks replace the stream. Only confirmed landings update history. Picture gaps signaled by the server are excluded from watch ranges, including when the browser reports continuous buffering. Gaps outside the responses fetched so far are unknown.
+
+There is no transcoding or track picker. Chapters, audio filters and demuxer settings are unavailable. All seek modes use the browser's time seek. A step pauses and seeks by 1/30 second in either direction, so it can repeat or skip a frame.
 
 The Chrome suite runs explicitly because it imports browser bindings. Generate its two fixtures from `apps/client` in a clean checkout with FFmpeg and libvpx. Flutter's test server serves them from `test/`.
 
@@ -69,6 +73,22 @@ The Chrome suite runs explicitly because it imports browser bindings. Generate i
 ffmpeg -nostdin -f lavfi -i testsrc2=size=160x90:rate=30 -t 2 -c:v libvpx -g 10 test/engine_fixture.webm
 printf 'invalid video' > test/engine_invalid.webm
 flutter test --platform chrome test/web_engine_chrome.dart
+```
+
+The offline remux gate uses the synthetic 102-second recording from the server test. From the repository root, generate all four clips before the test replaces the file or moves it to overflow storage. Choose a new output directory outside Git. Only the five playback headers are saved. The harness rejects mixed revisions and extra headers.
+
+```sh
+export WIRE="$(mktemp -d)/wire"
+(cd server && VOKOMA_REMUX_FIXTURES="$WIRE" pnpm exec tsx --test test/remux.test.ts)
+```
+
+Build the standalone test target in a disposable checkout. Run the browser phase separately with Playwright, a codec-capable Chrome and the generated WebM and pinned SQLite WASM in the test directory. The harness intercepts all requests. It exercises the real engine, controller, recorder and SQL store with an offline sync client.
+
+```sh
+cd apps/client
+flutter build web --no-web-resources-cdn --target test/remux_chrome.dart
+cd test
+CHROME=/path/to/chrome node remux.cjs
 ```
 
 ## Layout
