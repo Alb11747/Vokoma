@@ -22,6 +22,7 @@ import argon2 from "argon2";
 import { SignJWT } from "jose";
 import { openDatabase } from "../src/db.js";
 import { buildApp } from "../src/app.js";
+import { saveBenchmarkUpload } from "../src/diagnostics.js";
 import { mediaType } from "../src/library/items.js";
 import { configSchema, loadConfig, type Config } from "../src/config.js";
 let scratch: string,
@@ -311,6 +312,24 @@ test("benchmark uploads need auth, are size-limited, saved with safe names and p
   }
   // The newest 20 remain; the 2 MB upload was the oldest and is gone.
   assert.deepEqual((await readdir(diagnostics)).sort(), names.slice(1).sort());
+});
+test("benchmark uploads in the same millisecond are pruned in their order", async (t) => {
+  const directory = path.join(scratch, "same-time");
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  const names = [];
+  // Enough of them that chance cannot keep the right ones.
+  for (let i = 0; i < 40; i++)
+    names.push(
+      await saveBenchmarkUpload(directory, {
+        device: "d",
+        appVersion: "1",
+        content: "{}",
+      }),
+    );
+  assert.deepEqual(
+    (await readdir(path.join(directory, "diagnostics"))).sort(),
+    names.slice(-20),
+  );
 });
 test("refresh rotates, the previous token works until the new one is used, and logout revokes only this device", async () => {
   const first = (await login()).json(),
