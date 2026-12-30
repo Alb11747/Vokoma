@@ -202,7 +202,7 @@ export class Files {
     }
     const { kind } = this.config.roots.find((r) => r.id === rootId)!;
     const entries: Entry[] = [];
-    const files: Recording[] = [];
+    const files: Omit<Recording, "digest">[] = [];
     // Files that could not be checked: neither listed nor known to be gone.
     const unknown = new Set<string>();
     let nonempty: boolean;
@@ -454,8 +454,18 @@ export class Files {
     )
       return;
     const current = await this.source(id);
-    if (current.remote && current.metadata)
-      return { row, remote: true as const, metadata: current.metadata };
+    if (current.remote && current.metadata) {
+      // Keep the offline metadata fast path, but never advertise a clock
+      // copied from a different descriptor or an older inventory digest.
+      if (JSON.parse(row.probe).clockIdentity !== current.identity)
+        delete current.metadata.tsClock;
+      return {
+        row,
+        remote: true as const,
+        metadata: current.metadata,
+        identity: current.identity,
+      };
+    }
   }
   // Cached derivatives remain useful even while the mount is offline.
   async source(id: string) {
@@ -468,6 +478,7 @@ export class Files {
           : null;
       return {
         remote: true as const,
+        identity: entry.digest,
         metadata: cached,
         name: path.basename(row.path),
         source: `${entry.size}:${entry.mtime}`,
@@ -503,11 +514,21 @@ export class Files {
         throw unavailable();
       });
       if (current.size !== BigInt(entry.size)) throw unavailable();
-      return { size: current.size, mtimeNs: BigInt(entry.mtime) };
+      return {
+        size: current.size,
+        mtimeNs: BigInt(entry.mtime),
+        digest: entry.digest,
+      };
     };
     try {
       await stat();
-      return { row, handle, remote: true as const, stat };
+      return {
+        row,
+        handle,
+        remote: true as const,
+        stat,
+        sourceMtime: entry.mtime,
+      };
     } catch (error) {
       await handle.close();
       throw error;

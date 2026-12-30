@@ -16,8 +16,7 @@ cp config.example.json config.json
 VOKOMA_CONFIG=config.json pnpm dev
 ```
 
-Do not commit passwords, configuration, key files, or database files. Send passwords
-in the login JSON body over HTTPS; access tokens go in Authorization headers. The
+Do not commit passwords, configuration, key files, or database files. Native apps send passwords in the login JSON body over HTTPS; access tokens go in Authorization headers. The
 API never accepts credentials in query parameters. Put the service behind TLS for
 remote access. Set `trustProxy` (passed to Fastify) to the reverse proxy's address
 so clients are told apart by `X-Forwarded-For`; otherwise every client behind the
@@ -35,6 +34,33 @@ signed in until it logs out or is revoked. They rotate on use and are stored onl
 SHA-256 hashes. Until the new token is used, the previous one still works and returns
 the same new token, so a client that lost the response stays logged in. Logout
 immediately revokes both token types for that device. Already running byte transfers finish normally.
+
+### Browser access
+
+Browser access is off by default. It needs the packaged web image, a separate DNS hostname from the native API, and a trusted HTTPS reverse proxy. Configure `browserOrigin` as the exact canonical public HTTPS origin without a trailing slash, `nativeHost` as the native DNS hostname without a port, `browserIngressFile` as the absolute path of a private read-only file, and `browserEnabled` as true. IP literals and port-only separation are unsupported. Keep `browserOrigin` reserved when disabling the feature.
+
+Generate 32 random bytes for this site only, encoded as unpadded base64url. Provision the same value by private file to the browser proxy and server. Never include it in arguments, environment values, generated config literals, logs, diagnostics or a response. Both vhosts must discard any inbound `X-Vokoma-Web-Ingress` header. Only the browser proxy sets it from the file on every upstream request, including assets and media. Reject unexpected SNI and authorities, overwrite Host with the configured browser authority including any non-default port, isolate the upstream, and replace untrusted forwarding headers. Keep the native vhost separate. Host alone cannot enable browser access.
+
+Preserve Origin, Fetch Metadata, Cookie, Set-Cookie, X-Vokoma-Device, Range, If-Range, Content-Range, ETag, media revision headers and status codes. Forward X-Vokoma-Enrollment only to registration options. Disable caching, credential and body logging, cross-origin access and framing. Do not rewrite API failures to HTML. Browser requests must omit Authorization and use the exact configured Origin on writes. GET and HEAD may omit Origin. Only the following routes are available on the browser origin.
+
+- GET and HEAD for packaged assets, `/api/server`, `/api/auth/session`, `/api/roots`, `/api/roots/:rootId/entries`, `/api/files/:fileId` and `/api/files/:fileId/content`. Only assets and liveness are public.
+- Authenticated GET only for `/api/files/:fileId/remux`. Preserve the seek and revision query parameters.
+- POST for `/api/auth/passkeys/register/options`, `/api/auth/passkeys/register/verify`, `/api/auth/passkeys/login/options` and `/api/auth/passkeys/login/verify`. Registration requires a private invitation and confirmation with the exact newly created key. Both registration and sign-in require user verification. Challenges last two minutes. Pending confirmation lasts up to ten minutes within the original invitation deadline.
+- Authenticated POST for `/api/sync` and `/api/auth/logout`. Password login, refresh, copies and other native operations remain native-only.
+
+### Private enrollment and recovery
+
+Only the designated account operator issues real invitations. Run `passkey-issue <absolute-new-private-file>` through the server CLI on a private writable mount outside media roots, web assets and logs. It writes a new owner-only file and never prints the code. Deliver the plain `/login.html` address and the separate one-use code directly to the user in a private channel, never through intermediaries, URLs or a ticket. Remove the private output after delivery. Codes last up to 24 hours. Registration options consume the code. Canceled registration requires a replacement. Retry a dismissed confirmation with the same new passkey. Existing sessions and keys remain intact until verification succeeds.
+
+Issuing again or running `passkey-cancel` invalidates prior invitations and pending confirmation. `passkeys` lists local references. `passkey-revoke <reference>` revokes that key and its browser devices. `passkey-reset --confirm` revokes all browser keys and devices and cancels setup for lost-key recovery. Issue a fresh code afterward. Native logins and confirmed watch history are preserved. Use `revoke <device id>` to end only one device session.
+
+Before rollback, deny the browser vhost at the proxy and verify that even originless JSON cannot reach password login there. Then turn off `browserEnabled` while retaining the reserved hostname. Keep a schema-compatible server running. Version 9 preserves native devices and retires legacy browser sessions. An older binary rejects this database. Never restore an old backup over new history for a routine web rollback.
+
+### Browser session lifetime
+
+At startup, keep the `deviceId` from `GET /api/auth/session` with the tab's outbox. Send it as `X-Vokoma-Device` on cookie-authenticated `POST /api/sync` and `POST /api/auth/logout` only. A missing or mismatched ID returns 401 without applying changes or clearing the cookie. Another tab may have signed in again. Stop using the old outbox in that case. Never retry it under the new ID. Native bearer requests do not require this header.
+
+`GET /api/auth/session` returns only the browser's `deviceId`. Authenticated responses, including byte ranges, renew the same cookie and its server expiry for 365 days. Renewals within one second are combined. A delayed response checks that the device is still active before renewing. `POST /api/auth/logout` revokes the device and expires its cookie. Browser devices use the same CLI as native devices. Disabling browser access suspends acceptance of existing cookies. Revoke devices to invalidate them permanently before re-enabling it.
 
 `pnpm build` produces `dist/`; `node dist/main.js api` runs the server (with `tsx
 src/main.ts` the same commands work from source). `devices` lists registered devices
@@ -106,8 +132,15 @@ writable data directory first. `docker compose -f deploy/compose.example.yaml up
 --build` starts it. Media mounts are read
 only and only the API port is published, on loopback for a reverse proxy.
 
-No scanning jobs, series/broadcast model, recorder behavior, web
-player or nginx deployment are included.
+The standalone build includes no scanning jobs, persistent series or broadcast model, recorder behavior, web player or nginx deployment.
+
+## Combined recordings
+
+Authenticated `GET /api/items/{itemId}/broadcast` returns the same read-only view for any member of a verified split recording. A 404 means to play the requested item on its own. The response contains `durationMs`, `watched`, an opaque `revision` and ordered `parts`. Each part has its existing `itemId`, offered `fileId`, positive `durationMs` and cumulative `offsetMs`. Gaps between recordings add no playback time. Rebuild the timeline when the revision changes. It covers ordered membership, offered files and durations, independently of watch state. Sync still uses part IDs and part-relative times.
+
+The index has no broadcast ID yet. A chat clock does not establish identity. The server orders indexed recordings by strict downloader UTC timestamp for each login, compares exact nonblank titles and requires a gap from the previous verified end of at least zero and less than ten minutes. Overlaps and unknown intervening parts prevent grouping. The archive takes precedence over the original as in sync. Only already indexed files can participate. Opening a folder refreshes that index.
+
+The request never probes or reads media bytes. It checks cached probes against the selected local files’ size and nanosecond modification time, or the verified inventory on local absence. The Drive mount can be offline. The modification time and expected recording end must both be at least five minutes old. Missing or stale evidence leaves the recordings separate without retiring files. Manual marks cover their own part. The server clips played and skimmed ranges to each duration, shifts them by the part offset and applies the stream watched rules once to the whole timeline.
 
 ## Sync
 
@@ -199,6 +232,18 @@ Settings, both optional, under `previews` in the configuration:
 
 Images are in `previews/` in the data directory. They are made again when they are missing, so leave them out of backups.
 
+## Web image
+
+Published images include the Flutter web build. Follow Browser access above to enable the separate browser origin. The standalone build remains the default and has no web files. To reproduce the packaged image on Linux from the repository root with the Flutter version pinned in the client pubspec, run the following commands.
+
+```sh
+bash tools/release/build-web.sh
+docker build --target web -f server/Dockerfile -t vokoma:web .
+bash tools/release/smoke-web.sh vokoma:web
+```
+
+The smoke test uses Chrome, Node, npm, OpenSSL, curl and FFmpeg with libvpx. It creates an isolated account and temporary media, proxies HTTPS on loopback and checks the packaged player before CI saves the release image.
+
 ## Published images and manual updates
 
 The release workflow publishes `ghcr.io/alb11747/vokoma-server:nightly`, immutable
@@ -251,3 +296,13 @@ Set `chat.rustlogUrl` to the base HTTP(S) URL of the JustLog-compatible server, 
 Optional `chat.twitchCredentialsFile` points to a private JSON file with string fields `clientId` and `clientSecret`. Keep it outside the library and readable only by the server account. Without it the server can still display Twitch emotes tagged in the log and fetch public third-party sets. Twitch badge images and Helix emote lists need credentials. A first lookup waits up to two seconds. Sets refresh in the background on demand after six hours. A failed refresh keeps the last good set and retries after five minutes.
 
 `chat.maxTotalGB` (default 2) caps compressed chat and `chat.maxImagesMB` (default 250) caps images, both in decimal units. Each evicts the least recently used files first. The server waits until both the last modification and the recording end are at least five minutes old. The first request queues preparation. Poll the status while preparing. A failed range fails the whole download and the queue retries after five minutes, doubling the delay up to a day. Empty results are checked again on demand after a week. A 404 from Rustlog means an empty range. The messages endpoint takes a half-open interval of up to five minutes in playback milliseconds.
+
+### Browser playback of transport streams
+
+An optional `remuxRevision` on file metadata selects the first H.264 8-bit 4:2:0 video and first AAC-LC audio in MPEG-TS. Keep compatible files on direct playback. Fetch `GET /api/files/{fileId}/remux?startMs=0&revision=…` with the same authorization as content. Use the requested part-local position for resume and unbuffered seeks. On 409 discard old buffers and reload metadata. A 422 means the server cannot provide this format or establish a safe seek point. An interrupted response is a playback failure unless the client cancelled it.
+
+Allow the local MediaSource blob URL in the browser media policy. Append the fragmented MP4 in MSE segments mode with the original timestamps. Check `X-Vokoma-Codecs` as the codecs parameter of `video/mp4`. Add `X-Vokoma-Origin-Ms` (the original first picture PTS) to part positions for seeking, subtract it for reporting. `X-Vokoma-First-Ms` is the actual first video position in this response relative to that origin. Clamp the seek to that first position if it lands up to 40 ms late. The earliest buffered time can be earlier because of audio. `X-Vokoma-Duration-Ms` is measured from the original first picture. Check `X-Vokoma-Revision` before appending. Cancel the previous fetch on replacement or disposal and bound buffering ahead of the playhead.
+
+Read top-level MP4 boxes by their big-endian size across fetch chunks. Before an affected fragment the server inserts a `free` box with payload `VOK1` followed by a UTF-8 JSON array of half-open `{startMs,endMs}` gaps in part time. Skip the box when appending. These picture discontinuities of at least one second can appear buffered. Stop watch credit at the gap start, seek to its end and begin a fresh interval there, including when resuming inside a gap. Only gaps encountered in this response are known. No full-file index or background job is needed.
+
+The source revision binds local reads to descriptor identity, size and timestamps, and overflow reads to the verifier’s digest. Reload metadata after a move. Remote startup uses a 64 MiB read watchdog per attempt, sampled every 20 ms until the first fragment. Sampling allows overshoot and measures process reads, not mount-level read-ahead. An initial six-second lead can expand once to 30 seconds when the first keyframe is late.

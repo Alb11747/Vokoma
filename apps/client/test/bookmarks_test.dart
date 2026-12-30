@@ -12,7 +12,7 @@ import 'package:vokoma/features/player/touch/seek_bar.dart';
 import 'package:vokoma/platform/player_host.dart';
 import 'package:vokoma/sync/sync_client.dart';
 import 'package:vokoma/sync/watch_state.dart';
-import 'package:vokoma/sync/watch_store.dart';
+import 'package:vokoma/sync/native_watch_store.dart';
 
 import 'fake_engine.dart';
 
@@ -44,7 +44,7 @@ void main() {
   setUp(() {
     SharedPreferences.setMockInitialValues({});
     PlayerSettings.reset();
-    store = WatchStore.inMemory();
+    store = NativeWatchStore.inMemory();
     sync = _Sync(store);
     engine = FakeEngine()..duration = const Duration(minutes: 20);
     final create = PlayerScreen.createEngine;

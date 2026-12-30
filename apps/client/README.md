@@ -1,6 +1,6 @@
 # Vokoma client
 
-The Flutter app for Windows and Android (web, iOS and macOS later). M0 scope:
+The Flutter app for Windows, Android and web (iOS and macOS later). M0 scope:
 log in, browse the server's media folders, play a file with the M0 hotkeys. See
 [docs/milestones/M0.md](../../docs/milestones/M0.md).
 
@@ -21,22 +21,84 @@ flutter analyze
 flutter test
 flutter build apk --release     # Local/PR builds are debug-signed; never distribute
 flutter build windows --release # Windows (needs Windows and Visual Studio)
+bash ../../tools/release/build-web.sh  # Linux, with curl and sha256sum
+flutter test --platform chrome test/web_watch_chrome.dart
+flutter test --platform chrome test/player_controller_test.dart test/watch_state_test.dart test/watch_tracker_test.dart test/web_app_test.dart
 ```
 
 `test/mpv_core_test.dart` runs `MpvEngine` with a real libmpv (`apt install libmpv2`, or its path in `LIBMPV_LIBRARY_PATH`). It is skipped on Windows, and on a Linux machine without libmpv. CI always runs it.
 
 CI (`.github/workflows/client.yml`) runs the same checks on pull requests and
-builds both platforms as workflow artifacts. The APK is signed with the Android
+uploads only the two native builds as workflow artifacts. The APK is signed with the Android
 debug key; do not distribute it. Release builds use the existing CI keystore secrets.
+
+## Web build
+
+`lib/main.dart` selects `main_native.dart` on Windows and Android and `main_web.dart` in a browser. The web workflow checks the release build, storage and playback in Chrome. The build script uses local Flutter resources and verifies SQLite WASM against a pinned SHA-256 before staging it in both the build and test directories. Update that pin with the locked sqlite3 version.
+
+- Import `engine/web_engine.dart` only in browser code. Pass `WebEngine()` to `PlayerController` and mount one bounded `engine.buildView()` per engine. Use `BoxFit.cover` for crop. Subscribe to `errorStream` and `failedStream` before opening a file. Dispose the engine on exit.
+- `api/web_api.dart` binds sync and logout to the first device ID returned by the session endpoint. Both requests include `X-Vokoma-Device`. The server must reject a different device with HTTP 401. The HttpOnly cookie remains the only credential. A 401 ends the tab's sync and returns to sign-in once.
+
+### Browser watch history
+
+Serve the sqlite3.dart **3.9.4** release's `sqlite3.wasm` at `/sqlite3.wasm` with type `application/wasm`. Use the matching pinned build for the client and Chrome fixtures. With the file staged at `test/sqlite3.wasm`, run `flutter test --platform chrome test/web_watch_chrome.dart`. The fixture uses generated device IDs and an HTTP test client.
+
+`SyncedWebWatch` reuses the native SQL, outbox, paged sync and watch recorder. Native setup keeps the connection cache and WAL. In a secure browser context an exclusive Web Lock protects one IndexedDB snapshot per origin and device through the final flush. Another tab or unavailable storage leaves playback available with a warning and Retry history. Storage startup waits up to five seconds. Opening a video waits up to two seconds for initial sync, then uses the local item position.
+
+SQLite works on a separate memory copy. Each serialized flush compares it with the IndexedDB copy and stages only changed blocks. This costs an extra copy in memory and a scan per flush. It prevents edits during a failed transaction from reaching the package's automatic queue drain. A failed flush stops recording and sync. Retry history opens the last committed database again. Hiding the page requests another save and flush. Sudden tab closure, storage eviction or quota exhaustion can lose changes. Sign-out waits up to three seconds for history before requesting logout. Unsent edits remain in that device's database after expiration. A new device ID gets its own database and cannot replay those edits. The browser does not download media for offline use.
+
+### Signing in
+
+`web/login.html` uses the packaged local SimpleWebAuthn helper. Open the plain sign-in page, choose Set up a passkey and enter the separate one-use code. Confirm the new passkey before returning to the player. For later visits, choose Sign in with a passkey. The browser sends its HttpOnly session cookie automatically. No password or session token passes through Flutter. See the [server guide](../../server/README.md#browser-access) for proxy and enrollment requirements. The browser database stays bound to its original device. Confirmed history comes back from sync after a new login. Pending changes from another device are never replayed.
+
+Before signing in or confirming a new key, choose whether to continue or return to the player to sync the active session first. If another tab owns history, sync there. To resume confirmation, reopen setup and choose Continue confirmation. An expired session can no longer upload edits. Sign-out tries to save and sync first and offers to stay signed in if that fails or edits remain, including edits awaiting file identification.
+
+Only a per-device status flag in local storage tells the sign-in page that changes are pending or storage was unreliable. The page never opens a history database. Missing flags, older versions and inaccessible storage cannot establish that earlier sessions synced, so the page still warns and asks before continuing.
+
+### Browser playback
+
+Pass the same-origin `/api/files/{fileId}/content` URI to `open` without headers, user information, query or fragment. The server must authorize range requests with its HttpOnly cookie. The browser sends same-origin cookies even with the media element's anonymous CORS setting. The runner allows same-origin media and local blob URLs for MediaSource. No loopback proxy is involved.
+
+`open` settles when the first frame is available, loading fails, the source changes or the engine closes. Initial failure reports the original URI and a message. A later failure reports only a message. `failure` in `engine/browser_engine.dart` tells a format problem from a broken transfer and a timeout. A blocked autoplay request leaves playback available through a Play gesture. For resume, use `play: false` and supply `start`.
+
+Pass the original `fileName` too. For .ts, .mts and .m2ts recordings WebEngine checks the container first. An MP4 under a .ts name plays directly. Actual transport streams use the [server remux protocol](../../server/README.md#browser-playback-of-transport-streams). Other files stay on direct playback. The browser needs MediaSource with the advertised H.264 and AAC codecs. Unsupported recordings offer the native app. A changed revision stops playback. Retry probes the new revision and starts from the last confirmed position.
+
+The player keeps both tracks on their source timeline and presents time relative to the first picture. It pauses fetch around 25 seconds ahead and trims back to about 15 seconds behind when more than 30 seconds accumulate. Actual byte use depends on bitrate, browser queues and keyframe spacing. Unbuffered seeks replace the stream. Only confirmed landings update history. Picture gaps signaled by the server are excluded from watch ranges, including when the browser reports continuous buffering. Gaps outside the responses fetched so far are unknown.
+
+There is no transcoding or track picker. Chapters, audio filters and demuxer settings are unavailable. All seek modes use the browser's time seek. A step pauses and seeks by 1/30 second in either direction, so it can repeat or skip a frame.
+
+The Chrome suite runs explicitly because it imports browser bindings. Generate its two fixtures from `apps/client` in a clean checkout with FFmpeg and libvpx. Flutter's test server serves them from `test/`.
+
+```sh
+ffmpeg -nostdin -f lavfi -i testsrc2=size=160x90:rate=30 -t 2 -c:v libvpx -g 10 test/engine_fixture.webm
+printf 'invalid video' > test/engine_invalid.webm
+flutter test --platform chrome test/web_engine_chrome.dart
+```
+
+The offline remux gate uses the synthetic 102-second recording from the server test. Run the server test from the repository root. It exports four clips from one revision before moving the file, then generates a direct-play MP4 with the original .ts name. Choose a new output directory outside Git. Only the five playback headers are saved. The harness rejects mixed revisions and extra headers.
+
+```sh
+export WIRE="$(mktemp -d)/wire"
+(cd server && VOKOMA_REMUX_FIXTURES="$WIRE" pnpm exec tsx --test test/remux.test.ts)
+```
+
+Build the standalone test target in a disposable checkout. Run the browser phase separately with Playwright, a codec-capable Chrome and the generated WebM and pinned SQLite WASM in the test directory. The harness intercepts all requests. It exercises the real engine, controller, recorder and SQL store with an offline sync client.
+
+```sh
+cd apps/client
+flutter build web --no-web-resources-cdn --no-wasm-dry-run --target test/remux_chrome.dart
+cd test
+CHROME=/path/to/chrome node remux.cjs
+```
 
 ## Layout
 
 ```
 lib/api/          Server API client, token storage, and the loopback media proxy
-lib/engine/       PlayerEngine and MpvEngine — the only code that touches mpv/media_kit
+lib/engine/       PlayerEngine, MpvEngine (the only code that touches mpv/media_kit) and WebEngine
 lib/sync/         Watch state: the local database, merging, and the exchange with the server
-lib/features/     login, browser (with the start screen), bookmarks (of all videos), downloads, benchmark, player (touch interface in player/touch)
-lib/platform/     Calls into the native runners (window modes on Windows, PlayerHost.kt on Android)
+lib/features/     login, browser (with the start screen), bookmarks (of all videos), downloads, benchmark, player (touch interface in player/touch), web (library and player in a browser)
+lib/platform/     Calls into the native runners (window modes on Windows, PlayerHost.kt on Android) and the browser page
 windows/          Runner; libmpv.cmake pins the bundled libmpv
 test/             Unit tests, with a fake server in test/fake_server.dart
 ```

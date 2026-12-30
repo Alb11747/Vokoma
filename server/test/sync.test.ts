@@ -6,6 +6,7 @@ import {
   readdir,
   readlink,
   truncate,
+  utimes,
   readFile,
   rename,
   rm,
@@ -21,11 +22,13 @@ import path from "node:path";
 import argon2 from "argon2";
 import { buildApp } from "../src/app.js";
 import { configSchema, type Config } from "../src/config.js";
-import { migrations, openDatabase } from "../src/db.js";
+import { migrations, openDatabase, transaction } from "../src/db.js";
 import { inventory } from "../src/library/overflow.js";
+import { downloadCandidates } from "../src/library/download-candidates.js";
 import { Files } from "../src/library/files.js";
 import { parseSeries } from "../src/library/series.js";
 import { Items } from "../src/library/items.js";
+import { emptyState } from "../src/sync/merge.js";
 import { Sync } from "../src/sync/sync.js";
 import type { syncItemSchema, syncResponseSchema } from "../src/schemas.js";
 import type { z } from "zod";
@@ -1513,4 +1516,432 @@ test("series retries use canonical subtitles, adjusted time, device and value or
     (await send("b", "ja")).seriesTrackPrefs[0]!.choice.audioLanguage,
     "ja",
   );
+});
+
+// Plain text fixtures with synthetic cached probes. A request that tried to
+// probe the content could never derive a usable duration from these files.
+async function broadcastFixture(t: import("node:test").TestContext) {
+  const d = await login();
+  const db = openDatabase(path.join(config.dataDirectory, "vokoma.sqlite"));
+  t.after(() => db.close());
+  const epoch = Date.UTC(2025, 0, 1);
+  const url = (id: string) => "/api/items/" + id + "/broadcast";
+  const get = (id: string) =>
+    app.inject({ url: url(id), headers: d.headers() });
+  const probe = ({ name, fileId }: Entry, durationMs: number | null) => {
+    db.prepare("UPDATE media_file SET probe=? WHERE id=?").run(
+      JSON.stringify({
+        name,
+        fileId,
+        sizeBytes: 9,
+        durationMs,
+        container: "mpegts",
+        video: null,
+        audioTracks: [],
+        subtitleTracks: [],
+        chapters: [],
+      }),
+      fileId,
+    );
+  };
+  const add = async (
+    start: number,
+    duration: number | null,
+    suffix = "mock_cast - Title",
+    ext = "ts",
+  ) => {
+    const stamp = new Date(epoch + start).toISOString().replaceAll(":", "-");
+    const name = `[${stamp}] ${suffix}.${ext}`;
+    await writeFile(stream(name), "recording");
+    await utimes(stream(name), epoch / 1000, epoch / 1000);
+    const entry = (await d.list("streams", "channel")).find(
+      (e) => e.name === name,
+    )!;
+    probe(entry, duration);
+    return entry;
+  };
+  return { d, db, get, url, probe, add, epoch };
+}
+
+test("broadcast uses canonical archive, strict gap boundaries and stable membership", async (t) => {
+  const { d, get, url, probe, add } = await broadcastFixture(t);
+  const b = await add(2 * minute, minute, "Mock_Cast - Title");
+  const a = await add(0, 2 * minute);
+  assert.equal((await app.inject({ url: url(a.itemId) })).statusCode, 401);
+  assert.equal((await get("unknown")).statusCode, 404);
+  const initial = (await get(a.itemId)).json();
+  assert.deepEqual(initial.parts, [
+    { itemId: a.itemId, fileId: a.fileId, durationMs: 2 * minute, offsetMs: 0 },
+    {
+      itemId: b.itemId,
+      fileId: b.fileId,
+      durationMs: minute,
+      offsetMs: 2 * minute,
+    },
+  ]);
+  assert.equal(initial.durationMs, 3 * minute);
+  assert.deepEqual((await get(b.itemId)).json(), initial);
+  const c = await add(13 * minute, minute);
+  assert.equal((await get(c.itemId)).statusCode, 404);
+  probe(b, minute + 1);
+  const extended = (await get(c.itemId)).json();
+  assert.equal(extended.parts[2].offsetMs, 3 * minute + 1);
+  assert.notEqual(extended.revision, initial.revision);
+  probe(c, minute + 1);
+  const resized = (await get(c.itemId)).json();
+  assert.notEqual(resized.revision, extended.revision);
+  const archive = await add(0, 2 * minute, "mock_cast - Title", "mkv");
+  assert.equal(archive.itemId, a.itemId);
+  const current = (await get(a.itemId)).json();
+  assert.notEqual(current.revision, resized.revision);
+  assert.equal(current.parts.length, 3);
+  assert.equal(current.parts[0].fileId, archive.fileId);
+  probe(archive, null);
+  await d.sync([d.position(a.itemId, 1, 0, 2 * minute)]);
+  assert.equal((await get(a.itemId)).statusCode, 404);
+  probe(archive, 2 * minute);
+  assert.deepEqual((await get(a.itemId)).json(), current);
+});
+
+test("broadcast refuses overlaps, different titles, empty titles and unknown middle parts", async (t) => {
+  const { get, probe, add, db } = await broadcastFixture(t);
+  const a = await add(0, minute);
+  const b = await add(2 * minute, minute);
+  const middle = await add(minute, minute);
+  probe(a, minute + 1);
+  assert.equal((await get(b.itemId)).statusCode, 404);
+  probe(a, minute);
+  for (const duration of [null, 0, -1, 1.5]) {
+    probe(middle, duration);
+    assert.equal((await get(a.itemId)).statusCode, 404);
+  }
+  probe(middle, minute);
+  db.prepare("UPDATE media_file SET missing=1 WHERE id=?").run(middle.fileId);
+  assert.equal((await get(b.itemId)).statusCode, 404);
+  const other = await add(3 * minute, minute, "mock_cast - Different");
+  assert.equal((await get(other.itemId)).statusCode, 404);
+  const blank = await add(0, minute, "empty - ");
+  await add(minute, minute, "empty - ");
+  assert.equal((await get(blank.itemId)).statusCode, 404);
+  await add(minute, minute, "mock_cast - Simultaneous");
+  assert.equal((await get(b.itemId)).statusCode, 404);
+});
+
+test("broadcast checks the cached predecessor used to prove a gap", async (t) => {
+  const { add, get, epoch } = await broadcastFixture(t);
+  const prior = await add(0, minute);
+  const a = await add(15 * minute, minute);
+  const b = await add(16 * minute, minute);
+  const initial = (await get(a.itemId)).json();
+  assert.deepEqual(
+    initial.parts.map((part: Entry) => part.itemId),
+    [a.itemId, b.itemId],
+  );
+  // The first recording grew after indexing. Its old end no longer
+  // establishes a separate broadcast even though both later probes match.
+  await truncate(stream(prior.name), 15 * 9);
+  await utimes(stream(prior.name), epoch / 1000, epoch / 1000);
+  for (const part of [a, b])
+    assert.equal((await get(part.itemId)).statusCode, 404);
+});
+
+for (const order of [
+  ["Different", "Title"],
+  ["Title", "Different"],
+]) {
+  test(`broadcast rejects simultaneous continuations inserted as ${order.join(" then ")}`, async (t) => {
+    const { add, get } = await broadcastFixture(t);
+    const a = await add(0, minute);
+    const b = await add(minute, minute);
+    const parts = [a, b];
+    for (const title of order)
+      parts.push(await add(2 * minute, minute, "mock_cast - " + title));
+    for (const part of parts)
+      assert.equal((await get(part.itemId)).statusCode, 404);
+  });
+}
+
+test("broadcast judges the middle once, clips excess credit and preserves revision across watch changes", async (t) => {
+  const { d, add, get } = await broadcastFixture(t);
+  const a = await add(0, 60 * minute);
+  const b = await add(60 * minute, 60 * minute);
+  await d.sync([
+    d.range(a.itemId, 0, 90 * minute),
+    d.range(b.itemId, 10 * minute, 60 * minute),
+  ]);
+  const before = (await get(a.itemId)).json();
+  assert.equal(before.watched, false);
+  await d.sync([d.mark("markWatched", b.itemId)]);
+  const after = (await get(b.itemId)).json();
+  assert.equal(after.watched, true);
+  assert.equal(before.revision, after.revision);
+});
+
+test("broadcast verifies local and offline overflow metadata without retiring files", async (t) => {
+  const inventoryFile = path.join(scratch, "inventory");
+  config.roots[0]!.overflow = {
+    inventoryFile,
+    mountPath: path.join(scratch, "offline"),
+  };
+  const publish = (recordings: object[]) =>
+    writeFile(inventoryFile, JSON.stringify({ version: 1, recordings }));
+  await publish([]);
+  await restart();
+  const { add, get, db, epoch } = await broadcastFixture(t);
+  const a = await add(0, minute);
+  const b = await add(minute, minute);
+  const initial = (await get(a.itemId)).json();
+  assert.equal(initial.parts.length, 2);
+  const local = stream(b.name);
+  const row = {
+    original_path: local,
+    drive_path: "stored/" + b.name,
+    relative_path: "channel/" + b.name,
+    size_bytes: 9,
+    mtime_ns: String(BigInt(epoch) * 1000000n),
+    sha256: "a".repeat(64),
+  };
+  await publish([row]);
+  await utimes(local, epoch / 1000 + 1, epoch / 1000 + 1);
+  assert.equal((await get(a.itemId)).statusCode, 404);
+  await rename(local, path.join(scratch, "away"));
+  assert.deepEqual((await get(a.itemId)).json(), initial);
+  await publish([{ ...row, size_bytes: 10 }]);
+  assert.equal((await get(a.itemId)).statusCode, 404);
+  await rename(inventoryFile, inventoryFile + ".old");
+  assert.equal((await get(a.itemId)).statusCode, 404);
+  assert.equal(
+    db.prepare("SELECT missing FROM media_file WHERE id=?").get(b.fileId)!
+      .missing,
+    0,
+  );
+});
+
+// Seed only the index. No file or directory on disk can supply a candidate.
+async function candidateIndex(t: import("node:test").TestContext) {
+  await restart({
+    roots: [
+      ...config.roots,
+      ...config.roots.map((root) => ({ ...root, id: root.id + "2" })),
+    ],
+  });
+  const device = await login();
+  const db = openDatabase(path.join(config.dataDirectory, "vokoma.sqlite"));
+  t.after(() => db.close());
+  const items = new Items(db, config);
+  const insert = db.prepare(
+    "INSERT INTO media_file(id,root_id,path,size,mtime,item_id,missing) VALUES(?,?,?,?,'1',?,?)",
+  );
+  let count = 0;
+  function add(root: string, file: string, size = 12, missing = 0) {
+    const folder = file.substring(0, file.lastIndexOf("/"));
+    const itemId = items.idFor(root, folder, path.posix.basename(file));
+    const fileId = String(++count);
+    insert.run(fileId, root, file, size, itemId, missing);
+    return { itemId, fileId };
+  }
+  function get(itemId: string, query = "") {
+    return app.inject({
+      url: `/api/items/${itemId}/download-candidates${query}`,
+      headers: device.headers(),
+    });
+  }
+  async function page(itemId: string, query = "") {
+    const response = await get(itemId, query);
+    assert.equal(response.statusCode, 200, response.body);
+    return response.json();
+  }
+  return { db, items, add, get, page };
+}
+
+test("download pages follow indexed seasons and editions, retaining watched episodes", async (t) => {
+  const { db, items, add, get, page } = await candidateIndex(t);
+  const first = add("anime", "Show/S1/Show E0.mkv");
+  const anchor = add("anime", "Show/Show - 2.5.mkv");
+  const next = add("anime", "Show/Season 2/Show E1.mkv");
+  const other = add("anime", "Show/S1/[Other] Show E3.mkv");
+  add("anime", "Show/Show E4 [Other].mkv");
+  add("anime", "Show/S1/Mixed E2.mkv");
+  add("anime2", "Show/S1/Show E3.mkv");
+  const ineligible = [
+    add("anime", "Show/S0/Show E3.mkv"),
+    add("anime", "Show/Extras/Show E3.mkv"),
+    add("anime", "Show/Show OVA 3.mkv"),
+    add("anime", "Show/Show.mkv"),
+    add("anime", "Show/Show E3.mkv", 0),
+    add("anime", "Show/Show E4.mkv", 12, 1),
+  ];
+  transaction(db, () =>
+    items.saveState(first.itemId, { ...emptyState, markedAt: 1 }),
+  );
+  const a = await page(anchor.itemId, "?limit=1");
+  assert.deepEqual(a.scope, {
+    rootId: "anime",
+    kind: "anime",
+    title: "Show",
+    seriesKey: parseSeries("anime", "anime", "Show/Show - 2.5.mkv")!.key,
+    channel: null,
+  });
+  assert.deepEqual(a.candidates, [
+    {
+      ...first,
+      folder: "Show/S1",
+      name: "Show E0.mkv",
+      sizeBytes: 12,
+      season: 1,
+      episode: 0,
+      startMs: null,
+      watched: true,
+    },
+  ]);
+  assert.ok(a.nextCursor);
+  const query = "?cursor=" + encodeURIComponent(a.nextCursor);
+  assert.equal((await get(other.itemId, query)).statusCode, 400);
+  db.prepare("UPDATE media_file SET missing=1 WHERE id=?").run(first.fileId);
+  const b = await page(anchor.itemId, query);
+  assert.deepEqual(
+    b.candidates.map((c: { itemId: string }) => c.itemId),
+    [anchor.itemId, next.itemId],
+  );
+  assert.equal(b.candidates[0].season, null);
+  assert.equal(b.candidates[0].episode, 2.5);
+  assert.equal(b.candidates[1].season, 2);
+  assert.equal(b.candidates[1].folder, "Show/Season 2");
+  assert.equal(b.nextCursor, null);
+  for (const row of [first, ...ineligible])
+    assert.equal((await get(row.itemId)).statusCode, 404);
+  for (const query of ["?limit=0", "?limit=101", "?cursor=bad"])
+    assert.equal((await get(anchor.itemId, query)).statusCode, 400);
+  const url = `/api/items/${anchor.itemId}/download-candidates`;
+  assert.equal((await app.inject({ url })).statusCode, 401);
+  assert.equal((await get("unknown")).statusCode, 404);
+  await restart({ roots: [] });
+  assert.equal((await get(anchor.itemId)).statusCode, 404);
+});
+
+test("download recordings use strict root and channel identity, never guessed broadcasts", async (t) => {
+  const { db, items, add, get, page } = await candidateIndex(t);
+  const stamp = "[2026-01-01T00-00-00.000Z]";
+  const later = "[2026-01-01T00-00-01.000Z]";
+  const anchor = add("streams", `z/${stamp} Example - Part.ts`);
+  const rival = add("streams", `a/${stamp} example - Rival.mkv`);
+  add("streams", `a/${stamp} example - Rival.ts`);
+  const third = add("streams", `b/${stamp} example - Third.mkv`);
+  const laterRival = add("streams", `a/${later} example - Rival.ts`);
+  transaction(db, () => {
+    items.saveState(rival.itemId, { ...emptyState, markedAt: 1 });
+    items.saveState(laterRival.itemId, { ...emptyState, markedAt: 1 });
+  });
+  const name = `${later} EXAMPLE - Part.mkv`;
+  const original = add("streams", `z/${later} EXAMPLE - Part.ts`);
+  const archive = add("streams", `z/${name}`, 8);
+  assert.equal(original.itemId, archive.itemId);
+  add("streams2", "[2026-01-01T00-00-02.000Z] example - Part.ts");
+  add("streams", "[2026-01-01T00-00-03.000Z] other - Part.ts");
+  const invalid = add(
+    "streams",
+    "[2026-02-30T00-00-04.000Z] example - Part.ts",
+  );
+  assert.equal((await get(invalid.itemId)).statusCode, 404);
+  const a = await page(anchor.itemId, "?limit=1");
+  assert.deepEqual(a.scope, {
+    kind: "stream",
+    rootId: "streams",
+    channel: "example",
+    seriesKey: null,
+    title: null,
+  });
+  assert.equal(a.candidates[0].itemId, anchor.itemId);
+  assert.equal(a.candidates[0].fileId, anchor.fileId);
+  assert.equal(a.candidates[0].watched, false);
+  assert.deepEqual(a.candidates[0].variants, [
+    { itemId: rival.itemId, watched: true },
+    { itemId: third.itemId, watched: false },
+  ]);
+  const b = await page(
+    anchor.itemId,
+    "?cursor=" + encodeURIComponent(a.nextCursor),
+  );
+  assert.deepEqual(b.candidates, [
+    {
+      ...archive,
+      folder: "z",
+      name,
+      sizeBytes: 8,
+      season: null,
+      episode: null,
+      startMs: Date.UTC(2026, 0, 1, 0, 0, 1),
+      variants: [{ itemId: laterRival.itemId, watched: true }],
+      watched: false,
+    },
+  ]);
+  assert.equal(b.nextCursor, null);
+});
+
+test("a new preferred archive cannot repeat a paged recording", async (t) => {
+  const { add, page } = await candidateIndex(t);
+  const stamp = "[2026-01-01T00-00-00.000Z]";
+  const first = add("streams", `a/${stamp} example - First.ts`);
+  const anchor = add("streams", "[2026-01-01T00-00-01.000Z] example - Next.ts");
+  const a = await page(anchor.itemId, "?limit=1");
+  assert.equal(a.candidates[0].itemId, first.itemId);
+  assert.ok(a.nextCursor);
+  const archive = add("streams", `z/${stamp} example - Archive.mkv`);
+  const refreshed = await page(anchor.itemId, "?limit=1");
+  assert.equal(refreshed.candidates[0].itemId, archive.itemId);
+  assert.deepEqual(refreshed.candidates[0].variants, [
+    { itemId: first.itemId, watched: false },
+  ]);
+  const b = await page(
+    anchor.itemId,
+    "?cursor=" + encodeURIComponent(a.nextCursor),
+  );
+  assert.equal(b.candidates.length, 1);
+  assert.equal(b.candidates[0].itemId, anchor.itemId);
+  assert.equal(b.candidates[0].variants, undefined);
+  assert.equal(b.nextCursor, null);
+});
+
+test("candidate copy estimates require known local eligible video", async (t) => {
+  const { db, items, add } = await candidateIndex(t);
+  const name = "[2026-01-01T00-00-00.000Z] example - Part.ts";
+  const { itemId, fileId } = add("streams", name, 100);
+  const estimate = (enabled = true) =>
+    downloadCandidates(db, config, items, enabled, itemId, { limit: 1 })!
+      .candidates[0]!.copySize;
+  const cache = (codec: string, sizeBytes = 100) =>
+    db.prepare("UPDATE media_file SET probe=? WHERE id=?").run(
+      JSON.stringify({
+        fileId,
+        name,
+        sizeBytes,
+        durationMs: minute,
+        container: "mpegts",
+        video: {
+          index: 0,
+          codec,
+          width: 1280,
+          height: 720,
+          pixelFormat: "yuv420p",
+          frameRate: "30/1",
+        },
+        audioTracks: [],
+        subtitleTracks: [],
+        chapters: [],
+      }),
+      fileId,
+    );
+  assert.equal(estimate(), undefined);
+  cache("av1");
+  assert.equal(estimate(), undefined);
+  cache("h264", 99);
+  assert.equal(estimate(), undefined);
+  cache("h264");
+  assert.equal(estimate(false), undefined);
+  assert.equal(estimate(), 30);
+  config.roots[0]!.overflow = {
+    mountPath: path.join(scratch, "absent"),
+    inventoryFile: path.join(scratch, "absent.json"),
+  };
+  assert.equal(estimate(), undefined);
 });

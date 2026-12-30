@@ -16,15 +16,30 @@ import { openDatabase } from "./db.js";
 import { Chat } from "./chat/chat.js";
 import { imageId, service } from "./chat/assets.js";
 import { statusSchema, messageSchema } from "./chat/messages.js";
+import { Passkeys } from "./passkeys.js";
 import { Auth } from "./auth.js";
+import {
+  ingress,
+  browserToken,
+  passkeyPrefix,
+  cookieName,
+  sessionCookie,
+} from "./browser.js";
+import { broadcast, broadcastSchema } from "./library/broadcast.js";
+import {
+  downloadCandidates,
+  downloadCandidatesSchema,
+} from "./library/download-candidates.js";
 import { Files } from "./library/files.js";
-import { Items } from "./library/items.js";
+import { Items, mediaType } from "./library/items.js";
 import { Sync } from "./sync/sync.js";
 import { probe } from "./media/probe.js";
 import { Copies, smallerCopyBytes } from "./media/copies.js";
 import { Previews } from "./media/previews.js";
 import type { Encoder } from "./media/ffmpeg.js";
+import { revision, remux, sourceRevision } from "./media/remux.js";
 import { sendContent } from "./media/content.js";
+import { indexWeb } from "./web.js";
 import { HttpError } from "./errors.js";
 import { saveBenchmarkUpload } from "./diagnostics.js";
 import {
@@ -45,6 +60,7 @@ const { version } = JSON.parse(
 ) as { version: string };
 declare module "fastify" {
   interface FastifyRequest {
+    browser: boolean;
     deviceId: string;
     receivedAt: number;
   }
@@ -75,17 +91,32 @@ export async function buildApp(
   options: {
     logger?: boolean;
     contractOnly?: boolean;
+    webRoot?: string;
     /** Replaces the graphics chip in tests. */
     encoder?: Encoder;
     chatFetch?: typeof fetch;
   } = {},
 ) {
+  const root =
+    options.webRoot ??
+    (process.env.VOKOMA_PACKAGED_WEB === "1" ? "/app/web" : undefined);
+  const classify = await ingress(config, Boolean(root));
+  const web =
+    config.browserEnabled && root && !options.contractOnly
+      ? await indexWeb(root)
+      : undefined;
   const app = Fastify({
     logger: options.logger
       ? {
           redact: [
             "req.headers.authorization",
+            "req.headers.cookie",
+            'req.headers["x-vokoma-enrollment"]',
+            'req.headers["x-vokoma-web-ingress"]',
+            "req.rawHeaders",
             "req.body",
+            "res.body",
+            'res.headers["set-cookie"]',
             "res.headers.authorization",
           ],
         }
@@ -100,7 +131,20 @@ export async function buildApp(
     openapi: {
       info: { title: "Vokoma M0 API", version },
       components: {
-        securitySchemes: { bearerAuth: { type: "http", scheme: "bearer" } },
+        securitySchemes: {
+          bearerAuth: { type: "http", scheme: "bearer" },
+          enrollmentCode: {
+            type: "apiKey",
+            in: "header",
+            name: "X-Vokoma-Enrollment",
+          },
+          ceremony: {
+            type: "apiKey",
+            in: "cookie",
+            name: "__Host-vokoma-ceremony",
+          },
+          browserSession: { type: "apiKey", in: "cookie", name: cookieName },
+        },
       },
       security: [{ bearerAuth: [] }],
     },
@@ -128,20 +172,41 @@ export async function buildApp(
     files = new Files(config, db, items, app.log),
     sync = new Sync(db, items, files);
   /** Metadata of a file and the open file it was read from. */
-  const readFile = async (fileId: string, localOnly = false) => {
+  const readFile = async (
+    fileId: string,
+    localOnly = false,
+    expected?: string,
+  ) => {
     const { row, handle, remote, stat } = await files.get(fileId, localOnly);
     try {
+      const identityOf = (s: Awaited<ReturnType<typeof stat>>) =>
+        "digest" in s
+          ? s.digest
+          : [s.dev, s.ino, s.size, s.mtimeNs, s.ctimeNs].join(":");
+      const before = await stat();
+      const identity = identityOf(before);
+      const changed = () =>
+        new HttpError(409, "source_changed", "Reload recording metadata");
+      if (expected && sourceRevision(fileId, identity) !== expected)
+        throw changed();
       // A new duration can change what counts as watched.
       const metadata = await probe(
         db,
         row,
         handle,
         () => items.publish(row.item_id),
-        await stat(),
+        before,
+        identity,
+        !!expected,
       );
-      const { size, mtimeNs } = await stat();
+      const after = await stat();
+      // Growing recordings remain available to direct players. Metadata
+      // carries the pre-probe identity, which a later remux must still match.
+      if (expected && identityOf(after) !== identity) throw changed();
+      const { size, mtimeNs } = after;
       return {
         metadata,
+        identity,
         row,
         handle,
         remote,
@@ -172,15 +237,15 @@ export async function buildApp(
     app.log,
     options.chatFetch ?? fetch,
   );
-  const previews = new Previews(config, db, files, readLocal, app.log);
+  const previews = new Previews(config, db, files, readLocal, app.log, chat);
   app.addHook("onClose", async () => {
     await Promise.all([copies.close(), previews.close(), chat.close()]);
     db.close();
   });
   app.setErrorHandler((error, request, reply) => {
-    const err = error as Error & { statusCode?: number; validation?: unknown };
     // Only HttpError and Fastify's own 4xx errors reach the client as such; any
     // other failure is a server fault, logged in full.
+    const err = error as Error & { statusCode?: number; validation?: unknown };
     const status = err.validation
       ? 400
       : err instanceof HttpError
@@ -188,7 +253,11 @@ export async function buildApp(
         : err.statusCode && err.statusCode >= 400 && err.statusCode < 500
           ? err.statusCode
           : 500;
-    if (status >= 500) request.log.error({ err }, "Request failed");
+    if (status >= 500) {
+      if (request.routeOptions.url?.startsWith(passkeyPrefix))
+        request.log.error("Passkey operation failed");
+      else request.log.error({ err }, "Request failed");
+    }
     reply.removeHeader("Content-Length");
     reply
       .code(status)
@@ -201,15 +270,37 @@ export async function buildApp(
               ? { code: "internal_error", message: "Request failed" }
               : {
                   code: statusCodes[status] ?? "invalid_request",
-                  message: err.validation ? "Invalid request" : err.message,
+                  message:
+                    err.validation ||
+                    request.routeOptions.url?.startsWith("/api/auth/")
+                      ? "Invalid request"
+                      : err.message,
                 },
       });
   });
-  app.setNotFoundHandler((_req, reply) =>
-    reply
+  app.decorateRequest("browser", false);
+  app.addHook("onRequest", async (req, reply) => {
+    reply.header("Cache-Control", "private, no-store");
+    req.browser = classify(req);
+    if (req.browser)
+      reply
+        .header("X-Content-Type-Options", "nosniff")
+        .header("X-Frame-Options", "DENY")
+        .header("Content-Security-Policy", "frame-ancestors 'none'");
+  });
+  app.setNotFoundHandler((req, reply) => {
+    const asset = req.browser && web?.(req.method, req.url);
+    if (asset)
+      return reply
+        .code(200)
+        .header("Cache-Control", "private, no-store")
+        .header("Content-Length", asset.size)
+        .type(asset.type)
+        .send(asset.body);
+    return reply
       .code(404)
-      .send({ error: { code: "not_found", message: "Not found" } }),
-  );
+      .send({ error: { code: "not_found", message: "Not found" } });
+  });
   const errors = {
     400: errorSchema,
     401: errorSchema,
@@ -222,8 +313,33 @@ export async function buildApp(
   app.decorateRequest("deviceId", "");
   app.decorateRequest("receivedAt", 0);
   const secured = async (request: import("fastify").FastifyRequest) => {
-    request.deviceId = await auth.authorize(request.headers.authorization);
+    const token = browserToken(request);
+    if (token === undefined) {
+      request.deviceId = await auth.authorize(request.headers.authorization);
+      return;
+    }
+    if (!request.browser)
+      throw new HttpError(401, "unauthorized", "Browser session required");
+    const deviceId = auth.authorizeBrowser(token);
+    // Cookies are shared across tabs. Bind the outbox and logout to the
+    // device the tab opened, before even allowing renewal in onSend.
+    const route = request.routeOptions.url;
+    if (
+      request.method === "POST" &&
+      (route === "/api/sync" || route === "/api/auth/logout") &&
+      request.headers["x-vokoma-device"] !== deviceId
+    )
+      throw new HttpError(401, "unauthorized", "Browser session changed");
+    request.deviceId = deviceId;
   };
+  app.addHook("onSend", async (request, reply, payload) => {
+    if (request.deviceId && !reply.hasHeader("Set-Cookie")) {
+      const token = browserToken(request);
+      if (token && auth.renewBrowser(request.deviceId))
+        reply.header("Set-Cookie", sessionCookie(token));
+    }
+    return payload;
+  });
   app.get(
     "/api/server",
     {
@@ -249,7 +365,104 @@ export async function buildApp(
         response: { 200: tokenSchema, ...errors },
       },
     },
-    async (req) => auth.login(req.body, req.ip),
+    async (req) => {
+      if (
+        req.headers.origin !== undefined ||
+        Object.keys(req.headers).some((name) => name.startsWith("sec-fetch-"))
+      )
+        throw new HttpError(
+          403,
+          "forbidden",
+          "Browser password login unavailable",
+        );
+      return auth.login(req.body, req.ip);
+    },
+  );
+  const keys =
+    config.browserEnabled && config.browserOrigin
+      ? new Passkeys(db, auth, config.browserOrigin)
+      : undefined;
+  const credential = z.looseObject({
+    id: z.string().min(1).max(2048),
+    rawId: z.string(),
+    type: z.literal("public-key"),
+    response: z.looseObject({ clientDataJSON: z.string() }),
+  });
+  const publicOptions = z.looseObject({ challenge: z.string() });
+  app.post(
+    passkeyPrefix + "register/options",
+    {
+      schema: {
+        security: [{ enrollmentCode: [] }],
+        body: z.strictObject({}),
+        response: { 200: publicOptions, ...errors },
+      },
+    },
+    async (req, reply) => ({ ...(await keys!.registerOptions(req, reply)) }),
+  );
+  app.post(
+    passkeyPrefix + "register/verify",
+    {
+      schema: {
+        security: [{ ceremony: [] }],
+        body: credential,
+        response: { 202: z.null(), ...errors },
+      },
+    },
+    async (req, reply) => {
+      await keys!.register(req, reply);
+      reply.code(202).send(null);
+    },
+  );
+  app.post(
+    passkeyPrefix + "login/options",
+    {
+      schema: {
+        security: [],
+        body: z.strictObject({
+          mode: z.enum(["signIn", "confirm", "cancelSetup"]),
+        }),
+        response: { 200: publicOptions, 204: z.null(), ...errors },
+      },
+    },
+    async (req, reply) => {
+      const result = await keys!.loginOptions(req, reply, req.body.mode);
+      if (result) return { ...result };
+      return reply.code(204).send(null);
+    },
+  );
+  app.post(
+    passkeyPrefix + "login/verify",
+    {
+      schema: {
+        security: [{ ceremony: [] }],
+        body: credential,
+        response: { 204: z.null(), ...errors },
+      },
+    },
+    async (req, reply) => {
+      const replaced = await keys!.login(req, reply);
+      if (replaced)
+        await copies.sweep().catch((err) => {
+          req.log.error({ err }, "Copy cleanup after browser login failed");
+        });
+      reply.code(204).send(null);
+    },
+  );
+  app.get(
+    "/api/auth/session",
+    {
+      preHandler: secured,
+      schema: {
+        security: [{ browserSession: [] }],
+        response: { 200: z.object({ deviceId: z.string() }), ...errors },
+      },
+    },
+    async (req) => {
+      if (req.headers.authorization !== undefined)
+        throw new HttpError(401, "unauthorized", "Browser session required");
+      return { deviceId: req.deviceId };
+    },
   );
   app.post(
     "/api/auth/refresh",
@@ -260,15 +473,34 @@ export async function buildApp(
         response: { 200: tokenSchema, ...errors },
       },
     },
-    async (req) => auth.refresh(req.body.refreshToken),
+    async (req) => {
+      if (browserToken(req) !== undefined)
+        throw new HttpError(401, "unauthorized", "Multiple credentials");
+      return auth.refresh(req.body.refreshToken);
+    },
   );
   app.post(
     "/api/auth/logout",
-    { preHandler: secured, schema: { response: { 204: z.null(), ...errors } } },
+    {
+      preHandler: secured,
+      schema: { response: { 204: z.null(), ...errors } },
+      // Send cookie clearance before slow file cleanup can delay it past
+      // a later sign-in. Once sent, report cleanup failures in the log.
+      onResponse: async (req, reply) => {
+        if (reply.statusCode !== 204 || req.headers.authorization !== undefined)
+          return;
+        try {
+          await copies.sweep();
+        } catch (err) {
+          req.log.error({ err }, "Copy cleanup after browser logout failed");
+        }
+      },
+    },
     async (req, reply) => {
       auth.revoke(req.deviceId);
-      // Stops a copy that only this device wanted.
-      await copies.sweep();
+      if (req.headers.authorization === undefined)
+        reply.header("Set-Cookie", sessionCookie(""));
+      else await copies.sweep();
       reply.code(204).send(null);
     },
   );
@@ -300,6 +532,57 @@ export async function buildApp(
     async (req) => files.list(req.params.rootId, req.query.path),
   );
   app.get(
+    "/api/items/:itemId/download-candidates",
+    {
+      preHandler: secured,
+      schema: {
+        description:
+          "Indexed episodes or recordings in this item's scope, including watched items for pending offline resets. Refresh file details before downloading.",
+        params: z.object({ itemId: z.string() }),
+        querystring: z.object({
+          limit: z.coerce.number().int().min(1).max(100).default(50),
+          cursor: z.string().min(1).max(256).optional(),
+        }),
+        response: { 200: downloadCandidatesSchema, ...errors },
+      },
+    },
+    async (req) => {
+      const result = downloadCandidates(
+        db,
+        config,
+        items,
+        files.offersCopies,
+        req.params.itemId,
+        req.query,
+      );
+      if (!result)
+        throw new HttpError(404, "not_found", "No eligible download scope");
+      return result;
+    },
+  );
+  app.get(
+    "/api/items/:itemId/broadcast",
+    {
+      preHandler: secured,
+      schema: {
+        params: z.object({ itemId: z.string() }),
+        response: { 200: broadcastSchema, ...errors },
+      },
+    },
+    async (req) => {
+      const result = await broadcast(
+        db,
+        config,
+        items,
+        files,
+        req.params.itemId,
+      );
+      if (!result)
+        throw new HttpError(404, "not_found", "No verified broadcast");
+      return result;
+    },
+  );
+  app.get(
     "/api/files/:fileId",
     {
       preHandler: secured,
@@ -317,6 +600,7 @@ export async function buildApp(
       const item = items.get(row.item_id)!;
       return {
         ...metadata,
+        remuxRevision: revision(metadata, file.identity),
         itemId: item.id,
         rootId: item.root_id,
         folder: item.folder,
@@ -325,6 +609,46 @@ export async function buildApp(
             ? smallerCopyBytes(item.kind, metadata.sizeBytes, metadata)
             : null,
       };
+    },
+  );
+  app.get(
+    "/api/files/:fileId/remux",
+    {
+      exposeHeadRoute: false,
+      preHandler: secured,
+      schema: {
+        description:
+          "Stream fragmented MP4 from an earlier keyframe. startMs is relative to the original first picture. Supply the revision from file metadata.",
+        params: z.object({ fileId: z.string() }),
+        querystring: z.object({
+          startMs: z.string().regex(/^\d{1,12}$/),
+          revision: z.string().regex(/^[a-f0-9]{64}$/),
+        }),
+        response: { ...errors, 409: errorSchema, 503: errorSchema },
+      },
+    },
+    async (req, reply) => {
+      const file = await readFile(req.params.fileId, false, req.query.revision);
+      try {
+        const rev = revision(file.metadata, file.identity);
+        if (!rev)
+          throw new HttpError(
+            422,
+            "unsupported_remux",
+            "Expected H.264 8-bit MPEG-TS with AAC-LC audio and a usable clock",
+          );
+        await remux(
+          reply,
+          file.handle,
+          file.metadata,
+          rev,
+          Number(req.query.startMs),
+          file.remote,
+        );
+      } finally {
+        await file.handle.close();
+      }
+      return reply;
     },
   );
   app.route({
@@ -336,8 +660,17 @@ export async function buildApp(
       response: { ...errors, 416: errorSchema },
     },
     handler: async (req, reply) => {
-      const { handle, remote } = await files.get(req.params.fileId);
-      await sendContent(req, reply, handle, remote);
+      const file = await files.get(req.params.fileId);
+      const { handle, remote, row } = file;
+      await sendContent(req, reply, handle, remote, (stat) =>
+        mediaType(
+          row.path,
+          row.size === Number(stat.size) &&
+            row.mtime === (remote ? file.sourceMtime : stat.mtimeNs.toString())
+            ? row.probe
+            : null,
+        ),
+      );
       return reply;
     },
   });
@@ -551,7 +884,14 @@ export async function buildApp(
         response: { 200: syncResponseSchema, ...errors, 413: errorSchema },
       },
     },
-    async (req) => sync.run(req.deviceId, req.receivedAt, req.body),
+    async (req) => {
+      const token = browserToken(req);
+      if (!token) return sync.run(req.deviceId, req.receivedAt, req.body);
+      return sync.run(req.deviceId, req.receivedAt, req.body, () => {
+        if (auth.authorizeBrowser(token) !== req.deviceId)
+          throw new HttpError(401, "unauthorized", "Browser session changed");
+      });
+    },
   );
   await app.ready();
   if (!options.contractOnly)

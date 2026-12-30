@@ -2,7 +2,8 @@ import 'dart:async';
 
 import 'package:flutter/foundation.dart';
 
-import '../api/api.dart';
+import '../api/response.dart';
+import '../api/sync_api.dart';
 import 'watch_store.dart';
 
 typedef SyncedPosition = ({String itemId, int at, int ms, String? deviceId});
@@ -29,7 +30,7 @@ class SyncClient {
   static const firstRetry = Duration(seconds: 30);
   static const lastRetry = Duration(minutes: 5);
 
-  final Api _api;
+  final SyncApi _api;
   final WatchStore store;
 
   /// The result of the last attempt, null before the first.

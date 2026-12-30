@@ -286,7 +286,7 @@ test("version 2 keeps devices and files, and gives every file its item", (t) => 
     ["g", "one", "Folder/Part 1.ts.mkv", null],
   ] as const;
   for (const row of paths) insert.run(...row);
-  const devices = db.prepare("SELECT * FROM device").all();
+  const devices = db.prepare("SELECT *,NULL AS passkey_id FROM device").all();
   const files = db.prepare("SELECT * FROM media_file ORDER BY id").all();
   db.close();
 
@@ -348,6 +348,7 @@ test("versions 3 and 4 add jobs and keeps what users did", (t) => {
       db.prepare(`SELECT * FROM ${table}`).all(),
     );
   const before = content();
+  for (const device of before[0]!) device.passkey_id = null;
   db.close();
 
   db = openDatabase(path);
@@ -473,4 +474,25 @@ test("version 8 preserves folder choices and backs up a restorable version 7", (
   assert.equal(db.prepare("SELECT value FROM sync_counter").get()!.value, 3);
   assert.throws(() => db.prepare("SELECT * FROM series_pref"), /no such table/);
   db.close();
+});
+
+test("version 9 retires password cookies and keeps native devices", (t) => {
+  const { path } = fixture(t);
+  let db = openDatabase(path, migrations.slice(0, 8));
+  db.exec(`INSERT INTO device(id,name,platform,refresh_hash,refresh_expires)
+ VALUES('browser','old','web','web:old',1),('native','phone','web','plain',1)`);
+  db.close();
+  db = openDatabase(path);
+  assert.equal(
+    db.prepare("SELECT revoked FROM device WHERE id='browser'").get()!.revoked,
+    1,
+  );
+  assert.equal(
+    db.prepare("SELECT revoked FROM device WHERE id='native'").get()!.revoked,
+    0,
+  );
+  db.close();
+  const backup = new DatabaseSync(path + ".bak", { readOnly: true });
+  assert.equal(version(backup), 8);
+  backup.close();
 });

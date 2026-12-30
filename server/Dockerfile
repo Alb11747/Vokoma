@@ -5,7 +5,7 @@ COPY server/package.json server/pnpm-lock.yaml server/pnpm-workspace.yaml ./
 RUN pnpm install --frozen-lockfile
 COPY server/tsconfig.json ./
 COPY server/src ./src
-RUN pnpm build && pnpm prune --prod
+RUN pnpm build && cp node_modules/@simplewebauthn/browser/dist/bundle/index.umd.min.js /app/passkeys.js && pnpm prune --prod
 
 # ffmpeg with Intel's encoder, for smaller copies (Debian's cannot use the
 # graphics chip). Only the programs, the two libraries they load at run time and
@@ -25,7 +25,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends /tmp/ffmpeg.deb
     && ln -s ../lib/jellyfin-ffmpeg/ffmpeg ../lib/jellyfin-ffmpeg/ffprobe /kept/usr/bin/ \
     && find /usr/share/doc -name 'copyright*' -exec cp --parents '{}' /kept \;
 
-FROM node:24-bookworm-slim
+FROM node:24-bookworm-slim AS runtime
 # Links the published image to this repository so the release workflow may push it.
 LABEL org.opencontainers.image.source="https://github.com/Alb11747/Vokoma"
 COPY --from=ffmpeg /kept/ /
@@ -40,3 +40,11 @@ USER node
 EXPOSE 3000
 ENTRYPOINT ["node", "dist/main.js"]
 CMD ["api"]
+
+FROM runtime AS web
+COPY apps/client/build/web/ /app/web/
+COPY --from=build /app/passkeys.js /app/web/passkeys.js
+ENV VOKOMA_PACKAGED_WEB=1
+
+# The default build needs only the server checkout.
+FROM runtime AS standalone

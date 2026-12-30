@@ -1,14 +1,12 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:io';
 import 'dart:math';
 
-import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart';
-import 'package:sqlite3/sqlite3.dart';
+import 'package:sqlite3/common.dart';
 import 'package:uuid/uuid.dart';
 
-import '../api/api.dart';
+import '../api/library.dart';
 import '../features/player/tracks.dart';
 import 'watch_state.dart';
 
@@ -58,13 +56,9 @@ typedef ChangeBatch = ({List<int> ids, List<Map<String, Object?>> changes, bool 
 /// somebody else therefore shows and sends nothing of the last user, and
 /// unsent changes wait for their owner to come back.
 ///
-/// Calls are synchronous. They touch a few small rows, and a change is safe
-/// from the app being killed as soon as the call returns.
+/// Calls are synchronous. Browser storage must also flush to IndexedDB.
 class WatchStore extends ChangeNotifier {
-  WatchStore._(this._db) {
-    // In WAL mode NORMAL still keeps every change when the app is killed; only
-    // a power cut can lose the last ones.
-    _db.execute('PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=2000;');
+  WatchStore(this._db) {
     final version = _db.userVersion;
     if (version > _version) throw StateError('The watch state was written by a newer version of the app');
     if (version < 1) {
@@ -82,38 +76,6 @@ class WatchStore extends ChangeNotifier {
       });
     }
     _db.execute(_seriesSchema);
-  }
-
-  /// [server] and [username] own the database. The name is null in sessions
-  /// that started before it was stored.
-  factory WatchStore.open(Directory folder, {required Uri server, required String? username}) {
-    final path = '${folder.path}/${sha256.convert(utf8.encode(jsonEncode(['$server', username])))}.sqlite';
-    // One connection for each file as long as the app runs. After signing out
-    // the player can still write its last position.
-    return _open[path] ??= () {
-      folder.createSync(recursive: true);
-      final db = sqlite3.open(path);
-      try {
-        return WatchStore._(db);
-      } catch (_) {
-        db.close();
-        rethrow;
-      }
-    }();
-  }
-
-  /// Forgets everything when the app ends.
-  factory WatchStore.inMemory() => WatchStore._(sqlite3.openInMemory());
-
-  static final _open = <String, WatchStore>{};
-
-  /// Windows cannot delete a file that is open.
-  @visibleForTesting
-  static void closeAll() {
-    for (final store in _open.values) {
-      store._db.close();
-    }
-    _open.clear();
   }
 
   static const _version = 2;
@@ -182,10 +144,12 @@ CREATE TABLE known_file(
   /// would give old parts the time of the newest one.
   static const _maxRangeMs = 5 * 60 * 1000;
 
-  final Database _db;
+  final CommonDatabase _db;
+
+  void close() => _db.close();
 
   @visibleForTesting
-  Database get database => _db;
+  CommonDatabase get database => _db;
 
   /// Overridable clock for tests.
   int Function() now = () => DateTime.now().millisecondsSinceEpoch;
@@ -725,6 +689,12 @@ SELECT v.*,i.* FROM visible v LEFT JOIN described_item i ON i.id=v.item_id
   static const _knownItem = "(item_id IS NULL OR item_id NOT LIKE 'file:%')";
   String get _sendable =>
       _bookmarkSupport ? "$_knownItem AND type <> 'bookmarkAck'" : '$_knownItem AND bookmark_id IS NULL';
+
+  /// Leaving a session also strands edits awaiting file identity or support.
+  /// Keep this separate from the retry predicate to avoid futile sync loops.
+  bool get hasLocalEdits =>
+      _db.select("SELECT 1 FROM change WHERE type <> 'bookmarkAck' LIMIT 1").isNotEmpty ||
+      _db.select('SELECT 1 FROM series_change WHERE acknowledged<>1 LIMIT 1').isNotEmpty;
 
   // Retry a failed first capability probe, and finish fetching a paged
   // acknowledgement even if there is nothing left to upload.

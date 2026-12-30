@@ -1,4 +1,5 @@
 import { readFile } from "node:fs/promises";
+import { isIP } from "node:net";
 import { z } from "zod";
 
 export const rootSchema = z.object({
@@ -11,6 +12,13 @@ const absolutePath = z
   .string()
   .startsWith("/")
   .refine((value) => !value.includes("\0"));
+export const dnsName = (host: string) =>
+  !isIP(host) &&
+  host.length <= 253 &&
+  host.includes(".") &&
+  host
+    .split(".")
+    .every((label) => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label));
 export const configSchema = z.object({
   listen: z
     .object({
@@ -23,6 +31,21 @@ export const configSchema = z.object({
   trustProxy: z
     .union([z.boolean(), z.string(), z.array(z.string())])
     .default(false),
+  // Compare Origin verbatim. Never infer it from proxy or request headers.
+  browserOrigin: z
+    .string()
+    .refine(
+      (value) =>
+        value.startsWith("https://") &&
+        URL.canParse(value) &&
+        new URL(value).origin === value &&
+        dnsName(new URL(value).hostname),
+      "Expected a canonical HTTPS origin without a trailing slash",
+    )
+    .optional(),
+  browserEnabled: z.boolean().optional(),
+  nativeHost: z.string().toLowerCase().refine(dnsName).optional(),
+  browserIngressFile: absolutePath.optional(),
   dataDirectory: z.string().min(1),
   account: z.object({
     username: z.string().min(1),

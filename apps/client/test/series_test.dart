@@ -11,7 +11,7 @@ import 'package:vokoma/features/browser/browser_screen.dart';
 import 'package:vokoma/features/player/player_screen.dart';
 import 'package:vokoma/features/player/player_settings.dart';
 import 'package:vokoma/sync/sync_client.dart';
-import 'package:vokoma/sync/watch_store.dart';
+import 'package:vokoma/sync/native_watch_store.dart';
 
 import 'fake_engine.dart';
 import 'fake_server.dart';
@@ -74,7 +74,7 @@ void main() {
         return http.Response.bytes(utf8.encode(jsonEncode(answer)), 200);
       }),
     );
-    final sync = SyncClient(api!, WatchStore.inMemory());
+    final sync = SyncClient(api!, NativeWatchStore.inMemory());
     await tester.pumpWidget(
       MaterialApp(
         home: BrowserScreen(api: api, sync: sync, onSignedOut: (_) => fail('signed out'), unmetered: () async => true),

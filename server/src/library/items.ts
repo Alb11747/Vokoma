@@ -6,9 +6,31 @@ import type { Metadata, SyncItem } from "../schemas.js";
 import { joinRanges, type WatchRange, type WatchState } from "../sync/merge.js";
 import { isWatched, type LibraryKind } from "../sync/watched.js";
 import { seriesForItem } from "./series.js";
-const extensions = ["mkv", "mp4", "ts", "webm", "mov", "avi", "m4v"] as const;
+// Keep the serving types and the library's supported extensions in sync.
+// Use the indexed name without probing or reading extra bytes on every seek.
+const types = new Map([
+  ["mkv", "video/x-matroska"],
+  ["mp4", "video/mp4"],
+  ["ts", "video/mp2t"],
+  ["webm", "video/webm"],
+  ["mov", "video/quicktime"],
+  ["avi", "video/x-msvideo"],
+  ["m4v", "video/mp4"],
+]);
+const extensions = [...types.keys()];
 const media = new RegExp(`\\.(${extensions.join("|")})$`, "i");
 export const isMedia = (name: string) => media.test(name);
+export function mediaType(name: string, probe?: string | null) {
+  const extension = media.exec(name)?.[1]?.toLowerCase();
+  // A recording can be replaced with an MP4 without changing its .ts name.
+  // Reuse the metadata fetched before browser playback, including for ranges.
+  if (extension === "ts" && probe) {
+    const formats = (JSON.parse(probe) as Metadata).container.split(",");
+    if (formats.includes("mp4")) return "video/mp4";
+    if (formats.includes("webm")) return "video/webm";
+  }
+  return types.get(extension ?? "") ?? "application/octet-stream";
+}
 export type ItemRow = {
   id: string;
   root_id: string;
@@ -26,7 +48,13 @@ type StateRow = {
   marked_at: number | null;
   reset_at: number | null;
 };
-type OfferedFile = { id: string; path: string; size: number; probe: string };
+type OfferedFile = {
+  id: string;
+  path: string;
+  size: number;
+  mtime: string;
+  probe: string | null;
+};
 
 /**
  * Items and what devices know about them. Every item with state or a live bookmark has a
@@ -53,7 +81,7 @@ export class Items {
       ),
       // One item can have several files while an archive replaces a recording.
       offered: db.prepare(
-        "SELECT id,path,size,probe FROM media_file WHERE item_id=? AND missing=0 ORDER BY path LIKE '%.mkv' DESC, path LIMIT 1",
+        "SELECT id,path,size,mtime,probe FROM media_file WHERE item_id=? AND missing=0 ORDER BY path LIKE '%.mkv' DESC, path LIMIT 1",
       ),
       paths: db.prepare("SELECT path FROM media_file WHERE item_id=?"),
       state: db.prepare("SELECT * FROM item_state WHERE item_id=?"),

@@ -1,5 +1,6 @@
 import { readFile, writeFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
+import { sharedReads, remuxRoute, passkeyPrefix } from "./browser.js";
 import { buildApp } from "./app.js";
 const app = await buildApp(
   {
@@ -24,6 +25,75 @@ const app = await buildApp(
 );
 try {
   const doc = app.swagger() as import("openapi-types").OpenAPIV3.Document;
+  const login = doc.paths?.["/api/auth/login"]?.post;
+  if (!login) throw new Error("Missing native login");
+  login.description = "Native JSON only. Unavailable on the browser host.";
+  for (const route of [...sharedReads, remuxRoute]) {
+    if (route === "/api/server" || route === "/api/auth/session") continue;
+    const path = doc.paths?.[route.replace(/:(\w+)/g, "{$1}")];
+    for (const method of [path?.get, path?.head])
+      if (method)
+        method.security = [{ bearerAuth: [] }, { browserSession: [] }];
+  }
+  for (const [path, description] of [
+    [
+      "register/options",
+      "Exchange the private single-use enrollment header for registration options.",
+    ],
+    [
+      "register/verify",
+      "Store the provisional credential and set a temporary setup cookie. No login until confirmation.",
+    ],
+    [
+      "login/options",
+      "Choose signIn for discoverable authentication. confirm requires the setup cookie and selects only the provisional credential. cancelSetup abandons pending confirmation.",
+    ],
+    [
+      "login/verify",
+      "Verify the assertion. Confirmation also requires the setup cookie. Success sets a host-only Secure HttpOnly SameSite=Strict session cookie with a rolling 365-day lifetime.",
+    ],
+  ]) {
+    const op = doc.paths?.[passkeyPrefix + path]?.post;
+    if (!op) throw new Error("Missing passkey operation");
+    op.description =
+      "Browser host and exact configured Origin required. " + description;
+  }
+  const schemes = doc.components?.securitySchemes;
+  const session = doc.paths?.["/api/auth/session"]?.get;
+  const sync = doc.paths?.["/api/sync"]?.post;
+  const logout = doc.paths?.["/api/auth/logout"]?.post;
+  const cookie = schemes?.browserSession;
+  if (!schemes || !cookie || !("type" in cookie))
+    throw new Error("Expected an inline browser cookie scheme");
+  if (!session || !sync || !logout)
+    throw new Error("Expected browser session and device-bound operations");
+  cookie.description =
+    "Use the session cookie without Authorization. Cookie-authenticated writes require an Origin matching the configured HTTPS browserOrigin exactly. GET and HEAD may omit Origin.";
+  schemes.browserDevice = {
+    type: "apiKey",
+    in: "header",
+    name: "X-Vokoma-Device",
+    description:
+      "The deviceId returned by GET /api/auth/session for this tab. A missing or mismatched ID returns 401 without applying changes or clearing the cookie.",
+  };
+  session.security = [{ browserSession: [] }];
+  session.description =
+    "Returns the current browser deviceId using the session cookie alone. Origin may be omitted on GET and HEAD. When present it must match browserOrigin exactly.";
+  for (const operation of [sync, logout]) {
+    // Schemes in one object are required together. Separate objects are alternatives.
+    operation.security = [
+      { bearerAuth: [] },
+      { browserSession: [], browserDevice: [] },
+    ];
+    operation.description = [
+      operation.description,
+      operation === sync &&
+        "Retry changes only for the same device. Never replay an old tab's changes under a replacement device ID.",
+      "Native clients use bearer authentication. Browser clients must send the session cookie, X-Vokoma-Device and an Origin matching the configured HTTPS browserOrigin exactly.",
+    ]
+      .filter(Boolean)
+      .join(" ");
+  }
   // The byte response bypasses JSON serialization; describe it explicitly for code generation.
   const image = doc.paths?.["/api/chat/images/{service}/{id}"]?.get;
   if (image)
@@ -31,8 +101,30 @@ try {
       description: "Chat image",
       content: { "image/*": { schema: { type: "string", format: "binary" } } },
     };
+  const remux = doc.paths?.["/api/files/{fileId}/remux"]?.get;
+  if (!remux) throw new Error("Missing browser remux operation");
+  remux.responses["200"] = {
+    description:
+      "Fragmented MP4. Apply the first picture origin to part-local positions. A top-level free box prefixed VOK1 contains a JSON array of gaps {startMs,endMs} before the affected fragment.",
+    headers: Object.fromEntries(
+      Object.entries({
+        "X-Vokoma-Revision": "Effective source revision",
+        "X-Vokoma-Origin-Ms":
+          "Original first picture presentation timestamp in MP4 milliseconds",
+        "X-Vokoma-First-Ms":
+          "Part-local first video presentation time in this response",
+        "X-Vokoma-Duration-Ms": "Duration from original first picture",
+        "X-Vokoma-Codecs": "MSE codecs parameter for video/mp4",
+      }).map(([name, description]) => [
+        name,
+        { description, schema: { type: "string" as const } },
+      ]),
+    ),
+    content: { "video/mp4": { schema: { type: "string", format: "binary" } } },
+  };
+  const direct = doc.paths?.["/api/files/{fileId}/content"];
   const contents = [
-    doc.paths?.["/api/files/{fileId}/content"],
+    direct,
     doc.paths?.["/api/copies/{copyId}/content"],
     doc.paths?.["/api/previews/{previewId}/content"],
   ];
@@ -49,29 +141,29 @@ try {
             "One byte range. A header that does not parse or asks for several ranges is ignored. HEAD ignores Range.",
         },
       ];
+      const binary = { schema: { type: "string", format: "binary" } } as const;
+      const content: Record<string, typeof binary> = {
+        "application/octet-stream": binary,
+      };
+      if (route === direct?.get || route === direct?.head)
+        content["video/*"] = binary;
       route.responses = {
         ...route.responses,
-        200: {
-          description: "Full file",
-          content: {
-            "application/octet-stream": {
-              schema: { type: "string", format: "binary" },
-            },
-          },
-        },
-        206: {
-          description: "Partial file",
-          content: {
-            "application/octet-stream": {
-              schema: { type: "string", format: "binary" },
-            },
-          },
-        },
+        200: { description: "Full file", content },
+        206: { description: "Partial file", content },
       };
     }
   }
   for (const [route, description] of [
-    [doc.paths?.["/api/auth/logout"]?.post, "Device revoked"],
+    [
+      doc.paths?.[passkeyPrefix + "login/options"]?.post,
+      "Setup cancellation processed",
+    ],
+    [
+      doc.paths?.[passkeyPrefix + "login/verify"]?.post,
+      "Browser session cookie issued",
+    ],
+    [logout, "Device revoked and browser cookie expired for cookie requests"],
     [doc.paths?.["/api/copies/{copyId}/saved"]?.post, "Noted"],
     [doc.paths?.["/api/copies/{copyId}"]?.delete, "Withdrawn"],
   ] as const)

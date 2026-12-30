@@ -77,6 +77,9 @@ test("runtime image probes supported media and reports its stamped version", () 
         dataDirectory:'/tmp/data', account:{username:'fixture',passwordHash:'fixture'},
         tokenSecret:'fixture-secret-at-least-thirty-two-characters',copies:configSchema.shape.copies.parse(undefined),previews:configSchema.shape.previews.parse(undefined),roots:[]});
       try {
+        // Even a bundled image stays API-only without browserOrigin.
+        for (const url of ['/', '/login.html', '/sqlite3.wasm'])
+          assert.equal((await app.inject(url)).statusCode,404);
         const response = await app.inject('/api/server');
         assert.equal(response.statusCode,200);
         assert.equal(response.json().version, ${JSON.stringify(process.env.EXPECTED_VERSION ?? "0.0.0")});
