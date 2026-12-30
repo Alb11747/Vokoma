@@ -53,11 +53,15 @@ SQLite works on a separate memory copy. Each serialized flush compares it with t
 
 ### Browser playback
 
-Pass the same-origin `/api/files/{fileId}/content` URI to `open` without headers, user information, query or fragment. The server must authorize range requests with its HttpOnly cookie. The browser sends same-origin cookies even with the media element's anonymous CORS setting. The runner restricts media to the page origin. No loopback proxy is involved.
+Pass the same-origin `/api/files/{fileId}/content` URI to `open` without headers, user information, query or fragment. The server must authorize range requests with its HttpOnly cookie. The browser sends same-origin cookies even with the media element's anonymous CORS setting. The runner allows same-origin media and local blob URLs for MediaSource. No loopback proxy is involved.
 
 `open` settles when the first frame is available, loading fails, the source changes or the engine closes. Initial failure reports the original URI and a message. A later failure reports only a message. `failure` in `engine/browser_engine.dart` tells a format problem from a broken transfer and a timeout. A blocked autoplay request leaves playback available through a Play gesture. For resume, use `play: false` and supply `start`.
 
-Playback depends on the browser's container and codec support. There is no conversion or track picker. Chapters, audio filters and demuxer settings are unavailable. All seek modes use the browser's time seek. A step pauses and seeks by 1/30 second in either direction, so it can repeat or skip a frame.
+Pass the original `fileName` too. For .ts, .mts and .m2ts recordings WebEngine reads metadata and uses the [server remux protocol](../../server/README.md#browser-playback-of-transport-streams). Other files stay on direct playback. The browser needs MediaSource with the advertised H.264 and AAC codecs. Unsupported recordings offer the native app. A changed revision stops playback. Retry probes the new revision and starts from the last confirmed position.
+
+The player keeps both tracks on their source timeline and presents time relative to the first picture. It pauses fetch around 25 seconds ahead and trims back to about 15 seconds behind when more than 30 seconds accumulate. Actual byte use depends on bitrate, browser queues and keyframe spacing. Unbuffered seeks replace the stream. Only confirmed landings update history. Picture gaps signaled by the server are excluded from watch ranges, including when the browser reports continuous buffering. Gaps outside the responses fetched so far are unknown.
+
+There is no transcoding or track picker. Chapters, audio filters and demuxer settings are unavailable. All seek modes use the browser's time seek. A step pauses and seeks by 1/30 second in either direction, so it can repeat or skip a frame.
 
 The Chrome suite runs explicitly because it imports browser bindings. Generate its two fixtures from `apps/client` in a clean checkout with FFmpeg and libvpx. Flutter's test server serves them from `test/`.
 
@@ -65,6 +69,22 @@ The Chrome suite runs explicitly because it imports browser bindings. Generate i
 ffmpeg -nostdin -f lavfi -i testsrc2=size=160x90:rate=30 -t 2 -c:v libvpx -g 10 test/engine_fixture.webm
 printf 'invalid video' > test/engine_invalid.webm
 flutter test --platform chrome test/web_engine_chrome.dart
+```
+
+The offline remux gate uses the synthetic 102-second recording from the server test. From the repository root, generate all four clips before the test replaces the file or moves it to overflow storage. Choose a new output directory outside Git. Only the five playback headers are saved. The harness rejects mixed revisions and extra headers.
+
+```sh
+export WIRE="$(mktemp -d)/wire"
+(cd server && VOKOMA_REMUX_FIXTURES="$WIRE" pnpm exec tsx --test test/remux.test.ts)
+```
+
+Build the standalone test target in a disposable checkout. Run the browser phase separately with Playwright, a codec-capable Chrome and the generated WebM and pinned SQLite WASM in the test directory. The harness intercepts all requests. It exercises the real engine, controller, recorder and SQL store with an offline sync client.
+
+```sh
+cd apps/client
+flutter build web --no-web-resources-cdn --target test/remux_chrome.dart
+cd test
+CHROME=/path/to/chrome node remux.cjs
 ```
 
 ## Layout
@@ -111,6 +131,8 @@ target, so exact seeks landed up to one keyframe interval (2 s on Twitch
 recordings) late. `.ts` files get `hr-seek-demuxer-offset=3`, which makes exact
 seeks and back steps land on the right frame; see `hrSeekDemuxerOffsetFor` in
 `lib/engine/mpv_engine.dart` for the measurements. On Android a back step first tries offset 0, which was faster and more exact on the phone, and repeats with 3 if the position did not move back.
+
+**Direct seeks.** FFmpeg finds a time in a `.ts` file with up to 30 small reads, one after the other. With 0.5 to 1 s for each, reopening a recording took 24 s. On Windows, for `.ts` files from the server, a seek outside mpv's cache therefore jumps to the estimated place in the file, corrects that up to twice, waits until the target is in the cache and only then seeks exactly (`_seekDirectly` in the engine, `DirectSeek` for the estimate). mpv is paused during these steps, and position, playback state and the end of the seek are reported only for the whole. If a step does not work out, an ordinary seek follows. `MediaProxy` keeps the beginning and the last 256 KiB of the file, because both are read to open it, and loads them at the same time. It uses them only while the server's strong ETag, the size and the ranges match. Android keeps the ordinary seeks until this was measured on the phone. A pull request that changes the engine runs `windows-candidate.yml`, which plays a generated recording with slow requests on an unsigned Windows build and lists every request.
 
 **Touch seeks.** `SeekMode.responsive` is a keyframe seek in `.ts` files and in AV1 decoded in software at 1080p, and exact otherwise (`responsiveSeekMode` in the engine says why). `PlayerController.touchSeek`, also used for the arrow keys, sends one seek at a time and keeps only the newest target while one runs. Playback rests while the finger is on the seek bar.
 

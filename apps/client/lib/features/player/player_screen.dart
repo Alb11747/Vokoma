@@ -589,10 +589,19 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
               .catchError((Object error) => debugPrint('Could not read the metadata: ${error.runtimeType}')),
         );
       }
+      final stage = request?.target.part;
+      final offset = stage == null ? _controller.offset : Duration(milliseconds: stage.offsetMs);
+      final localStart = position - offset;
       var uri = _local;
       var headers = const <String, String>{};
       if (uri == null) {
-        final proxy = await MediaProxy.start(widget.api);
+        final proxy = await MediaProxy.start(
+          widget.api,
+          keepEndsOf: _engine is DirectSeekEngine && _engine.seeksDirectly(_file.name)
+              ? (fileId: _file.fileId, size: _file.sizeBytes)
+              : null,
+          startsLater: localStart > Duration.zero,
+        );
         if (outdated()) return unawaited(proxy.close());
         _proxy = proxy;
         uri = proxy.uriFor(_file.fileId);
@@ -602,9 +611,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
       // another one than its original.
       final name = _local?.pathSegments.last ?? _file.name;
       _uri = uri;
-      final stage = request?.target.part;
-      final offset = stage == null ? _controller.offset : Duration(milliseconds: stage.offsetMs);
-      await _engine.open(uri, httpHeaders: headers, fileName: name, play: false, start: position - offset);
+      await _engine.open(uri, httpHeaders: headers, fileName: name, play: false, start: localStart);
       if (outdated()) return;
       if (stage == null) _controller.opened(position);
       // Goes on with the next file, or ends with the engine, if this one

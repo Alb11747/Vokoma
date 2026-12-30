@@ -253,7 +253,7 @@ void main() {
   testWidgets('browses to a file and plays it on a click', (tester) async {
     final engine = await openVideo(tester);
     expect(engine.uri.toString(), content);
-    expect(engine.calls, ['open null 42']);
+    expect(engine.calls, ['open Episode 1.mp4 42']);
     expect(engine.playing, isFalse);
     expect(find.text('0:42 / 2:00'), findsOneWidget);
     expect(watch.calls, ['listed r1  0', 'listed r1 A & B 1', 'opened at 42']);
@@ -334,7 +334,7 @@ void main() {
 
     await tester.tap(find.text('Try again'));
     await tester.pumpAndSettle();
-    expect(engine.calls, ['open null 42', 'open null 42']);
+    expect(engine.calls, ['open Episode 1.mp4 42', 'open Episode 1.mp4 42']);
     expect(find.byTooltip('Play'), findsOneWidget);
   });
 
@@ -377,7 +377,7 @@ void main() {
 
       await tester.tap(find.text('Try again'));
       await tester.pumpAndSettle();
-      expect(engine.calls, ['open null 42', 'open null 42']);
+      expect(engine.calls, ['open Episode 1.mp4 42', 'open Episode 1.mp4 42']);
     });
   }
 
@@ -395,7 +395,7 @@ void main() {
     engine.failed = false;
     await tester.tap(find.text('Try again'));
     await tester.pumpAndSettle();
-    expect(engine.calls.last, 'open null 70');
+    expect(engine.calls.last, 'open Episode 1.mp4 70');
     expect(find.text('1:10 / 2:00'), findsOneWidget);
     expect(watch.calls.sublist(watch.calls.length - 3), ['opened at 42', 'closed false', 'opened at 70']);
   });

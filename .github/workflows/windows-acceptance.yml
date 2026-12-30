@@ -1,0 +1,122 @@
+# Checks a published Windows nightly on a throwaway runner. It starts after the
+# release is public and cannot hold it back. See tools/windows-acceptance/README.md.
+name: Windows acceptance
+
+on:
+  workflow_run:
+    workflows: [Release]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Published nightly, such as 0.1.1-nightly.31 (empty for the newest)
+        type: string
+  pull_request:
+    paths:
+      - tools/windows-acceptance/**
+      - .github/workflows/windows-acceptance.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-acceptance-${{ github.event.workflow_run.head_sha || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # The Windows image has no ffmpeg.
+  media:
+    # A manual release run can be a dry run, which publishes nothing.
+    if: >-
+      github.event_name != 'workflow_run' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_branch == 'main')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      version: ${{ steps.release.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Choose the published nightly
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_SHA: ${{ github.event.workflow_run.head_sha }}
+          # Pull requests keep to one nightly while it exists, to compare timings.
+          WANTED_VERSION: ${{ github.event_name == 'pull_request' && '0.1.1-nightly.31' || inputs.version }}
+        run: |
+          set -euo pipefail
+          version=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" | node tools/windows-acceptance/select-release.mjs)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "Published nightly: $version" | tee -a "$GITHUB_STEP_SUMMARY"
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg fonts-dejavu-core
+      - run: bash tools/windows-acceptance/media.sh "$RUNNER_TEMP/acceptance.ts"
+      # Only the generated video. Nothing recorded from a screen is uploaded.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: windows-acceptance-generated-video
+          path: ${{ runner.temp }}/acceptance.ts
+          retention-days: 1
+          if-no-files-found: error
+
+  windows:
+    needs: media
+    runs-on: windows-latest
+    timeout-minutes: 25
+    env:
+      VERSION: ${{ needs.media.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: windows-acceptance-generated-video
+          path: ${{ runner.temp }}/media
+      - uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1 # v5
+        with:
+          dotnet-version: '8.0.x'
+      - name: Build the driver
+        run: dotnet build tools/windows-acceptance/Acceptance.csproj -c Release -o "$env:RUNNER_TEMP/driver"
+      # Public files, so no token is used.
+      - name: Download the published release
+        shell: bash
+        run: |
+          mkdir "$RUNNER_TEMP/release"
+          for file in update.json update.json.sig "Vokoma-$VERSION-full.nupkg" Vokoma-win-Portable.zip; do
+            curl --fail --silent --show-error --location --retry 3 --output "$RUNNER_TEMP/release/$file" \
+              "https://github.com/$GITHUB_REPOSITORY/releases/download/nightly-$VERSION/$file"
+          done
+      - name: Verify the signature and the hash
+        shell: bash
+        run: node tools/windows-acceptance/verify-release.mjs "$RUNNER_TEMP/release" "$VERSION"
+      - name: Compare the portable app with the signed package, then extract it
+        shell: bash
+        run: |
+          "$RUNNER_TEMP/driver/Acceptance.exe" extract "$RUNNER_TEMP/release/Vokoma-win-Portable.zip" \
+            "$RUNNER_TEMP/release/Vokoma-$VERSION-full.nupkg" "$RUNNER_TEMP/app"
+      - name: Restrict the released app to the IPv4 loopback fixture
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exe = (Resolve-Path "$env:RUNNER_TEMP/app/vokoma.exe").Path
+          if (Get-NetFirewallProfile -PolicyStore ActiveStore | Where-Object Enabled -ne 'True') {
+            throw 'Windows Firewall must be active before launching the app'
+          }
+          $name = "VokomaAcceptance-$env:GITHUB_RUN_ID"
+          New-NetFirewallRule -Name $name -DisplayName $name -Program $exe -Profile Any `
+            -Direction Outbound -Action Block -Enabled True `
+            -RemoteAddress '0.0.0.0-127.0.0.0','127.0.0.2-255.255.255.255','::/1','8000::/1' | Out-Null
+          $rule = Get-NetFirewallRule -PolicyStore ActiveStore -Name $name
+          if ($rule.Enabled -ne 'True' -or $rule.Action -ne 'Block' -or $rule.Direction -ne 'Outbound') {
+            throw 'App isolation rule is inactive'
+          }
+      - name: Play, seek, chat, progress and picture-in-picture
+        shell: bash
+        timeout-minutes: 12
+        run: |
+          "$RUNNER_TEMP/driver/Acceptance.exe" run "$RUNNER_TEMP/app" "$RUNNER_TEMP/media/acceptance.ts"

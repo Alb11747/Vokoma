@@ -1,0 +1,317 @@
+import assert from "node:assert/strict";
+import { execFileSync, spawnSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import {
+  mkdir,
+  mkdtemp,
+  rm,
+  stat,
+  utimes,
+  writeFile,
+  rename,
+  readFile,
+} from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
+import { test } from "node:test";
+import argon2 from "argon2";
+import { buildApp } from "../src/app.js";
+import { configSchema } from "../src/config.js";
+import { patience } from "../src/media/ffmpeg.js";
+import { remuxArgs, revision, startupBudget } from "../src/media/remux.js";
+import { boxes } from "../src/media/fragment.js";
+import { Readable } from "node:stream";
+
+test("fragment reader handles split headers and streams large mdat", async () => {
+  const payload = Buffer.alloc(2000000);
+  payload.writeUInt32BE(payload.length);
+  payload.write("mdat", 4);
+  const parts = await Array.fromAsync(
+    boxes(
+      Readable.from([
+        payload.subarray(0, 3),
+        payload.subarray(3, 99),
+        payload.subarray(99),
+      ]),
+    ),
+  );
+  assert.equal(parts[1]?.data.length, 91);
+  assert.deepEqual(Buffer.concat(parts.map((b) => b.data)), payload);
+  await assert.rejects(
+    Array.fromAsync(boxes(Readable.from([payload.subarray(0, 99)]))),
+    /Unsupported/,
+  );
+});
+
+test("browser TS playback retains PTS, audio lead and gaps through local and overflow seeks", async (t) => {
+  const scratch = await mkdtemp(path.join(tmpdir(), "remux-"));
+  t.after(() => rm(scratch, { recursive: true, force: true }));
+  const root = path.join(scratch, "media"),
+    mount = path.join(scratch, "overflow"),
+    inventoryFile = path.join(scratch, "inventory.json");
+  await mkdir(root);
+  await mkdir(mount);
+  const name = "generated.ts",
+    file = path.join(root, name);
+  // Non-zero MPEG clock, audio lead, irregular GOPs, reordered pictures,
+  // and a 12s gap at 30s in both streams.
+  execFileSync("ffmpeg", [
+    "-v",
+    "error",
+    "-f",
+    "lavfi",
+    "-i",
+    "testsrc2=s=240x136:r=25:d=90",
+    "-f",
+    "lavfi",
+    "-i",
+    "sine=sample_rate=48000:duration=90",
+    "-vf",
+    "setpts=PTS+0.32/TB+12/TB*gte(T\\,30)",
+    "-af",
+    "asetpts=PTS+12/TB*gte(T\\,30)",
+    "-fps_mode",
+    "passthrough",
+    "-c:v",
+    "libx264",
+    "-threads",
+    "1",
+    "-preset",
+    "veryfast",
+    "-b:v",
+    "900k",
+    "-g",
+    "115",
+    "-bf",
+    "3",
+    "-x264-params",
+    "scenecut=0:open-gop=0:b-adapt=0",
+    "-force_key_frames",
+    "1.92,6.04,28.2,42.32,60.64,85.52",
+    "-c:a",
+    "aac",
+    "-muxdelay",
+    "0",
+    "-output_ts_offset",
+    "73",
+    file,
+  ]);
+  await utimes(file, 10, 10);
+  const { size, mtimeNs } = await stat(file, { bigint: true });
+  await writeFile(
+    inventoryFile,
+    JSON.stringify({
+      version: 1,
+      recordings: [
+        {
+          original_path: file,
+          relative_path: name,
+          drive_path: name,
+          size_bytes: Number(size),
+          mtime_ns: String(mtimeNs),
+          sha256: "a".repeat(64),
+        },
+      ],
+    }),
+  );
+  const origin = "https://example.invalid";
+  const password = randomUUID();
+  const app = await buildApp(
+    configSchema.parse({
+      browserOrigin: origin,
+      account: {
+        username: "fixture",
+        passwordHash: await argon2.hash(password),
+      },
+      tokenSecret: randomUUID(),
+      dataDirectory: path.join(scratch, "data"),
+      roots: [
+        {
+          id: "s",
+          name: "Streams",
+          kind: "stream",
+          path: root,
+          overflow: { mountPath: mount, inventoryFile },
+        },
+      ],
+    }),
+  );
+  t.after(() => app.close());
+  const login = await app.inject({
+    url: "/api/auth/login",
+    method: "POST",
+    headers: { origin, "content-type": "application/x-www-form-urlencoded" },
+    payload: new URLSearchParams({ username: "fixture", password }).toString(),
+  });
+  const headers = {
+    cookie: String(login.headers["set-cookie"]).split(";")[0]!,
+  };
+  const list = await app.inject({ url: "/api/roots/s/entries", headers });
+  const base = "/api/files/" + list.json().entries[0].fileId;
+  let m = (await app.inject({ url: base, headers })).json();
+  assert.equal(m.tsClock.originMs, 73320);
+  assert.ok(m.remuxRevision);
+  assert.equal(
+    revision({ ...m, video: { ...m.video, pixelFormat: "yuv420p10le" } }, "x"),
+    undefined,
+  );
+  assert.equal(revision({ ...m, audioTracks: [] }, "x"), undefined);
+  const url = (ms: number) =>
+    base + "/remux?startMs=" + ms + "&revision=" + m.remuxRevision;
+  const get = (ms: number) => app.inject({ url: url(ms), headers });
+  assert.equal((await app.inject({ url: url(0) })).statusCode, 401);
+  assert.equal((await get(-1)).statusCode, 400);
+  assert.equal((await get(105000)).statusCode, 400);
+  async function check(ms: number) {
+    const res = await get(ms);
+    assert.equal(
+      res.statusCode,
+      200,
+      res.rawPayload.subarray(0, 200).toString(),
+    );
+    assert.equal(res.headers["x-vokoma-revision"], m.remuxRevision);
+    assert.equal(Number(res.headers["x-vokoma-origin-ms"]), 73320);
+    assert.match(
+      String(res.headers["x-vokoma-codecs"]),
+      /^avc1\.[0-9a-f]{6}, mp4a.40.2$/,
+    );
+    assert.ok(
+      Math.abs(Number(res.headers["x-vokoma-duration-ms"]) - 102000) < 50,
+    );
+    const first = Number(res.headers["x-vokoma-first-ms"]);
+    assert.ok(first <= ms && first >= ms - 30000);
+    const out = path.join(scratch, "clip.mp4");
+    await writeFile(out, res.rawPayload);
+    const packets = JSON.parse(
+      execFileSync(
+        "ffprobe",
+        [
+          "-v",
+          "error",
+          "-show_packets",
+          "-show_entries",
+          "packet=stream_index,pts_time,flags",
+          "-of",
+          "json",
+          out,
+        ],
+        { maxBuffer: 4000000 },
+      ).toString(),
+    ).packets as { stream_index: number; pts_time: string; flags: string }[];
+    const video = packets.filter((p) => p.stream_index === 0);
+    assert.ok(video[0]!.flags.startsWith("K"));
+    assert.ok(Math.abs(Number(video[0]!.pts_time) * 1000 - 73320 - first) < 1);
+    assert.ok(
+      video.some(
+        (p) =>
+          Math.abs(
+            Number(p.pts_time) * 1000 - 73320 - (ms === 36000 ? 42000 : ms),
+          ) < 40,
+      ),
+    );
+    if (!ms)
+      assert.ok(
+        Math.abs(
+          Number(packets.find((p) => p.stream_index === 1)!.pts_time) -
+            72.978667,
+        ) < 0.001,
+      );
+    if (ms < 42000)
+      assert.ok(
+        res.rawPayload.includes('freeVOK1[{"startMs":30000,"endMs":42000}]'),
+      );
+    return res;
+  }
+  // Capture the complete Chrome set before replacing or moving the file.
+  // Later checks deliberately exercise different revisions of these bytes.
+  const wire = process.env.VOKOMA_REMUX_FIXTURES;
+  if (wire) await mkdir(wire);
+  for (const ms of wire ? [0, 36000, 86600, 12700] : [0, 36000]) {
+    const res = await check(ms);
+    if (!wire) continue;
+    const fields: Record<string, string> = {};
+    for (const key of [
+      "x-vokoma-revision",
+      "x-vokoma-codecs",
+      "x-vokoma-origin-ms",
+      "x-vokoma-first-ms",
+      "x-vokoma-duration-ms",
+    ]) {
+      const value = res.headers[key];
+      assert.ok(typeof value === "string" || typeof value === "number");
+      fields[key] = String(value);
+    }
+    await writeFile(path.join(wire, ms + ".mp4"), res.rawPayload);
+    await writeFile(
+      path.join(wire, ms + ".json"),
+      JSON.stringify({ headers: fields }),
+    );
+  }
+  // Measure demuxer I/O for a distant seek, stopping at a short output window.
+  const args = remuxArgs(m, 80000);
+  args[args.indexOf("error")] = "verbose";
+  args[args.indexOf("/proc/self/fd/3")] = file;
+  args.splice(-1, 0, "-to", "157");
+  const run = spawnSync("ffmpeg", args, { maxBuffer: 4000000 });
+  assert.equal(run.status, 0);
+  const read = Number(
+    /Statistics: (\d+) bytes read/.exec(run.stderr.toString())?.[1],
+  );
+  assert.ok(read < Number(size) / 2, String(read));
+  // A paused fetch must backpressure the encoder. Replacing a fetch must reap
+  // the blocked child even when the browser has consumed only the headers.
+  const address = await app.listen({ host: "127.0.0.1", port: 0 });
+  const children = async () =>
+    (await readFile(`/proc/self/task/${process.pid}/children`, "utf8")).trim();
+  const before = await children();
+  const stalled = patience.stalled;
+  t.after(() => {
+    patience.stalled = stalled;
+  });
+  patience.stalled = 400;
+  for (const seek of [0, 5000, 2000]) {
+    const response = await fetch(address + url(seek), { headers });
+    assert.equal(response.status, 200);
+    await sleep(seek ? 100 : 900);
+    assert.notEqual(await children(), before);
+    if (!seek) {
+      const resumed = await response.arrayBuffer();
+      assert.ok(resumed.byteLength > Number(size) / 2);
+    } else await response.body!.cancel();
+    for (let i = 0; i < 100 && (await children()) !== before; i++)
+      await sleep(10);
+    assert.equal(await children(), before);
+  }
+  patience.stalled = stalled;
+  // Identical size and mtime, different descriptor identity.
+  await rename(file, path.join(scratch, "old"));
+  await writeFile(file, await readFile(path.join(scratch, "old")));
+  await utimes(file, 10, 10);
+  assert.equal((await get(0)).statusCode, 409);
+  m = (await app.inject({ url: base, headers })).json();
+  await rename(file, path.join(mount, name));
+  assert.equal((await get(0)).statusCode, 409);
+  m = (await app.inject({ url: base, headers })).json();
+  assert.equal(m.tsClock, undefined);
+  // Exercise the production path without a test-only output cutoff. A
+  // deliberately tiny allowance must fail before sending a partial 200.
+  const budget = startupBudget.bytes;
+  try {
+    startupBudget.bytes = 1;
+    assert.equal((await get(86600)).statusCode, 422);
+    startupBudget.bytes = Number(size) / 2;
+    await check(86600);
+  } finally {
+    startupBudget.bytes = budget;
+  }
+  await check(12700);
+  const index = await readFile(inventoryFile, "utf8");
+  await writeFile(inventoryFile, index.replace("a".repeat(64), "b".repeat(64)));
+  assert.equal((await get(0)).statusCode, 409);
+  await rename(path.join(mount, name), file);
+  await utimes(file, 1, 1);
+  assert.equal((await get(0)).statusCode, 409);
+  await rename(file, path.join(scratch, "offline"));
+  assert.equal((await get(0)).statusCode, 503);
+});

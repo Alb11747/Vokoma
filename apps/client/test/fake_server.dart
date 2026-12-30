@@ -25,6 +25,12 @@ class FakeServer {
   /// The bytes of file `f1`.
   Uint8List content = Uint8List.fromList(List.generate(256 * 1024, (i) => i % 251));
 
+  /// The bytes of file `f2`, with the same ETag as `f1`.
+  Uint8List? otherContent;
+
+  /// The version of [content], sent as its ETag. Null like an older server.
+  String? etag;
+
   final validAccess = <String>{};
   String? validRefresh;
   int refreshCalls = 0;
@@ -35,8 +41,8 @@ class FakeServer {
   // new refresh token (and a new access token) until that one is used.
   String? _previousRefresh;
 
-  /// Every request: method, full URI, Authorization and Accept-Encoding.
-  final requests = <({String method, Uri uri, String? auth, String? acceptEncoding})>[];
+  /// Every request: method, full URI, Authorization, Accept-Encoding and Range.
+  final requests = <({String method, Uri uri, String? auth, String? acceptEncoding, String? range})>[];
 
   /// Every sync request that arrived, with its body.
   final syncRequests = <Map<String, dynamic>>[];
@@ -106,6 +112,7 @@ class FakeServer {
       uri: request.uri,
       auth: auth,
       acceptEncoding: request.headers.value('accept-encoding'),
+      range: request.headers.value('range'),
     ));
     final path = request.uri.path;
     final res = request.response;
@@ -200,7 +207,8 @@ class FakeServer {
       return res.close();
     }
 
-    if (path == '/api/files/f1/content') return _content(request);
+    if (path == '/api/files/f1/content') return _content(request, content);
+    if (path == '/api/files/f2/content') return _content(request, otherContent!);
 
     if (path == '/api/diagnostics/benchmark' && request.method == 'POST') {
       benchmarkUploads.add(await _body(request));
@@ -279,10 +287,14 @@ class FakeServer {
     'ranges': [for (final r in item.ranges) r.toJson()],
   };
 
-  Future<void> _content(HttpRequest request) async {
+  Future<void> _content(HttpRequest request, Uint8List content) async {
     final res = request.response;
     var start = 0, end = content.length - 1;
-    final range = RegExp(r'^bytes=(\d+)-(\d*)$').firstMatch(request.headers.value('range') ?? '');
+    final condition = request.headers.value('if-range');
+    final range = condition != null && condition != etag
+        ? null
+        : RegExp(r'^bytes=(\d+)-(\d*)$').firstMatch(request.headers.value('range') ?? '');
+    if (etag case final etag?) res.headers.set('etag', etag);
     res.headers.set('accept-ranges', 'bytes');
     res.headers.contentType = ContentType.binary;
     if (range != null) {

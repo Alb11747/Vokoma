@@ -7,10 +7,11 @@ import 'package:web/web.dart' as web;
 
 import 'browser_engine.dart';
 import 'player_engine.dart';
+import 'remux.dart';
 
-/// Browser playback of the original response. The server must accept the
+/// Browser playback of direct files and remuxed recordings. The server must accept the
 /// same-origin session cookie on every range request. No script reads it.
-class WebEngine implements BrowserEngine {
+class WebEngine implements BrowserEngine, TransportPlayback {
   final _surface = ValueNotifier<web.HTMLVideoElement?>(null);
   final _events = StreamController<_Snapshot>.broadcast();
   final _errors = StreamController<({int generation, Uri? failed, String message})>.broadcast();
@@ -45,6 +46,18 @@ class WebEngine implements BrowserEngine {
       throw ArgumentError('The media must be on the same origin as the player.');
     }
 
+    final transport = RegExp(r'\.(ts|m2ts|mts)$', caseSensitive: false).hasMatch(fileName ?? '');
+    return _load(uri, url.href, start, play, transport: transport);
+  }
+
+  Future<void> _load(
+    Uri uri,
+    String href,
+    Duration start,
+    bool play, {
+    required bool transport,
+    Remux? previous,
+  }) async {
     _generation++;
     _failure = null;
     _source?.close();
@@ -66,13 +79,40 @@ class WebEngine implements BrowserEngine {
         'Video did not load. Check the connection and session, or try the native app.',
       );
     });
-    video.src = url.href;
+    if (transport) {
+      final remux = source.remux = Remux(video, uri, start, previous?.revision);
+      if (previous != null) {
+        remux.duration = previous.duration;
+        remux.gaps.addAll(previous.gaps);
+      }
+      unawaited(_stream(source, remux));
+    } else {
+      video.src = href;
+    }
     _emit();
     // Start inside the initiating gesture. Waiting for metadata first can
     // lose permission to play audio. A blocked play leaves the file paused.
-    if (play) unawaited(this.play());
+    if (play && !transport) unawaited(this.play());
     await source.opened.future;
+    if (play && transport && source == _source && source.playRequest == 0) unawaited(this.play());
   }
+
+  Future<void> _stream(_Source source, Remux remux) async {
+    try {
+      await remux.run();
+    } on UnsupportedError {
+      _fail(source, PlaybackFailure.format, 'Unsupported recording. Try the native app.');
+    } catch (_) {
+      _fail(source, PlaybackFailure.transfer, 'Recording interrupted or changed. Retry to reload.');
+    }
+  }
+
+  @override
+  bool get remuxing => _source?.remux != null;
+  @override
+  bool get settled => _source?.opened.isCompleted == true && _source?.seek == null && !_source!.video.seeking;
+  @override
+  List<({int startMs, int endMs})> get gaps => _source?.remux?.gaps ?? const [];
 
   void _onEvent(_Source source, String event) {
     if (source != _source) return;
@@ -91,9 +131,29 @@ class WebEngine implements BrowserEngine {
       _fail(source, failure, message);
       return;
     }
+    final remux = source.remux;
     if (event == 'loadedmetadata') {
       source.metadataLoaded = true;
-      if (source.start > Duration.zero) video.currentTime = _seconds(source.start);
+      if (remux != null) {
+        video.currentTime = remux.origin + remux.landing(_seconds(source.start));
+      } else if (source.start > Duration.zero) {
+        video.currentTime = _seconds(source.start);
+      }
+    }
+    if (remux != null && source.metadataLoaded) {
+      final now = video.currentTime - remux.origin;
+      final next = remux.landing(now);
+      if (next > now + 0.000001) {
+        if (settled && playing) {
+          for (final gap in gaps) {
+            if (gap.startMs <= now * 1000 && gap.endMs > now * 1000) {
+              _emit(boundary: Duration(milliseconds: gap.startMs));
+              break;
+            }
+          }
+        }
+        video.currentTime = remux.origin + next;
+      }
     }
     // The browser may already be buffering again when it delivers seeked.
     // Remember that event until data is available, even if it arrives later.
@@ -129,6 +189,10 @@ class WebEngine implements BrowserEngine {
     final source = _source;
     if (source == null) return;
     final request = ++source.playRequest;
+    if (source.remux != null && !source.opened.isCompleted) {
+      await source.opened.future;
+      if (source != _source || request != source.playRequest) return;
+    }
     try {
       await source.video.play().toDart;
     } catch (_) {
@@ -166,7 +230,17 @@ class WebEngine implements BrowserEngine {
     await source.opened.future;
     if (source != _source || expired?.call() == true) return false;
     final video = source.video;
-    final seconds = _seconds(target);
+    var seconds = _seconds(target);
+    final remux = source.remux;
+    if (remux != null) {
+      if (!remux.contains(seconds)) {
+        final ms = (seconds * 1000).round().clamp(0, remux.duration.inMilliseconds - 1);
+        final generation = _generation + 1;
+        await _load(source.uri, '', Duration(milliseconds: ms), playing, transport: true, previous: remux);
+        return generation == _generation && settled;
+      }
+      seconds = remux.origin + remux.landing(seconds);
+    }
     source.finishSeek(false);
     if (!video.seeking && video.currentTime == seconds) return false;
     final done = source.seek = Completer<bool>();
@@ -249,9 +323,17 @@ class WebEngine implements BrowserEngine {
   @override
   Future<Duration> currentPosition() async => position;
   @override
-  Duration get position => _time(_source?.video.currentTime);
+  Duration get position {
+    final source = _source;
+    if (source == null) return Duration.zero;
+    final remux = source.remux;
+    if (remux == null) return _time(source.video.currentTime);
+    if (!source.opened.isCompleted) return source.start;
+    return _time(remux.landing(source.video.currentTime - remux.origin));
+  }
+
   @override
-  Duration get duration => _time(_source?.video.duration);
+  Duration get duration => _source?.remux?.duration ?? _time(_source?.video.duration);
   @override
   bool get playing {
     final video = _source?.video;
@@ -283,15 +365,15 @@ class WebEngine implements BrowserEngine {
     return Size(video.videoWidth.toDouble(), video.videoHeight.toDouble());
   }
 
-  void _emit() {
+  void _emit({Duration? boundary}) {
     if (_disposed) return;
     _events.add((
       generation: _generation,
-      position: position,
+      position: boundary ?? position,
       duration: duration,
       state: state,
       playing: playing,
-      seeking: _source?.video.seeking ?? false,
+      seeking: remuxing ? !settled : _source?.video.seeking ?? false,
       speed: speed,
       muted: muted,
       size: videoSize,
@@ -302,7 +384,8 @@ class WebEngine implements BrowserEngine {
   Stream<_Snapshot> get _current => _events.stream.where((event) => event.generation == _generation);
 
   @override
-  Stream<Duration> get positionStream => _current.map((s) => s.position).distinct();
+  Stream<Duration> get positionStream =>
+      _current.where((s) => !remuxing || !s.seeking).map((s) => s.position).distinct();
   @override
   Stream<Duration> get durationStream => _current.map((s) => s.duration).distinct();
   @override
@@ -379,6 +462,7 @@ class _Source {
   final Duration start;
   final video = web.HTMLVideoElement();
   final opened = Completer<void>();
+  Remux? remux;
   bool metadataLoaded = false;
   bool seeked = false;
   Completer<bool>? seek;
@@ -417,6 +501,7 @@ class _Source {
   }
 
   void close() {
+    remux?.close();
     timeout?.cancel();
     for (final event in _events) {
       video.removeEventListener(event, _listener);

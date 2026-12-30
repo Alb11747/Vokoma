@@ -27,6 +27,7 @@ void main() {
   Completer<void>? answer;
   late PlayerSettings settings;
   late FakeEngine engine;
+  late SyncClient sync;
   final activations = <int>[];
   var failHook = false;
 
@@ -67,8 +68,7 @@ void main() {
         ..session = StoredSession(server: Uri.https('media.example'), refreshToken: 'r', deviceId: 'd', username: 'u'),
       client: MockClient((_) async => throw http.ClientException('offline')),
     );
-    final sync = SyncClient(api!, NativeWatchStore.inMemory());
-    addTearDown(sync.close);
+    sync = SyncClient(api!, NativeWatchStore.inMemory());
     await tester.pumpWidget(
       MaterialApp(
         home: PlayerScreen(
@@ -88,6 +88,8 @@ void main() {
 
   Future<void> close(WidgetTester tester) async {
     await tester.pumpWidget(const SizedBox.shrink());
+    // Cancel offline retries before Flutter checks for pending timers.
+    sync.close();
     await tester.pump(const Duration(seconds: 1));
   }
 
@@ -159,9 +161,7 @@ void main() {
   testWidgets('editing suspends interception even on the current route', (tester) async {
     await show(tester);
     final first = activations.single;
-    final editor = OverlayEntry(
-      builder: (_) => const Material(child: TextField()),
-    );
+    final editor = OverlayEntry(builder: (_) => const Material(child: TextField()));
     Overlay.of(tester.element(find.byType(PlayerScreen))).insert(editor);
     await tester.pump();
     await tester.showKeyboard(find.byType(TextField));

@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/foundation.dart';
 import 'package:sqlite3/common.dart';
 
+import '../../engine/browser_engine.dart';
 import '../../sync/sync_client.dart';
 import '../../sync/watch_state.dart';
 import 'player_controller.dart';
@@ -17,6 +18,7 @@ class WatchRecorder {
     // Read before subscribing so a storage error cannot strand listeners.
     _showRanges();
     _controller.onSeek = _onSeek;
+    _controller.seekTarget.addListener(_landed);
     _subscriptions = [
       engine.positionStream.listen((position) {
         if (!_live || _controller.timeline != null && _controller.scrubbing) return;
@@ -27,7 +29,11 @@ class WatchRecorder {
         if (!engine.playing && _touched) _saveSoon();
       }),
       engine.seekingStream.listen((seeking) {
-        if (_recording) _tracker.seeking = seeking;
+        if (!_recording) return;
+        _tracker.seeking = seeking;
+        if (!seeking && _transport != null && _live && _transport!.settled) {
+          _tracker.position(_controller.globalSample(engine.position), playing: engine.playing, speed: engine.speed);
+        }
       }),
       engine.playingStream.listen(_onPlaying),
     ];
@@ -65,6 +71,8 @@ class WatchRecorder {
   /// Whether the user did anything. Only opening a video, as the app does on
   /// its start, must not make it the last one played.
   bool _touched = false;
+  TransportPlayback? _transport;
+  Duration? _jumpFrom;
   Duration? _saved;
   String? _savedOwner;
 
@@ -74,6 +82,11 @@ class WatchRecorder {
   /// Call when the file is open at its start position. Before that the engine
   /// reports positions that mean nothing, such as 0.
   void start() {
+    final engine = _controller.engine;
+    _transport = switch (engine) {
+      TransportPlayback transport when transport.remuxing => transport,
+      _ => null,
+    };
     _tracker.reset();
     _recording = true;
     if (_controller.engine.playing) _onPlaying(true);
@@ -112,9 +125,25 @@ class WatchRecorder {
     }
   }
 
+  void _landed() {
+    if (_transport != null && _controller.seekTarget.value == null) save();
+  }
+
   void _onSeek(Duration from, Duration to, {required bool scrubbing}) {
     if (!_live) return;
     _touched = true;
+    if (_transport != null) {
+      // A requested TS position may be in a gap or fail to load entirely.
+      // Close the current interval. Save only the actual landing after settle.
+      if (scrubbing) {
+        _jumpFrom = null;
+      } else {
+        _jumpFrom ??= from;
+      }
+      _tracker.scrub();
+      _saveSoon();
+      return;
+    }
     scrubbing ? _tracker.scrub(to) : _tracker.jump(from, to, absolute: _controller.timeline != null);
     // While the finger moves nothing is saved: the user may still go back.
     if (!scrubbing) save(at: to);
@@ -141,8 +170,34 @@ class WatchRecorder {
   void _save({Duration? at}) {
     if (!_live || !_touched) return;
     final timeline = _controller.timeline;
-    final position = at ?? (timeline == null ? _controller.position : _controller.actualPosition);
-    final seen = [..._unsaved, ..._tracker.take()];
+    if (_transport != null && (!_transport!.settled || _controller.seekTarget.value != null)) return;
+    final position = _transport == null
+        ? at ?? (timeline == null ? _controller.position : _controller.actualPosition)
+        : _controller.globalSample(_controller.engine.position);
+    var seen = [..._unsaved, ..._tracker.take()];
+    if (_jumpFrom case final from?) {
+      _jumpFrom = null;
+      if (position > from && position - from <= WatchTracker.maxSkim) {
+        seen.add((startMs: from.inMilliseconds, endMs: position.inMilliseconds, kind: RangeKind.skimmed));
+      }
+    }
+    // Chrome can report a continuous buffered range across missing pictures,
+    // even if a throttled tab receives no events during the entire gap.
+    if (_transport case final transport?) {
+      for (final local in transport.gaps) {
+        final offset = _controller.offset.inMilliseconds;
+        final gap = (startMs: local.startMs + offset, endMs: local.endMs + offset);
+        seen = [
+          for (final range in seen)
+            if (range.endMs <= gap.startMs || range.startMs >= gap.endMs)
+              range
+            else ...[
+              if (range.startMs < gap.startMs) (startMs: range.startMs, endMs: gap.startMs, kind: range.kind),
+              if (range.endMs > gap.endMs) (startMs: gap.endMs, endMs: range.endMs, kind: range.kind),
+            ],
+        ];
+      }
+    }
     if (seen.isEmpty && position == _saved && _savedOwner == _controller.activePart?.itemId) return;
     try {
       if (timeline == null) {
@@ -188,6 +243,7 @@ class WatchRecorder {
   void dispose() {
     saveAndSend();
     _recording = false;
+    _controller.seekTarget.removeListener(_landed);
     _controller.onSeek = null;
     _settle?.cancel();
     _stopTimers();

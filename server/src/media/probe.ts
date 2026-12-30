@@ -13,6 +13,8 @@ const stream = z.object({
   codec_name: z.string().default("unknown"),
   width: z.number().optional(),
   height: z.number().optional(),
+  profile: z.string().optional(),
+  start_time: z.string().optional(),
   pix_fmt: z.string().optional(),
   avg_frame_rate: z.string().optional(),
   channels: z.number().optional(),
@@ -30,6 +32,7 @@ const stream = z.object({
 });
 const probeSchema = z.object({
   format: z.object({
+    start_time: z.string().optional(),
     format_name: z.string().default("unknown"),
     duration: z.string().optional(),
   }),
@@ -55,20 +58,32 @@ export async function probe(
   /** Called in the same transaction after a new result was stored. */
   onStored: () => void,
   effective?: { size: bigint; mtimeNs: bigint },
+  identity?: string,
+  needClock = false,
 ): Promise<Metadata> {
   const stat = effective ?? (await handle.stat({ bigint: true }));
   if (
     row.probe &&
     row.size === Number(stat.size) &&
     row.mtime === stat.mtimeNs.toString()
-  )
-    return metadataSchema.parse(JSON.parse(row.probe));
-  const key = `${row.id}:${stat.size}:${stat.mtimeNs}`;
+  ) {
+    const stored = JSON.parse(row.probe);
+    const cached = metadataSchema.parse(stored);
+    // Only a browser remux needs to upgrade an old TS probe.
+    if (
+      cached.container !== "mpegts" ||
+      (cached.tsClock === undefined
+        ? !needClock
+        : stored.clockIdentity === identity)
+    )
+      return cached;
+  }
+  const key = `${row.id}:${stat.size}:${stat.mtimeNs}:${identity}`;
   let pending = inFlight.get(key);
   if (!pending) {
-    pending = limit(() => run(db, row, handle, stat, onStored)).finally(() =>
-      inFlight.delete(key),
-    );
+    pending = limit(() =>
+      run(db, row, handle, stat, onStored, identity),
+    ).finally(() => inFlight.delete(key));
     inFlight.set(key, pending);
   }
   return pending;
@@ -79,6 +94,7 @@ async function run(
   handle: FileHandle,
   stat: { size: bigint; mtimeNs: bigint },
   onStored: () => void,
+  identity?: string,
 ) {
   const output = await new Promise<string>((resolve, reject) => {
     // Inherit only this read-only descriptor. ffprobe never resolves the library path again.
@@ -134,7 +150,18 @@ async function run(
     default: s.disposition?.default === 1,
     forced: s.disposition?.forced === 1,
   });
+  const originMs = Number(video?.start_time) * 1000;
+  const leadMs = originMs - Number(p.format.start_time) * 1000;
   const result = metadataSchema.parse({
+    tsClock:
+      p.format.format_name !== "mpegts"
+        ? undefined
+        : Number.isFinite(leadMs) &&
+            originMs >= 0 &&
+            leadMs >= 0 &&
+            p.streams.find((s) => s.codec_type === "audio")?.profile === "LC"
+          ? { originMs, leadMs }
+          : null,
     fileId: row.id,
     name: path.posix.basename(row.path),
     sizeBytes: Number(stat.size),
@@ -173,7 +200,11 @@ async function run(
     db.prepare("UPDATE media_file SET size=?,mtime=?,probe=? WHERE id=?").run(
       Number(stat.size),
       stat.mtimeNs.toString(),
-      JSON.stringify(result),
+      JSON.stringify(
+        result.container === "mpegts"
+          ? { ...result, clockIdentity: identity }
+          : result,
+      ),
       row.id,
     );
     onStored();
