@@ -291,7 +291,12 @@ test("browser TS playback retains PTS, audio lead and gaps through local and ove
   for (const seek of [0, 5000, 2000]) {
     // Node fetch overwrites Host. Preserve the proxy authority on this socket.
     const response = await new Promise<IncomingMessage>((resolve, reject) => {
-      httpGet(address + url(seek), { headers }, resolve).on("error", reject);
+      // A reused TCP connection can buffer the next clip after the first
+      // transfer grows its window. Start each paused reader on a fresh socket.
+      httpGet(address + url(seek), { headers, agent: false }, resolve).on(
+        "error",
+        reject,
+      );
     });
     assert.equal(response.statusCode, 200);
     await sleep(seek ? 100 : 900);
