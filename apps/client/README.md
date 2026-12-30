@@ -49,7 +49,11 @@ SQLite works on a separate memory copy. Each serialized flush compares it with t
 
 ### Signing in
 
-`web/login.html` is a plain form without any script, so password managers work and the app never sees the password. It posts `username` and `password` to `/api/auth/login`, which redirects to `/`. The proxy must serve the build and the API on one origin, at its root, without a `no-referrer` policy, which would hide the Origin header from the server. After a refused sign-in the server is to redirect to `/login.html#invalid` or, after too many attempts, `/login.html#limited`. Each shows a fixed message through CSS `:target`.
+`web/login.html` uses the packaged local SimpleWebAuthn helper. Open the plain sign-in page, choose Set up a passkey and enter the separate one-use code. Confirm the new passkey before returning to the player. For later visits, choose Sign in with a passkey. The browser sends its HttpOnly session cookie automatically. No password or session token passes through Flutter. See the [server guide](../../server/README.md#browser-access) for proxy and enrollment requirements. The browser database stays bound to its original device. Confirmed history comes back from sync after a new login. Pending changes from another device are never replayed.
+
+Before signing in or confirming a new key, choose whether to continue or return to the player to sync the active session first. If another tab owns history, sync there. To resume confirmation, reopen setup and choose Continue confirmation. An expired session can no longer upload edits. Sign-out tries to save and sync first and offers to stay signed in if that fails or edits remain, including edits awaiting file identification.
+
+Only a per-device status flag in local storage tells the sign-in page that changes are pending or storage was unreliable. The page never opens a history database. Missing flags, older versions and inaccessible storage cannot establish that earlier sessions synced, so the page still warns and asks before continuing.
 
 ### Browser playback
 
@@ -57,7 +61,7 @@ Pass the same-origin `/api/files/{fileId}/content` URI to `open` without headers
 
 `open` settles when the first frame is available, loading fails, the source changes or the engine closes. Initial failure reports the original URI and a message. A later failure reports only a message. `failure` in `engine/browser_engine.dart` tells a format problem from a broken transfer and a timeout. A blocked autoplay request leaves playback available through a Play gesture. For resume, use `play: false` and supply `start`.
 
-Pass the original `fileName` too. For .ts, .mts and .m2ts recordings WebEngine reads metadata and uses the [server remux protocol](../../server/README.md#browser-playback-of-transport-streams). Other files stay on direct playback. The browser needs MediaSource with the advertised H.264 and AAC codecs. Unsupported recordings offer the native app. A changed revision stops playback. Retry probes the new revision and starts from the last confirmed position.
+Pass the original `fileName` too. For .ts, .mts and .m2ts recordings WebEngine checks the container first. An MP4 under a .ts name plays directly. Actual transport streams use the [server remux protocol](../../server/README.md#browser-playback-of-transport-streams). Other files stay on direct playback. The browser needs MediaSource with the advertised H.264 and AAC codecs. Unsupported recordings offer the native app. A changed revision stops playback. Retry probes the new revision and starts from the last confirmed position.
 
 The player keeps both tracks on their source timeline and presents time relative to the first picture. It pauses fetch around 25 seconds ahead and trims back to about 15 seconds behind when more than 30 seconds accumulate. Actual byte use depends on bitrate, browser queues and keyframe spacing. Unbuffered seeks replace the stream. Only confirmed landings update history. Picture gaps signaled by the server are excluded from watch ranges, including when the browser reports continuous buffering. Gaps outside the responses fetched so far are unknown.
 
@@ -71,7 +75,7 @@ printf 'invalid video' > test/engine_invalid.webm
 flutter test --platform chrome test/web_engine_chrome.dart
 ```
 
-The offline remux gate uses the synthetic 102-second recording from the server test. From the repository root, generate all four clips before the test replaces the file or moves it to overflow storage. Choose a new output directory outside Git. Only the five playback headers are saved. The harness rejects mixed revisions and extra headers.
+The offline remux gate uses the synthetic 102-second recording from the server test. Run the server test from the repository root. It exports four clips from one revision before moving the file, then generates a direct-play MP4 with the original .ts name. Choose a new output directory outside Git. Only the five playback headers are saved. The harness rejects mixed revisions and extra headers.
 
 ```sh
 export WIRE="$(mktemp -d)/wire"
@@ -82,7 +86,7 @@ Build the standalone test target in a disposable checkout. Run the browser phase
 
 ```sh
 cd apps/client
-flutter build web --no-web-resources-cdn --target test/remux_chrome.dart
+flutter build web --no-web-resources-cdn --no-wasm-dry-run --target test/remux_chrome.dart
 cd test
 CHROME=/path/to/chrome node remux.cjs
 ```

@@ -17,6 +17,7 @@ import '../bookmarks/bookmarks_screen.dart';
 import '../downloads/downloads.dart';
 import '../downloads/downloads_screen.dart';
 import '../player/broadcast.dart';
+import '../player/broadcast_api.dart';
 import '../player/player_settings.dart';
 import '../../platform/player_host.dart';
 import '../../sync/sync_client.dart';

@@ -6,17 +6,10 @@ import 'package:shared_preferences/shared_preferences.dart';
 import '../downloads/downloads.dart';
 import '../downloads/scope_consent.dart';
 import 'hotkeys.dart';
+import 'on_start.dart';
 import 'player_controller.dart';
 
-/// What starting the app opens.
-enum OnStart {
-  lastAnywhere('Last video on any device'),
-  lastHere('Last video on this device'),
-  startScreen('Start screen');
-
-  const OnStart(this.label);
-  final String label;
-}
+export 'on_start.dart';
 
 /// The arrow keys, each with the modifier it is held with.
 enum ArrowJump {

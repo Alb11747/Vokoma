@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
+import { get as httpGet, type IncomingMessage } from "node:http";
+import { buffer } from "node:stream/consumers";
 import { randomUUID } from "node:crypto";
 import {
   mkdir,
@@ -16,6 +18,8 @@ import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { test } from "node:test";
 import argon2 from "argon2";
+import { openDatabase } from "../src/db.js";
+import { webConfig, proxy, Browser, TestKey } from "./passkey-fixture.js";
 import { buildApp } from "../src/app.js";
 import { configSchema } from "../src/config.js";
 import { patience } from "../src/media/ffmpeg.js";
@@ -115,11 +119,11 @@ test("browser TS playback retains PTS, audio lead and gaps through local and ove
       ],
     }),
   );
-  const origin = "https://example.invalid";
+
   const password = randomUUID();
   const app = await buildApp(
     configSchema.parse({
-      browserOrigin: origin,
+      ...(await webConfig(scratch)),
       account: {
         username: "fixture",
         passwordHash: await argon2.hash(password),
@@ -136,16 +140,18 @@ test("browser TS playback retains PTS, audio lead and gaps through local and ove
         },
       ],
     }),
+    { webRoot: root },
   );
   t.after(() => app.close());
-  const login = await app.inject({
-    url: "/api/auth/login",
-    method: "POST",
-    headers: { origin, "content-type": "application/x-www-form-urlencoded" },
-    payload: new URLSearchParams({ username: "fixture", password }).toString(),
-  });
+  const db = openDatabase(path.join(scratch, "data", "vokoma.sqlite"));
+  t.after(() => db.close());
+  const browser = new Browser(app),
+    key = new TestKey();
+  await browser.register(db, key);
+  assert.equal((await browser.login(key, "confirm")).statusCode, 204);
   const headers = {
-    cookie: String(login.headers["set-cookie"]).split(";")[0]!,
+    ...proxy,
+    cookie: "__Host-vokoma=" + browser.jar.get("__Host-vokoma"),
   };
   const list = await app.inject({ url: "/api/roots/s/entries", headers });
   const base = "/api/files/" + list.json().entries[0].fileId;
@@ -159,6 +165,18 @@ test("browser TS playback retains PTS, audio lead and gaps through local and ove
   assert.equal(revision({ ...m, audioTracks: [] }, "x"), undefined);
   const url = (ms: number) =>
     base + "/remux?startMs=" + ms + "&revision=" + m.remuxRevision;
+  assert.equal(
+    (await app.inject({ url: url(0), headers, method: "HEAD" })).statusCode,
+    404,
+  );
+  assert.equal(
+    (await app.inject({ url: base, headers: proxy })).statusCode,
+    401,
+  );
+  assert.equal(
+    (await app.inject({ url: url(0), headers: proxy })).statusCode,
+    401,
+  );
   const get = (ms: number) => app.inject({ url: url(ms), headers });
   assert.equal((await app.inject({ url: url(0) })).statusCode, 401);
   assert.equal((await get(-1)).statusCode, 400);
@@ -271,14 +289,22 @@ test("browser TS playback retains PTS, audio lead and gaps through local and ove
   });
   patience.stalled = 400;
   for (const seek of [0, 5000, 2000]) {
-    const response = await fetch(address + url(seek), { headers });
-    assert.equal(response.status, 200);
+    // Node fetch overwrites Host. Preserve the proxy authority on this socket.
+    const response = await new Promise<IncomingMessage>((resolve, reject) => {
+      // A reused TCP connection can buffer the next clip after the first
+      // transfer grows its window. Start each paused reader on a fresh socket.
+      httpGet(address + url(seek), { headers, agent: false }, resolve).on(
+        "error",
+        reject,
+      );
+    });
+    assert.equal(response.statusCode, 200);
     await sleep(seek ? 100 : 900);
     assert.notEqual(await children(), before);
     if (!seek) {
-      const resumed = await response.arrayBuffer();
+      const resumed = await buffer(response);
       assert.ok(resumed.byteLength > Number(size) / 2);
-    } else await response.body!.cancel();
+    } else response.destroy();
     for (let i = 0; i < 100 && (await children()) !== before; i++)
       await sleep(10);
     assert.equal(await children(), before);
@@ -314,4 +340,32 @@ test("browser TS playback retains PTS, audio lead and gaps through local and ove
   assert.equal((await get(0)).statusCode, 409);
   await rename(file, path.join(scratch, "offline"));
   assert.equal((await get(0)).statusCode, 503);
+
+  // A replacement can keep the original transport filename and file id.
+  execFileSync("ffmpeg", [
+    "-v",
+    "error",
+    "-i",
+    path.join(scratch, "offline"),
+    "-t",
+    "3",
+    "-c",
+    "copy",
+    "-movflags",
+    "+faststart",
+    "-f",
+    "mp4",
+    file,
+  ]);
+  const direct = (await app.inject({ url: base, headers })).json();
+  assert.match(direct.container, /\bmp4\b/);
+  assert.equal(direct.remuxRevision, undefined);
+  const content = await app.inject({
+    url: base + "/content",
+    headers: { ...headers, range: "bytes=0-" },
+  });
+  assert.equal(content.statusCode, 206);
+  assert.equal(content.headers["content-type"], "video/mp4");
+  assert.deepEqual(content.rawPayload, await readFile(file));
+  if (wire) await writeFile(path.join(wire, "direct.mp4"), content.rawPayload);
 });

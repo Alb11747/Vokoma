@@ -137,6 +137,7 @@ void main() {
     open();
     expect(store.cursor, 7);
     expect(store.hasUnsent, isTrue);
+    expect(store.hasLocalEdits, isFalse, reason: 'the server already acknowledged this edit');
     expect(store.unsent().changes, isEmpty);
     expect(read(), 'ja');
     receive(page(8, supported: false));
@@ -311,6 +312,7 @@ void main() {
     NativeWatchStore.closeAll();
     open();
     expect(store.hasUnsent, isFalse);
+    expect(store.hasLocalEdits, isTrue, reason: 'the series edit is deferred until the file is identified');
     expect(store.unsent().changes, isEmpty);
     expect(read(), 'ja');
     expect(receive(page(3)), isFalse);

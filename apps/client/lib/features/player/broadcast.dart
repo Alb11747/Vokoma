@@ -1,6 +1,5 @@
 import 'dart:math';
 
-import '../../api/api.dart';
 import '../../sync/watch_state.dart';
 import 'watch_tracker.dart';
 
@@ -9,20 +8,9 @@ typedef PartPosition = ({BroadcastPart part, int positionMs});
 
 bool broadcastCandidate(String name) => RegExp(r'^\[\d{4}-\d\d-\d\dT').hasMatch(name);
 
-extension BroadcastApi on Api {
-  /// Call once when opening an item. Keep the returned snapshot through all
-  /// file switches, even if a later lookup returns a different revision.
-  /// Null means play the requested item alone. Other errors propagate.
-  Future<BroadcastTimeline?> broadcast(String itemId) async {
-    if (!_validId(itemId)) throw ArgumentError.value(itemId, 'itemId');
-    final json = await broadcastMetadata(itemId);
-    return json == null ? null : BroadcastTimeline.fromJson(itemId, json);
-  }
-}
-
 // IDs are opaque path segments. In particular a provisional local file: ID
 // cannot identify an item in a verified server response.
-bool _validId(String id) => RegExp(r'^[a-zA-Z0-9_-]+$').hasMatch(id);
+bool validBroadcastId(String id) => RegExp(r'^[a-zA-Z0-9_-]+$').hasMatch(id);
 
 /// One immutable mapping between broadcast time and existing per-item state.
 /// All positions are milliseconds. Only the server decides [watched].
@@ -54,8 +42,8 @@ final class BroadcastTimeline {
     for (final row in rows) {
       if (row case {'itemId': String item, 'fileId': String file, 'durationMs': int length, 'offsetMs': int start}) {
         // Check against the remaining duration before adding to avoid overflow.
-        if (!_validId(item) ||
-            !_validId(file) ||
+        if (!validBroadcastId(item) ||
+            !validBroadcastId(file) ||
             !items.add(item) ||
             !files.add(file) ||
             start != offset ||

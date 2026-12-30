@@ -1,6 +1,7 @@
 import { once } from "node:events";
 import { createHash } from "node:crypto";
 import type { FastifyReply, FastifyRequest } from "fastify";
+import type { BigIntStats } from "node:fs";
 import type { FileHandle } from "node:fs/promises";
 import { HttpError } from "../errors.js";
 /**
@@ -13,7 +14,8 @@ export async function sendContent(
   reply: FastifyReply,
   handle: FileHandle,
   remote = false,
-  contentType = "application/octet-stream",
+  contentType:
+    string | ((stat: BigIntStats) => string) = "application/octet-stream",
 ) {
   let transferred = false;
   try {
@@ -29,7 +31,9 @@ export async function sendContent(
     const etag = `"${tag}"`;
     reply.header("ETag", etag);
     const validator = request.headers["if-range"];
-    reply.header("Accept-Ranges", "bytes").type(contentType);
+    reply
+      .header("Accept-Ranges", "bytes")
+      .type(typeof contentType === "string" ? contentType : contentType(stat));
     let start = 0,
       end = size - 1,
       status = 200;

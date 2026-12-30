@@ -12,6 +12,7 @@ import '../../sync/watch_state.dart';
 import '../../sync/watch_store.dart';
 import '../../updates/update_service.dart';
 import '../player/broadcast.dart';
+import '../player/broadcast_api.dart';
 import '../player/broadcast_session.dart';
 import '../player/player_screen.dart';
 import '../player/player_settings.dart';

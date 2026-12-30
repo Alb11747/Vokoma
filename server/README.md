@@ -35,9 +35,28 @@ SHA-256 hashes. Until the new token is used, the previous one still works and re
 the same new token, so a client that lost the response stays logged in. Logout
 immediately revokes both token types for that device. Already running byte transfers finish normally.
 
-Browser sessions are off unless `browserOrigin` is set to the exact public HTTPS origin (scheme, canonical host and any non-default port, no trailing slash). Serve the UI and API together there. Preserve Origin, Sec-Fetch-Site, Cookie and Set-Cookie through the proxy. Never log those cookies or authentication bodies.
+### Browser access
 
-Browsers POST only `username` and `password` to `/api/auth/login` as `application/x-www-form-urlencoded`. This uses the same account and limiter. JSON login is for native clients and rejects Origin or Fetch Metadata headers. Signing in again replaces the browser device only after password verification succeeds. Older JSON-only servers reject that media type. Success sets a Secure, HttpOnly, SameSite=Strict host cookie and redirects with 303 to `/` with no tokens in the body. For forms explicitly accepting `text/html`, invalid credentials redirect with 303 to `/login.html#invalid` and rate limits to `/login.html#limited`. Other errors and API clients retain JSON errors. Send the exact Origin on login and all cookie-authenticated writes. GET and HEAD can omit Origin. Cross-site and sibling-origin requests are refused. Keep Authorization and refresh credentials out of cookie requests.
+Browser access is off by default. It needs the packaged web image, a separate DNS hostname from the native API, and a trusted HTTPS reverse proxy. Configure `browserOrigin` as the exact canonical public HTTPS origin without a trailing slash, `nativeHost` as the native DNS hostname without a port, `browserIngressFile` as the absolute path of a private read-only file, and `browserEnabled` as true. IP literals and port-only separation are unsupported. Keep `browserOrigin` reserved when disabling the feature.
+
+Generate 32 random bytes for this site only, encoded as unpadded base64url. Provision the same value by private file to the browser proxy and server. Never include it in arguments, environment values, generated config literals, logs, diagnostics or a response. Both vhosts must discard any inbound `X-Vokoma-Web-Ingress` header. Only the browser proxy sets it from the file on every upstream request, including assets and media. Reject unexpected SNI and authorities, overwrite Host with the configured browser authority including any non-default port, isolate the upstream, and replace untrusted forwarding headers. Keep the native vhost separate. Host alone cannot enable browser access.
+
+Preserve Origin, Fetch Metadata, Cookie, Set-Cookie, X-Vokoma-Device, Range, If-Range, Content-Range, ETag, media revision headers and status codes. Forward X-Vokoma-Enrollment only to registration options. Disable caching, credential and body logging, cross-origin access and framing. Do not rewrite API failures to HTML. Browser requests must omit Authorization and use the exact configured Origin on writes. GET and HEAD may omit Origin. Only the following routes are available on the browser origin.
+
+- GET and HEAD for packaged assets, `/api/server`, `/api/auth/session`, `/api/roots`, `/api/roots/:rootId/entries`, `/api/files/:fileId` and `/api/files/:fileId/content`. Only assets and liveness are public.
+- Authenticated GET only for `/api/files/:fileId/remux`. Preserve the seek and revision query parameters.
+- POST for `/api/auth/passkeys/register/options`, `/api/auth/passkeys/register/verify`, `/api/auth/passkeys/login/options` and `/api/auth/passkeys/login/verify`. Registration requires a private invitation and confirmation with the exact newly created key. Both registration and sign-in require user verification. Challenges last two minutes. Pending confirmation lasts up to ten minutes within the original invitation deadline.
+- Authenticated POST for `/api/sync` and `/api/auth/logout`. Password login, refresh, copies and other native operations remain native-only.
+
+### Private enrollment and recovery
+
+Only the designated account operator issues real invitations. Run `passkey-issue <absolute-new-private-file>` through the server CLI on a private writable mount outside media roots, web assets and logs. It writes a new owner-only file and never prints the code. Deliver the plain `/login.html` address and the separate one-use code directly to the user in a private channel, never through intermediaries, URLs or a ticket. Remove the private output after delivery. Codes last up to 24 hours. Registration options consume the code. Canceled registration requires a replacement. Retry a dismissed confirmation with the same new passkey. Existing sessions and keys remain intact until verification succeeds.
+
+Issuing again or running `passkey-cancel` invalidates prior invitations and pending confirmation. `passkeys` lists local references. `passkey-revoke <reference>` revokes that key and its browser devices. `passkey-reset --confirm` revokes all browser keys and devices and cancels setup for lost-key recovery. Issue a fresh code afterward. Native logins and confirmed watch history are preserved. Use `revoke <device id>` to end only one device session.
+
+Before rollback, deny the browser vhost at the proxy and verify that even originless JSON cannot reach password login there. Then turn off `browserEnabled` while retaining the reserved hostname. Keep a schema-compatible server running. Version 9 preserves native devices and retires legacy browser sessions. An older binary rejects this database. Never restore an old backup over new history for a routine web rollback.
+
+### Browser session lifetime
 
 At startup, keep the `deviceId` from `GET /api/auth/session` with the tab's outbox. Send it as `X-Vokoma-Device` on cookie-authenticated `POST /api/sync` and `POST /api/auth/logout` only. A missing or mismatched ID returns 401 without applying changes or clearing the cookie. Another tab may have signed in again. Stop using the old outbox in that case. Never retry it under the new ID. Native bearer requests do not require this header.
 
@@ -215,7 +234,7 @@ Images are in `previews/` in the data directory. They are made again when they a
 
 ## Web image
 
-Published images include the Flutter web build. Set `browserOrigin` to enable it and proxy the entire origin to the API. The standalone build remains the default and has no web files. To reproduce the packaged image on Linux from the repository root with the Flutter version pinned in the client pubspec, run the following commands.
+Published images include the Flutter web build. Follow Browser access above to enable the separate browser origin. The standalone build remains the default and has no web files. To reproduce the packaged image on Linux from the repository root with the Flutter version pinned in the client pubspec, run the following commands.
 
 ```sh
 bash tools/release/build-web.sh

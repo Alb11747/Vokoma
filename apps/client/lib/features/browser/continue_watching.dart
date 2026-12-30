@@ -3,7 +3,7 @@ import 'package:flutter/material.dart';
 import '../../format.dart';
 import '../../sync/watch_state.dart';
 import '../player/broadcast.dart';
-import '../player/player_settings.dart';
+import '../player/on_start.dart';
 
 /// Display-only projection. Keep the original item as the lookup key so
 /// lastHere still finds the group even if another device moved to a sibling.

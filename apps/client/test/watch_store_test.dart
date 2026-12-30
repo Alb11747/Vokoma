@@ -255,6 +255,7 @@ BEGIN SELECT RAISE(ABORT, 'failed save'); END''');
     store.remember(id, const FileEntry('Episode 1.mkv', fileId: 'f1', sizeBytes: 10), null);
     progress(id, 5000, seen: [(0, 5000)]);
     expect(store.unsent().changes, isEmpty, reason: 'the server does not know this id');
+    expect(store.hasLocalEdits, isTrue);
     expect(store.item(id)!.position!.ms, 5000);
 
     expect(store.learn(place, [file]), isTrue);

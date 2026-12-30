@@ -154,6 +154,11 @@ void main() {
       engine.speedAfter = earlier.future;
     });
 
+    // Whole doubles stringify differently on the VM and in Chrome.
+    void expectSpeeds(List<double> speeds) {
+      expect(engine.calls, [for (final speed in speeds) 'speed $speed']);
+    }
+
     Future<void> carryOut() async {
       earlier.complete();
       await settle();
@@ -163,7 +168,7 @@ void main() {
       unawaited(c.setSpeed(1.25));
       expect(engine.speed, 1.0);
       unawaited(c.perform(const ToggleNormalSpeed()));
-      expect(engine.calls, ['speed 1.25', 'speed 1.0']);
+      expectSpeeds([1.25, 1.0]);
       await carryOut();
       expect((engine.speed, c.speed, c.previousSpeed), (1.0, 1.0, 1.25));
     });
@@ -183,7 +188,7 @@ void main() {
         ..add(const Duration(milliseconds: 10500));
       expect((engine.speed, c.speed), (1.0, 1.25));
       unawaited(c.perform(const ToggleNormalSpeed()));
-      expect(engine.calls, ['speed 1.25', 'speed 1.0']);
+      expectSpeeds([1.25, 1.0]);
       await carryOut();
       expect((engine.speed, c.autoSpeed, c.previousSpeed), (1.0, false, null));
     });
@@ -193,7 +198,7 @@ void main() {
       unawaited(c.perform(const ChangeSpeed(0.1)));
       unawaited(c.perform(const ChangeSpeed(0.1)));
       unawaited(c.perform(const ChangeSpeed(-0.25)));
-      expect(engine.calls, ['speed 1.5', 'speed 1.6', 'speed 1.7', 'speed 1.45']);
+      expectSpeeds([1.5, 1.6, 1.7, 1.45]);
       await carryOut();
       expect(engine.speed, 1.45);
     });
@@ -204,7 +209,7 @@ void main() {
       c
         ..holdStart(1.5)
         ..holdEnd();
-      expect(engine.calls, ['speed 3.0', 'speed 2.0', 'speed 1.5', 'speed 2.0']);
+      expectSpeeds([3.0, 2.0, 1.5, 2.0]);
       await carryOut();
       expect(engine.speed, 2.0);
     });

@@ -8,9 +8,7 @@ import '../../platform/web_page.dart';
 import 'web_library_screen.dart';
 import 'web_watch.dart';
 
-/// The app in a browser. Signing in happens on `web/login.html`, a page of its
-/// own without any script, so that password managers work and this app never
-/// sees the password.
+/// The separate passkey page establishes a cookie before Flutter opens history.
 class WebApp extends StatefulWidget {
   const WebApp({
     super.key,
