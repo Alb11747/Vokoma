@@ -71,14 +71,20 @@ printf 'invalid video' > test/engine_invalid.webm
 flutter test --platform chrome test/web_engine_chrome.dart
 ```
 
-For the separate offline remux gate, use the synthetic 102-second fixture in `server/test/remux.test.ts`. In a disposable test copy, capture each successful `check(ms)` response in an empty directory as `<ms>.mp4` (raw payload) and `<ms>.json` (an object with a `headers` field containing only the lowercase `x-vokoma-*` headers). The four start times are 0, 12700, 36000 and 86600 ms. Keep generated media outside Git.
-
-Build the test target in a disposable checkout. Run the browser phase separately with Playwright, a codec-capable Chrome and the generated WebM and pinned SQLite WASM in the working directory. The harness intercepts all requests. It exercises the real engine, controller, recorder and SQL store with an offline sync client.
+The offline remux gate uses the synthetic 102-second recording from the server test. From the repository root, generate all four clips before the test replaces the file or moves it to overflow storage. Choose a new output directory outside Git. Only the five playback headers are saved. The harness rejects mixed revisions and extra headers.
 
 ```sh
+export WIRE="$(mktemp -d)/wire"
+(cd server && VOKOMA_REMUX_FIXTURES="$WIRE" pnpm exec tsx --test test/remux.test.ts)
+```
+
+Build the standalone test target in a disposable checkout. Run the browser phase separately with Playwright, a codec-capable Chrome and the generated WebM and pinned SQLite WASM in the test directory. The harness intercepts all requests. It exercises the real engine, controller, recorder and SQL store with an offline sync client.
+
+```sh
+cd apps/client
 flutter build web --no-web-resources-cdn --target test/remux_chrome.dart
 cd test
-WIRE=/path/to/fixture-directory CHROME=/path/to/chrome node remux.cjs
+CHROME=/path/to/chrome node remux.cjs
 ```
 
 ## Layout

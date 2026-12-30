@@ -9,6 +9,15 @@ const web = path.resolve(__dirname, '../build/web');
 const wire = process.env.WIRE;
 const headers = ms => JSON.parse(fs.readFileSync(path.join(wire, ms + '.json'))).headers;
 const revision = headers(0)['x-vokoma-revision'];
+assert.match(revision, /^[a-f0-9]{64}$/);
+for (const ms of [0, 12700, 36000, 86600]) {
+  const fields = headers(ms);
+  assert.equal(fields['x-vokoma-revision'], revision, 'mixed source revisions at ' + ms);
+  assert.deepEqual(Object.keys(fields).sort(), [
+    'x-vokoma-codecs', 'x-vokoma-duration-ms', 'x-vokoma-first-ms',
+    'x-vokoma-origin-ms', 'x-vokoma-revision',
+  ]);
+}
 
 async function test() {
   const browser = await chromium.launch({executablePath: process.env.CHROME});

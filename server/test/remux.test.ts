@@ -221,9 +221,33 @@ test("browser TS playback retains PTS, audio lead and gaps through local and ove
       assert.ok(
         res.rawPayload.includes('freeVOK1[{"startMs":30000,"endMs":42000}]'),
       );
+    return res;
   }
-  await check(0);
-  await check(36000);
+  // Capture the complete Chrome set before replacing or moving the file.
+  // Later checks deliberately exercise different revisions of these bytes.
+  const wire = process.env.VOKOMA_REMUX_FIXTURES;
+  if (wire) await mkdir(wire);
+  for (const ms of wire ? [0, 36000, 86600, 12700] : [0, 36000]) {
+    const res = await check(ms);
+    if (!wire) continue;
+    const fields: Record<string, string> = {};
+    for (const key of [
+      "x-vokoma-revision",
+      "x-vokoma-codecs",
+      "x-vokoma-origin-ms",
+      "x-vokoma-first-ms",
+      "x-vokoma-duration-ms",
+    ]) {
+      const value = res.headers[key];
+      assert.ok(typeof value === "string" || typeof value === "number");
+      fields[key] = String(value);
+    }
+    await writeFile(path.join(wire, ms + ".mp4"), res.rawPayload);
+    await writeFile(
+      path.join(wire, ms + ".json"),
+      JSON.stringify({ headers: fields }),
+    );
+  }
   // Measure demuxer I/O for a distant seek, stopping at a short output window.
   const args = remuxArgs(m, 80000);
   args[args.indexOf("error")] = "verbose";
