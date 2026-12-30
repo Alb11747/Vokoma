@@ -25,12 +25,15 @@ type Lease = {
 const conflict = () =>
   new HttpError(409, "transfer_changed", "Unexpected recording transfer");
 
+const expired = () =>
+  new HttpError(410, "transfer_expired", "Recording transfer expired");
+
 async function advance(entry: Lease) {
   const source = await entry.source;
   const part = Buffer.allocUnsafe(bytes);
   let used = 0;
   while (used < bytes) {
-    if (entry.abort.signal.aborted) throw conflict();
+    if (entry.abort.signal.aborted) throw expired();
     if (!entry.rest?.length) {
       const next = await source.stream.next();
       if (next.done) {
@@ -89,13 +92,9 @@ export class RemuxParts {
     open: (signal: AbortSignal) => Promise<Source>,
   ) {
     let entry = this.entries.get(id);
-    if (
-      entry &&
-      (entry.device !== device ||
-        entry.scope !== scope ||
-        entry.abort.signal.aborted)
-    )
+    if (entry && (entry.device !== device || entry.scope !== scope))
       throw conflict();
+    if (entry?.abort.signal.aborted) throw expired();
     if (part === "close") {
       if (entry) await this.release(id, entry);
       reply.code(204).send();
@@ -103,12 +102,7 @@ export class RemuxParts {
     }
     const index = Number(part);
     if (!entry) {
-      if (index !== 0)
-        throw new HttpError(
-          410,
-          "transfer_expired",
-          "Recording transfer expired",
-        );
+      if (index !== 0) throw expired();
       if (
         this.entries.size >= 16 ||
         Array.from(this.entries.values()).filter((e) => e.device === device)
@@ -140,9 +134,29 @@ export class RemuxParts {
     const serve = async () => {
       const source = await current.source;
       if (index === 0 && current.index === -1) current.rest = source.prefix;
-      if (index !== current.index) await advance(current);
+      if (index !== current.index) {
+        // Keep initial format errors terminal. Once playback has started,
+        // leave room under the 30 s client deadline for shutdown (up to
+        // 10 s) and a new producer. Never time a paused or replayed part.
+        const deadline =
+          index > 0
+            ? setTimeout(() => current.abort.abort(), 12000)
+            : undefined;
+        try {
+          await advance(current);
+        } catch (error) {
+          if (index === 0) throw error;
+          // A changed file may itself have interrupted FFmpeg. Do not
+          // translate the source validation error into a retry.
+          if (!current.closing) await source.validate();
+          throw expired();
+        } finally {
+          clearTimeout(deadline);
+        }
+      }
+      if (current.abort.signal.aborted) throw expired();
       await source.validate();
-      if (current.abort.signal.aborted) throw conflict();
+      if (current.abort.signal.aborted) throw expired();
       reply
         .headers(source.headers)
         .header("Cache-Control", "private, no-store")

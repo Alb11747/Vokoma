@@ -337,6 +337,30 @@ test("browser TS playback retains PTS, audio lead and gaps through local and ove
   assert.deepEqual(Buffer.concat(all), (await get(0)).rawPayload);
   assert.equal((await part(id, "close")).statusCode, 204);
   assert.equal(await children(), before);
+  // Interrupt only this test's own blocked producer after a successful
+  // part. A stopped process must be killed before the browser times out.
+  for (const signal of ["SIGKILL", "SIGSTOP"] as const) {
+    const transfer = randomUUID();
+    assert.equal((await part(transfer, 0)).statusCode, 200);
+    const added = (await children())
+      .split(/\s+/)
+      .filter((pid) => !before.split(/\s+/).includes(pid));
+    assert.equal(added.length, 1);
+    const pid = Number(added[0]);
+    assert.ok(pid > 1);
+    assert.equal(
+      (await readFile(`/proc/${pid}/comm`, "utf8")).trim(),
+      "ffmpeg",
+    );
+    process.kill(pid, signal);
+    const begin = Date.now();
+    const next = await part(transfer, 1);
+    assert.equal(next.statusCode, 410, signal);
+    assert.equal(next.json().error.code, "transfer_expired");
+    assert.ok(Date.now() - begin < 25000, signal);
+    assert.equal(await children(), before);
+    assert.equal((await part(transfer, 1)).statusCode, 410);
+  }
   const stalled = patience.stalled;
   t.after(() => {
     patience.stalled = stalled;
@@ -514,6 +538,10 @@ test("part leases isolate devices and scopes, bound capacity and reap abandoned 
         validate: async () => {},
         close: async () => {
           assert.ok(signal.aborted);
+          if (id === "two") {
+            assert.equal(await status("/a/media/two/1"), 410);
+            assert.equal(await status("/b/media/two/1"), 409);
+          }
           closed++;
         },
       };

@@ -334,6 +334,14 @@ async function recovery(browser) {
       releaseGap = send;
       return;
     }
+    if (name === 'recoverProducer' || name === 'exhaustProducer') {
+      assert.equal(index, 0);
+      assert.equal(previous, undefined);
+      if (name === 'recoverProducer' && attempt === 3) return send();
+      leases.set(id, 'expired');
+      const bytes = original.subarray(0, media[2][0] + media[2][1]);
+      return res.writeHead(200, { ...fields, 'content-length': bytes.length, 'x-vokoma-part': '0/more' }).end(bytes);
+    }
     if (inflight.includes(name)) {
       if (attempt === 1) {
         leases.set(id, 'expired');
@@ -402,6 +410,17 @@ async function recovery(browser) {
         return el;
       };
     });
+    await page.goto(origin + '/?producers');
+    await page.waitForFunction(() => /^(passed|failed)/.test(document.title), null, { timeout: 45000 });
+    console.log(requests);
+    assert.equal(await page.title(), 'passed');
+    assert.deepEqual(errors, []);
+    assert.equal(requests.recoverProducer.length, 3);
+    assert.equal(requests.exhaustProducer.length, 8);
+    for (const name of ['recoverProducer', 'exhaustProducer']) {
+      assert.equal(requests[name][0], 0);
+      assert.ok(requests[name].slice(1).every((ms) => ms > 0 && ms < 15720));
+    }
     await page.goto(origin + '/?inflight');
     await page.waitForFunction(() => /^(passed|failed)/.test(document.title), null, { timeout: 60000 });
     console.log(requests);

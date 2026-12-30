@@ -87,7 +87,6 @@ class Remux {
   late _Boxes _boxes;
   int _withoutProgress = 0;
   double _progress = 0;
-  bool _restarted = false;
 
   Uri _uri(String part) => content
       .resolve('remux')
@@ -214,8 +213,9 @@ class Remux {
         _part++;
         continue;
       } on _Expired {
-        if (_restarted || _part == 0) throw const FormatException();
-        _restarted = true;
+        // A lost producer consumes the same active retry budget as a
+        // broken response. Only new coverage can replenish it.
+        if (_part == 0) throw const FormatException();
         _id = null;
       } on http.ClientException {
         // Browser fetch rejected or its body broke off.
@@ -365,7 +365,6 @@ class Remux {
       if (_abort.isCompleted) return;
       if (_failedEnd case final end? when _newCoverage(end) >= 10) {
         _failedEnd = null;
-        _restarted = false;
         recovering = false;
         _attempts = 0;
         _budget
