@@ -17,6 +17,33 @@ class _Offline implements SyncApi {
 }
 
 void main() {
+  test('a failed final sync warns even when the sendable batch is empty', () async {
+    final store = NativeWatchStore.inMemory();
+    final watch = SyncedWebWatch(SyncClient(_Offline(), store), flush: () async {}, release: () async => store.close());
+    addTearDown(watch.close);
+    expect(watch.mayHaveUnsentChanges, isFalse);
+    await watch.beforeSignOut();
+    expect(store.hasLocalEdits, isFalse);
+    expect(watch.mayHaveUnsentChanges, isTrue);
+  });
+
+  test('provisional edits survive failed sync and warn before changing sessions', () async {
+    final store = NativeWatchStore.inMemory();
+    final marks = <String?>[];
+    final watch = SyncedWebWatch(
+      SyncClient(_Offline(), store),
+      flush: () async {},
+      release: () async => store.close(),
+      markHistory: marks.add,
+    );
+    store.saveProgress('file:unresolved', position: const Duration(seconds: 30), duration: const Duration(minutes: 5));
+    expect(store.unsent().ids, isEmpty);
+    await watch.beforeSignOut();
+    expect(watch.mayHaveUnsentChanges, isTrue);
+    await watch.close();
+    expect(marks.last, 'pending');
+  });
+
   for (final closing in [false, true]) {
     test('a failed flush discards queued changes and releases once (already closing: $closing)', () async {
       final store = NativeWatchStore.inMemory();
@@ -25,8 +52,10 @@ void main() {
       final transaction = Completer<void>();
       final released = Completer<void>();
       var flushes = 0;
+      final marks = <String?>[];
       final watch = SyncedWebWatch(
         SyncClient(api, store),
+        markHistory: marks.add,
         flush: () {
           if (++flushes == 1) started.complete();
           return transaction.future;
@@ -60,6 +89,7 @@ void main() {
       watch.active(true);
       await watch.beforeSignOut();
       expect(watch.warning.value, isNotNull);
+      expect(marks.last, 'unknown');
       expect(api.requests, 0);
       expect(flushes, 1);
     });

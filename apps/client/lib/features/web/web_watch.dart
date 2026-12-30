@@ -24,15 +24,30 @@ class WebWatch {
   /// Each successful opening owns a recorder until failure or player exit.
   VoidCallback? opened(PlayerController controller, FileEntry file, MediaPlace place) => null;
   void active(bool value) {}
+  bool get mayHaveUnsentChanges => warning.value != null;
   Future<void> beforeSignOut() async {}
   Future<void> close() async {}
 }
 
 /// The browser owns the database and its lifetime lock until the release callback completes.
 class SyncedWebWatch extends WebWatch {
-  SyncedWebWatch(this._sync, {required this._flush, required this._release}) {
+  SyncedWebWatch(this._sync, {required this._flush, required this._release, this.markHistory}) {
+    _mark();
     _store.addListener(_changed);
     _sync.result.addListener(_status);
+  }
+
+  // Only a status hint leaves the device database. Never transfer an outbox.
+  final void Function(String? state)? markHistory;
+
+  void _mark({bool committed = true}) {
+    if (_storageFailed) {
+      markHistory?.call('unknown');
+    } else if (_store.hasLocalEdits) {
+      markHistory?.call('pending');
+    } else if (committed) {
+      markHistory?.call(null);
+    }
   }
 
   final SyncClient _sync;
@@ -50,6 +65,7 @@ class SyncedWebWatch extends WebWatch {
   void _storageError(Object error) {
     debugPrint('Browser watch storage failed: ${error.runtimeType}');
     _storageFailed = true;
+    _mark();
     warning.value = _flushFailed
         ? 'Watch history stopped saving. Retry to reopen the last saved copy.'
         : 'Watch history may not be saved on this device.';
@@ -62,18 +78,25 @@ class SyncedWebWatch extends WebWatch {
 
   // SQLite writes are synchronous. IndexedDB persists them asynchronously.
   // Queue a fresh flush even when another transaction is in flight.
-  Future<void> _persist() => _pending = _pending.then((_) async {
-    // Check inside the queue: writes, hide and close may already be waiting.
-    if (_flushFailed) return;
-    try {
-      await _flush();
-    } catch (error) {
-      _flushFailed = true;
-      _storageError(error);
-      // IndexedDB discarded a batch. Only a fresh open can safely resume.
-      unawaited(close());
-    }
-  });
+  Future<void> _persist() {
+    // Record risk before IndexedDB yields. Only clear after a clean snapshot
+    // commits and a second look rules out edits made during that commit.
+    _mark(committed: false);
+    return _pending = _pending.then((_) async {
+      // Check inside the queue: writes, hide and close may already be waiting.
+      if (_flushFailed) return;
+      try {
+        final clean = !_store.hasLocalEdits;
+        await _flush();
+        _mark(committed: clean);
+      } catch (error) {
+        _flushFailed = true;
+        _storageError(error);
+        // IndexedDB discarded a batch. Only a fresh open can safely resume.
+        unawaited(close());
+      }
+    });
+  }
 
   void _changed() {
     if (!_closed) unawaited(_persist());
@@ -150,6 +173,9 @@ class SyncedWebWatch extends WebWatch {
       _changed();
     }
   }
+
+  @override
+  bool get mayHaveUnsentChanges => _closed || _storageFailed || warning.value != null || _store.hasLocalEdits;
 
   @override
   Future<void> beforeSignOut() async {

@@ -29,6 +29,10 @@ export const metadataSchema = z.object({
   sizeBytes: z.number(),
   durationMs: z.number().nullable(),
   container: z.string(),
+  tsClock: z
+    .object({ originMs: z.number(), leadMs: z.number() })
+    .nullable()
+    .optional(),
   video: z
     .object({
       index: z.number().int(),
@@ -56,6 +60,12 @@ export const metadataSchema = z.object({
 });
 export type Metadata = z.infer<typeof metadataSchema>;
 export const fileSchema = metadataSchema.extend({
+  remuxRevision: z
+    .string()
+    .optional()
+    .describe(
+      "Eligible MPEG-TS source. Pass this revision on each remux request.",
+    ),
   itemId: z.string(),
   rootId: z.string(),
   folder: z.string(),

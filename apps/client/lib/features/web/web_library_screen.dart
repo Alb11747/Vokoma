@@ -100,12 +100,35 @@ class _WebLibraryScreenState extends State<WebLibraryScreen> {
   Future<void> _signOut() async {
     setState(() => _signingOut = true);
     try {
+      var timedOut = false;
       await widget.watch.beforeSignOut().timeout(
         const Duration(seconds: 3),
         onTimeout: () {
+          timedOut = true;
           debugPrint('Watch sync did not finish before sign-out.');
         },
       );
+      if (!mounted) return;
+      if (timedOut || widget.watch.mayHaveUnsentChanges) {
+        final leave = await showDialog<bool>(
+          context: context,
+          builder: (context) => AlertDialog(
+            title: const Text('Sign out before syncing?'),
+            content: const Text(
+              'Your synced history is safe. Changes that haven’t synced will stay in this session and won’t appear after you sign in again.',
+            ),
+            actions: [
+              TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('Stay signed in')),
+              TextButton(onPressed: () => Navigator.pop(context, true), child: const Text('Sign out anyway')),
+            ],
+          ),
+        );
+        if (!mounted) return;
+        if (leave != true) {
+          setState(() => _signingOut = false);
+          return;
+        }
+      }
       await widget.api.logout();
     } on SessionExpiredException {
       // The sign-in page is already on its way.

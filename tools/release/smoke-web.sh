@@ -7,7 +7,7 @@ trap 'rm -rf -- "$scratch"' EXIT
 npm install --prefix "$scratch" --ignore-scripts --no-audit --no-fund playwright-core@1.56.1
 cp "$(dirname "$0")/smoke-web.mjs" "$scratch/"
 cd "$scratch"
-openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=localhost -keyout key.pem -out cert.pem
+openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=player.test -addext subjectAltName=DNS:player.test -keyout key.pem -out cert.pem
 mkdir media
 ffmpeg -nostdin -loglevel error -f lavfi -i testsrc2=size=320x180:rate=24 \
   -t 20 -c:v libvpx -g 24 media/fixture.webm

@@ -5,7 +5,7 @@ COPY server/package.json server/pnpm-lock.yaml server/pnpm-workspace.yaml ./
 RUN pnpm install --frozen-lockfile
 COPY server/tsconfig.json ./
 COPY server/src ./src
-RUN pnpm build && pnpm prune --prod
+RUN pnpm build && cp node_modules/@simplewebauthn/browser/dist/bundle/index.umd.min.js /app/passkeys.js && pnpm prune --prod
 
 # ffmpeg with Intel's encoder, for smaller copies (Debian's cannot use the
 # graphics chip). Only the programs, the two libraries they load at run time and
@@ -43,6 +43,7 @@ CMD ["api"]
 
 FROM runtime AS web
 COPY apps/client/build/web/ /app/web/
+COPY --from=build /app/passkeys.js /app/web/passkeys.js
 ENV VOKOMA_PACKAGED_WEB=1
 
 # The default build needs only the server checkout.

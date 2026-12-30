@@ -16,6 +16,23 @@ import 'web_watch.dart';
 /// could overwrite one another, so hold the lock through the final flush.
 Future<WebWatch> openBrowserWatch(SyncApi api, String deviceId) async {
   final name = 'vokoma-watch-$deviceId';
+  // A non-secret, per-device flag lets the sign-in page warn after expiry
+  // without opening another session's database or reading its history.
+  void markHistory(String? state) {
+    final key = 'vokoma-history-$deviceId';
+    try {
+      final storage = web.window.localStorage;
+      if (state == null) {
+        storage.removeItem(key);
+      } else {
+        storage.setItem(key, state);
+      }
+    } catch (error) {
+      // Login requires an explicit choice even when no marker can be read.
+      debugPrint('Watch history status unavailable: ${error.runtimeType}');
+    }
+  }
+
   final ready = Completer<WebWatch>();
   final release = Completer<void>();
   late final Future<void> lifetime;
@@ -87,6 +104,7 @@ Future<WebWatch> openBrowserWatch(SyncApi api, String deviceId) async {
           SyncedWebWatch(
             SyncClient(api, store),
             flush: flush,
+            markHistory: markHistory,
             release: () {
               release.complete();
               return lifetime;
@@ -114,6 +132,7 @@ Future<WebWatch> openBrowserWatch(SyncApi api, String deviceId) async {
     } catch (error) {
       debugPrint('Browser database unavailable: ${error.runtimeType}');
       if (!ready.isCompleted) {
+        markHistory('unknown');
         ready.complete(WebWatch(warning: 'Watch history is unavailable. Playback will not be saved.'));
       }
     }
@@ -124,6 +143,7 @@ Future<WebWatch> openBrowserWatch(SyncApi api, String deviceId) async {
     const Duration(seconds: 5),
     onTimeout: () {
       // A late module or IndexedDB open must neither sync nor retain the lock.
+      markHistory('unknown');
       release.complete();
       return WebWatch(warning: 'Watch history took too long to open. Playback will not be saved.');
     },

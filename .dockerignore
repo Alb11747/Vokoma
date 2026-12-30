@@ -10,6 +10,7 @@
 !server/src/sync/*.ts
 !apps/client/build/web/index.html
 !apps/client/build/web/login.html
+!apps/client/build/web/login.js
 !apps/client/build/web/flutter.js
 !apps/client/build/web/flutter_bootstrap.js
 !apps/client/build/web/flutter_service_worker.js

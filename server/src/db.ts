@@ -90,6 +90,27 @@ export const migrations: readonly ((db: DatabaseSync) => void)[] = [
       series_key TEXT PRIMARY KEY, value TEXT NOT NULL, at INTEGER NOT NULL,
       device_id TEXT NOT NULL, seq INTEGER NOT NULL UNIQUE
     ) WITHOUT ROWID;`),
+  (db) =>
+    db.exec(`
+    CREATE TABLE passkey (
+      id TEXT PRIMARY KEY, ref TEXT UNIQUE NOT NULL, public_key BLOB NOT NULL,
+      counter INTEGER NOT NULL, transports TEXT NOT NULL, kind TEXT NOT NULL,
+      backed_up INTEGER NOT NULL, revoked INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE TABLE enrollment (
+      singleton INTEGER PRIMARY KEY CHECK(singleton=1), handle BLOB NOT NULL,
+      generation INTEGER NOT NULL DEFAULT 0, invite TEXT, deadline INTEGER,
+      setup TEXT, pending TEXT
+    );
+    INSERT INTO enrollment(singleton,handle) VALUES (1,randomblob(32));
+    CREATE TABLE ceremony (
+      digest TEXT PRIMARY KEY, purpose TEXT NOT NULL, challenge TEXT NOT NULL,
+      origin TEXT NOT NULL, expires INTEGER NOT NULL, generation INTEGER NOT NULL, setup TEXT
+    );
+    CREATE TABLE passkey_limit (bucket TEXT PRIMARY KEY, attempts INTEGER NOT NULL, reset INTEGER NOT NULL);
+    ALTER TABLE device ADD COLUMN passkey_id TEXT REFERENCES passkey(id);
+    UPDATE device SET revoked=1 WHERE refresh_hash GLOB 'web:*';
+  `),
 ];
 
 export function openDatabase(path: string, steps = migrations) {
