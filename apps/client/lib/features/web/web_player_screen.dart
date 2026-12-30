@@ -86,6 +86,7 @@ class _WebPlayerScreenState extends State<WebPlayerScreen> {
       _engine.errorStream.listen(_report),
       _engine.playingStream.listen((_) => _wake()),
       _engine.positionStream.listen((position) {
+        if (_engine case TransportPlayback(remuxing: true, settled: false)) return;
         if (_opened && _engine.state != EngineState.idle && _engine.failure == null) _resumeAt = position;
       }),
       _engine.stateStream.listen((_) {
@@ -132,7 +133,7 @@ class _WebPlayerScreenState extends State<WebPlayerScreen> {
     _controller.opened(start);
     _update();
     try {
-      await _engine.open(_uri, play: false, start: start);
+      await _engine.open(_uri, fileName: widget.file.name, play: false, start: start);
     } catch (error) {
       debugPrint('Could not open the video: ${error.runtimeType}');
       return _failed(attempt);

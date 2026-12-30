@@ -19,3 +19,11 @@ abstract interface class BrowserEngine implements PlayerEngine {
   /// Null again once a file is opened.
   PlaybackFailure? get failure;
 }
+
+/// A transport seek can replace the underlying element and fail before a
+/// picture arrives. Only a confirmed landing may change watch history.
+abstract interface class TransportPlayback {
+  bool get remuxing;
+  bool get settled;
+  List<({int startMs, int endMs})> get gaps;
+}
