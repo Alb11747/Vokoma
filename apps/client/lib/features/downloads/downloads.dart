@@ -11,8 +11,13 @@ import '../../sync/sync_client.dart';
 import '../../sync/watch_state.dart';
 import '../../sync/watch_store.dart';
 import '../../updates/update_service.dart';
+import '../player/broadcast.dart';
+import '../player/broadcast_api.dart';
+import '../player/broadcast_session.dart';
 import '../player/player_screen.dart';
 import '../player/player_settings.dart';
+
+part 'scoped_downloads.dart';
 
 typedef Json = Map<String, dynamic>;
 
@@ -30,28 +35,115 @@ Json describeFile(FileEntry file, MediaPlace place) => {
   'series': ?file.series?.toJson(),
 };
 
+SeriesInfo? _savedSeries(Json row) => row['series'] == null ? null : SeriesInfo.fromJson(row['series'] as Json);
+
 FileEntry asFile(Json row, {SeriesInfo? series}) => FileEntry(
   row['name'],
   fileId: row['id'],
   sizeBytes: row['size'],
   itemId: row['itemId'],
-  series: series ?? (row['series'] == null ? null : SeriesInfo.fromJson(row['series'] as Json)),
+  series: series ?? _savedSeries(row),
 );
 
 /// The key of a folder's auto-download setting.
 String folderKey(MediaPlace place) => jsonEncode([place.rootId, place.folder]);
 
-/// The server supplies natural order. Cache the listing on opt-in so playing
-/// from Downloads can move the window without even a metadata request.
-/// [existing] holds the ids of files and items that are here already.
-List<Json> nextFiles(List<Json> folder, String? after, int count, Set<String> existing) {
+typedef _Episode = ({int season, num number});
+
+_Episode? _episode(Json? series) {
+  if (series == null || series['special'] != null || series['episode'] is! num) return null;
+  final season = series['season'] as int? ?? 1;
+  return season > 0 ? (season: season, number: series['episode'] as num) : null;
+}
+
+int _compareEpisodes(_Episode a, _Episode b) =>
+    a.season == b.season ? a.number.compareTo(b.number) : a.season.compareTo(b.season);
+
+/// Only the opted-in folder's cached listing participates, even offline.
+/// Both sets can contain file and item ids, including those of other variants.
+List<Json> nextFiles(
+  List<Json> folder,
+  String? after,
+  int count,
+  Set<String> existing, {
+  Set<String> watched = const {},
+  Iterable<SeriesInfo> watchedSeries = const [],
+  Iterable<SeriesInfo> existingSeries = const [],
+}) {
+  return _nextWindow(folder, after, count, existing, watched, watchedSeries, existingSeries).files;
+}
+
+typedef _Window = ({List<Json> files, bool complete});
+
+_Window _nextWindow(
+  List<Json> folder,
+  String? after,
+  int count,
+  Set<String> existing,
+  Set<String> watched,
+  Iterable<SeriesInfo> watchedSeries,
+  Iterable<SeriesInfo> existingSeries,
+) {
+  const empty = (files: <Json>[], complete: false);
   final index = after == null ? -1 : folder.indexWhere((e) => e['id'] == after);
-  if (after != null && index < 0) return [];
-  return folder
-      .skip(index + 1)
-      .take(count)
-      .where((e) => !existing.contains(e['id']) && !existing.contains(e['itemId']))
-      .toList();
+  if (after != null && (index < 0 || folder.lastIndexWhere((e) => e['id'] == after) != index)) return empty;
+  bool matches(Json row, Set<String> ids) => ids.contains(row['id']) || ids.contains(row['itemId']);
+
+  // Count saved groups too. On paged results the last group can still
+  // acquire a watched or saved variant until a different group follows it.
+  _Window window<T>(Map<T, List<Json>> groups, Iterable<T> order, {Set<T>? seen, Set<T>? saved}) {
+    final files = <Json>[];
+    var slots = 0;
+    for (final id in order) {
+      if (slots >= count) return (files: files, complete: true);
+      final variants = groups[id]!;
+      if (seen?.contains(id) == true || variants.any((row) => matches(row, watched))) continue;
+      slots++;
+      if (saved?.contains(id) != true && !variants.any((row) => matches(row, existing))) files.add(variants.first);
+    }
+    // Each stream candidate already carries every same-start variant.
+    return (files: files, complete: slots >= count && folder.firstOrNull?['kind'] == 'stream');
+  }
+
+  if (folder.any((row) => row['series'] != null) && folder.first['kind'] != 'stream') {
+    // A new opt-in can start from the beginning only with an unambiguous series.
+    final anchor = index < 0 ? null : folder[index];
+    final start = anchor == null ? null : _episode(anchor['series']);
+    if (anchor != null && start == null) return empty;
+    var key = anchor?['series']?['key'] as String?;
+    if (anchor != null && (key == null || key.isEmpty)) return empty;
+
+    final episodes = <_Episode, List<Json>>{};
+    for (final row in folder) {
+      final episode = _episode(row['series']);
+      if (episode == null) continue;
+      final candidate = row['series']['key'] as String?;
+      if (anchor == null) {
+        key ??= candidate;
+        if (candidate == null || candidate.isEmpty || candidate != key) return empty;
+      }
+      if (candidate != key) continue;
+      if (start != null && _compareEpisodes(episode, start) <= 0) continue;
+      (episodes[episode] ??= []).add(row);
+    }
+    // Replacement files can change both ids. Only compare episode numbers
+    // within the selected series and the scope that supplied the history.
+    Set<_Episode> known(Iterable<SeriesInfo> history) => {
+      for (final series in history)
+        if (series.key == key) ?_episode(series.toJson()),
+    };
+    final order = episodes.keys.toList()..sort(_compareEpisodes);
+    return window(episodes, order, seen: known(watchedSeries), saved: known(existingSeries));
+  }
+
+  // Streams and old listings keep the server's natural order.
+  final items = <String, List<Json>>{};
+  final current = index < 0 ? null : folder[index]['itemId'];
+  for (final row in folder.skip(index + 1)) {
+    if (current != null && row['itemId'] == current) continue;
+    (items[row['itemId'] ?? row['id']] ??= []).add(row);
+  }
+  return window(items, items.keys);
 }
 
 /// The images for the seek bar that were saved with a download.
@@ -121,6 +213,7 @@ class Downloads extends ChangeNotifier {
   Timer? _timer;
   int _ticks = 0;
   String? error;
+  bool snapshotAvailable = false;
   List<Json> get rows => (state['items'] as List? ?? []).cast<Json>();
   Json get folders => state['folders'] ?? <String, dynamic>{};
   int get count => state['count'] ?? 3;
@@ -198,25 +291,47 @@ class Downloads extends ChangeNotifier {
   }
 
   Future<void> command(String action, [Json args = const {}]) async {
+    await _command(action, args);
+  }
+
+  // A listener or another in-flight command can replace the shared error
+  // before the caller resumes. Return this command's own result as well.
+  Future<String?> _command(String action, Json args) async {
+    String? failure;
     try {
       final raw = await SecureTokenStore.channel.invokeMethod<String>(
         action == 'enqueue' ? 'enqueue' : 'command',
         jsonEncode({'server': server.toString(), 'action': action, ...args}),
       );
       state = jsonDecode(raw!) as Json;
+      if (action == 'snapshot') snapshotAvailable = true;
       final skipped = state['skipped'] as int;
       if (!['snapshot', 'ask'].contains(action)) {
-        error = skipped == 0 ? null : '$skipped skipped because they exceed your budget.';
+        failure = skipped == 0 ? null : '$skipped skipped because they exceed your budget.';
+        error = failure;
       }
     } on PlatformException catch (e) {
-      error = e.message ?? 'Downloads unavailable';
+      if (action == 'snapshot') snapshotAvailable = false;
+      failure = e.message ?? 'Downloads unavailable';
+      error = failure;
     }
     if (!_disposed) notifyListeners();
+    return failure;
   }
 
   /// [smaller] is remembered for the next downloads; null uses the last choice.
   Future<void> enqueue(Iterable<Json> files, {bool? smaller}) async {
     if (files.isNotEmpty) await command('enqueue', {'files': files.toList(), 'smaller': ?smaller});
+  }
+
+  List<DownloadScope> get rememberedScopes => _store.downloadDecisions.map(DownloadScope._read).toList();
+
+  bool? consent(DownloadScope scope) => _store.downloadDecision(scope._key)?['answer'] as bool?;
+
+  void setConsent(DownloadScope scope, bool? answer) {
+    if (_disposed) return;
+    _store.saveDownloadDecision(scope._key, answer == null ? null : {...scope._json, 'answer': answer});
+    notifyListeners();
   }
 
   Future<void> toggle(String key, List<Json> files) async {
@@ -239,7 +354,33 @@ class Downloads extends ChangeNotifier {
     }
     final files = (folders[key] as List?)?.cast<Json>();
     if (files == null) return;
-    await enqueue(nextFiles(files, after, count, index().keys.toSet()));
+    final [String rootId, String folder] = (jsonDecode(key) as List).cast<String>();
+    final items = _store.folder(rootId, folder);
+    final watched = items.values.where((item) => item.watched);
+    Iterable<SeriesInfo> savedSeries() sync* {
+      for (final row in rows) {
+        final id = itemIdOf(row);
+        final item = items[id];
+        final place = placeOf(row) ?? item?.place;
+        if (place?.rootId != rootId || place?.folder != folder) continue;
+        final series = item?.series ?? _savedSeries(row) ?? (id == null ? null : _store.seriesOf(id));
+        if (series != null) yield series;
+      }
+    }
+
+    await enqueue(
+      nextFiles(
+        files,
+        after,
+        count,
+        index().keys.toSet(),
+        watched: {
+          for (final item in watched) ...[item.itemId, ?item.file?.fileId],
+        },
+        watchedSeries: watched.map((item) => item.series).nonNulls,
+        existingSeries: savedSeries(),
+      ),
+    );
   }
 
   @override
@@ -248,6 +389,96 @@ class Downloads extends ChangeNotifier {
     _timer?.cancel();
     super.dispose();
   }
+}
+
+/// Only the downloader's naming convention can match on the server. Leave
+/// Downloads, anonymous files and unrelated videos on their offline path.
+Future<BroadcastSession?> _broadcast(
+  Api api,
+  WatchStore store,
+  FileEntry selected,
+  String itemId,
+  MediaPlace place,
+  List<Json>? listing,
+  Downloads? downloads,
+  Duration? start,
+  BroadcastTimeline? verified,
+  bool automatic,
+) async {
+  // Bound the entire lookup, including missing descriptors. Stop requesting
+  // more metadata as soon as the optional lookup has expired.
+  const budget = Duration(seconds: 2);
+  final elapsed = Stopwatch()..start();
+  final timeline = verified ?? await api.broadcast(itemId).timeout(budget);
+  if (timeline == null) return null;
+  final files = <String, (FileEntry, MediaPlace)>{};
+  for (final part in timeline.parts) {
+    final known = store.item(part.itemId);
+    final row = listing?.where((r) => r['id'] == part.fileId && r['itemId'] == part.itemId).firstOrNull;
+    if (selected.itemId == part.itemId && selected.fileId == part.fileId) {
+      files[part.itemId] = (selected, place);
+    } else if (row != null) {
+      files[part.itemId] = (asFile(row), place);
+    } else if (known != null && known.file?.fileId == part.fileId && known.place != null) {
+      files[part.itemId] = (known.file!, known.place!);
+    } else {
+      // Continue and bookmarks can open without a listing, even across roots.
+      final remaining = budget - elapsed.elapsed;
+      if (remaining <= Duration.zero) return null;
+      final data = await api.readMetadata(part.fileId).timeout(remaining);
+      if (data
+          case {
+            'fileId': String id,
+            'itemId': String item,
+            'name': String name,
+            'sizeBytes': int size,
+            'rootId': String root,
+            'folder': String folder,
+            'durationMs': int duration,
+          }
+          when id == part.fileId && item == part.itemId && duration == part.durationMs && size > 0) {
+        files[item] = (
+          FileEntry(name, fileId: id, itemId: item, sizeBytes: size),
+          MediaPlace(root, folder, kind: 'stream'),
+        );
+      } else {
+        return null;
+      }
+    }
+  }
+
+  PartSource? source(BroadcastPart part) {
+    final (file, folder) = files[part.itemId]!;
+    final row = downloads?.find(file);
+    if (['missing', 'unavailable'].contains(row?['status'])) return null;
+    final local = playbackFile(row);
+    return (
+      file: file,
+      place: folder,
+      local: local,
+      previews: local == null ? null : row?['previews'] as Json?,
+      image: local == null ? null : previewFile(row),
+    );
+  }
+
+  final requested = timeline.parts.firstWhere((p) => p.itemId == itemId);
+  if (start != null && (start.isNegative || start.inMilliseconds > requested.durationMs)) return null;
+  final latest = timeline.latestResumeMs(files.keys.map(store.item).whereType<WatchItem>());
+  if (automatic && timeline.completeAt(latest ?? 0)) return null;
+  final ms = start != null
+      ? timeline.globalMs(itemId, start.inMilliseconds)
+      : timeline.completeAt(latest ?? 0)
+      ? 0
+      : latest ?? requested.offsetMs;
+  final first = source(timeline.locate(ms).part);
+  if (first == null) return null;
+  return BroadcastSession(timeline, Map.unmodifiable(files), first, Duration(milliseconds: ms), (part) async {
+    if (downloads != null) {
+      await downloads.command('snapshot');
+      if (!downloads.snapshotAvailable) return null;
+    }
+    return source(part);
+  });
 }
 
 /// Opens [file] at [start], or without one where the user left it, on whatever
@@ -260,10 +491,14 @@ Future<void> playFile(
   required SyncClient sync,
   MediaPlace? place,
   List<Json>? listing,
+  BroadcastTimeline? verified,
+  bool discover = true,
+  bool savedOnly = false,
   bool requireLocal = false,
   bool play = true,
   Duration? start,
   VoidCallback? onDownloads,
+  VoidCallback? onClosed,
 }) async {
   final updates = UpdateService.instance;
   if (updates.installing || updates.playerOpen) return;
@@ -273,6 +508,12 @@ Future<void> playFile(
   var handedOff = false;
   try {
     final store = sync.store;
+    if (requireLocal && downloads == null) {
+      ScaffoldMessenger.of(context)
+          .showSnackBar(const SnackBar(content: Text('Local copy unavailable. Check storage.')));
+      return;
+    }
+    final selected = file;
     Uri? local;
     Json? saved;
     if (downloads != null) {
@@ -282,7 +523,8 @@ Future<void> playFile(
       local = playbackFile(row);
       if (local != null) saved = row;
       // Missing media (including a removed card) must never silently stream.
-      if ((requireLocal || ['missing', 'unavailable'].contains(row?['status'])) && local == null) {
+      if (requireLocal && !downloads.snapshotAvailable ||
+          (requireLocal || ['missing', 'unavailable'].contains(row?['status'])) && local == null) {
         ScaffoldMessenger.of(context)
             .showSnackBar(const SnackBar(content: Text('Local copy unavailable. Check storage.')));
         return;
@@ -297,26 +539,60 @@ Future<void> playFile(
     place ??= known?.place;
     final itemId = file.itemId ?? known?.itemId ?? WatchStore.provisionalId(file.fileId);
     place ??= store.item(itemId)?.place;
+    BroadcastSession? session;
+    if (!requireLocal &&
+        (downloads == null || downloads.snapshotAvailable) &&
+        place != null &&
+        place.kind == 'stream' &&
+        !itemId.startsWith('file:') &&
+        (verified != null || discover && broadcastCandidate(file.name))) {
+      try {
+        session = await _broadcast(api, store, selected, itemId, place, listing, downloads, start, verified, !play);
+      } on Exception catch (error) {
+        // Optional on older servers and when offline. Never use a partial map.
+        debugPrint('Playing a standalone recording: ${error.runtimeType}');
+      }
+      if (!context.mounted) return;
+    }
+    // Startup was authorized for this saved copy only. A more recent
+    // position on another part cannot silently turn it into a stream.
+    if (!play && verified == null && local != null && session?.initial.local == null) session = null;
+    if (!play && verified != null && session == null) return;
+    final initial = session?.initial;
+    if (savedOnly && (initial == null ? local : initial.local) == null) return;
     final settings = await PlayerSettings.load();
     if (!context.mounted) return;
-    store.remember(itemId, file, place);
+    if (session == null) {
+      store.remember(itemId, file, place);
+    } else {
+      for (final entry in session.files.entries) {
+        store.remember(entry.key, entry.value.$1, entry.value.$2);
+      }
+    }
     final route = Navigator.of(context).push(
       MaterialPageRoute<void>(
         builder: (_) => PlayerScreen(
           api: api,
-          file: file,
-          releasePlayback: release,
+          broadcast: session,
+          file: initial?.file ?? file,
+          releasePlayback: () {
+            release();
+            onClosed?.call();
+          },
           settings: settings,
           sync: sync,
-          itemId: itemId,
-          place: place,
+          itemId: initial?.file.itemId ?? itemId,
+          place: initial?.place ?? place,
           // Sync can finish between pushing this route and building the player.
-          start: start ?? store.item(itemId)?.resumeAt ?? Duration.zero,
+          start: session?.start ?? start ?? store.item(itemId)?.resumeAt ?? Duration.zero,
           play: play,
-          localFile: local,
-          savedPreviews: saved?['previews'],
-          previewFile: previewFile(saved),
+          localFile: initial == null ? local : initial.local,
+          savedPreviews: initial == null ? (saved?['previews']) : initial.previews,
+          previewFile: initial == null ? previewFile(saved) : initial.image,
           onDownloads: onDownloads,
+          // Opening a saved copy from Downloads asks and looks up nothing.
+          downloads: requireLocal ? null : downloads,
+          listing: listing,
         ),
       ),
     );

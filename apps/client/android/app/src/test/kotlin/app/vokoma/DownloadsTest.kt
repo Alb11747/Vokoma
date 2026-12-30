@@ -23,6 +23,170 @@ class DownloadsTest {
         assertTrue(allowed(false, false, true, false))
     }
 
+    @Test fun mixedPoliciesSurviveRestartAndDoNotBlockManualWork() {
+        var saved = """{"wifi":false,"folders":{"legacy":[]}}"""
+        fun restore() = DownloadQueue(JSONObject(saved), temp.root, { null }, { true }) { saved = it }
+        var queue = restore()
+        fun enqueue(id: String, automatic: Boolean) {
+            val files = JSONArray()
+            for (name in listOf(id, "$id-copy")) {
+                val row = JSONObject().put("id", name).put("name", "$name.ts").put("size", 10)
+                if (name != id) row.put("copySize", 3)
+                files.put(row)
+            }
+            val command = JSONObject().put("action", "enqueue").put("files", files)
+            if (automatic) command.put("automatic", true)
+            queue.command(command)
+        }
+        enqueue("auto", true)
+        enqueue("manual", false)
+        enqueue("auto", false) // Duplicate commands cannot relax an existing restriction.
+        queue = restore()
+        assertTrue(queue.data.getJSONObject("folders").has("legacy"))
+        assertTrue(queue.wifiOnly(true))
+        assertFalse(queue.wifiOnly(false))
+        assertEquals("manual", queue.next()!!.getString("id"))
+        assertEquals("auto", queue.next(automatic = true)!!.getString("id"))
+        for (automatic in listOf(true, false)) {
+            val id = if (automatic) "auto" else "manual"
+            val now = System.currentTimeMillis()
+            assertEquals(listOf(id, "$id-copy"), queue.withoutPreviews(now, automatic).map { it.getString("id") })
+            val copy = queue.toPrepare(automatic).single()
+            assertEquals("$id-copy", copy.getString("id"))
+            queue.answered(copy, answer("ready", id, 3), now)
+            queue.finish(queue.claim(automatic = automatic)!!)
+            assertSame(copy, queue.claim(automatic = automatic))
+            queue.finish(copy)
+        }
+        queue = restore()
+        val manual = queue.report()!!
+        assertEquals("manual", manual.getString("copyId"))
+        queue.reported(manual)
+        assertFalse(queue.waitsForServer(false))
+        assertTrue(queue.waitsForServer(true))
+        assertEquals("auto", queue.report(true)!!.getString("copyId"))
+        assertTrue(queue.awaitingReport(JSONObject().put("id", "auto-copy")))
+        assertFalse(queue.awaitingReport(JSONObject().put("id", "manual-copy")))
+    }
+
+    @Test fun interruptedAutomaticPreviewWaitsForItsOwnJob() {
+        var saved = """{"wifi":false}"""
+        fun restore() = DownloadQueue(JSONObject(saved), temp.root, { null }, { true }) { saved = it }
+        val queue = restore()
+        val files = JSONArray().put(JSONObject().put("id", "a").put("name", "a.ts").put("size", 10))
+        queue.command(JSONObject().put("action", "enqueue").put("automatic", true).put("files", files))
+        val server = MockWebServer()
+        server.start(InetAddress.getByName("127.0.0.1"), 0)
+        try {
+            val api = ServerApi(server.url("/").toString(), { it.openConnection() as HttpURLConnection }, { "t" })
+            val previews = Previews(api) { _, _, _, _ -> throw Stopped() }
+            server.enqueue(MockResponse().setBody("""{"state":"ready","previewId":"p","images":{"sizeBytes":4}}"""))
+            previews.talk(queue, mutableSetOf(), this, false) { it() }
+            assertEquals(0, server.requestCount)
+            assertThrows(Stopped::class.java) { previews.talk(queue, mutableSetOf(), this, true) { it() } }
+            assertTrue(queue.waitsForServer(true))
+            assertFalse(queue.waitsForServer(false))
+            assertSame(queue.next(automatic = true), queue.withoutPreviews(System.currentTimeMillis(), true).single())
+
+            // The ready response clears the previous retry. Android then stops
+            // the job while fetch is blocked, before the socket reports failure.
+            var running = true
+            val blocked = Previews(api) { row, _, _, _ ->
+                assertFalse(row.optBoolean("previewsWait"))
+                running = false
+                throw java.io.IOException("connection lost")
+            }
+            server.enqueue(MockResponse().setBody("""{"state":"ready","previewId":"p","images":{"sizeBytes":4}}"""))
+            assertThrows(Stopped::class.java) {
+                blocked.talk(queue, mutableSetOf(), this, true) { action ->
+                    if (!running) throw Stopped()
+                    action()
+                }
+            }
+            val restarted = restore()
+            assertTrue(restarted.waitsForServer(true))
+            assertEquals("a", restarted.withoutPreviews(System.currentTimeMillis(), true).single().getString("id"))
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test fun stopAfterPreviewRenameOnlyCommitsToTheCurrentQueue() {
+        val server = MockWebServer()
+        server.start(InetAddress.getByName("127.0.0.1"), 0)
+        try {
+            val api = ServerApi(server.url("/").toString(), { it.openConnection() as HttpURLConnection }, { "t" })
+            for (replaceSession in listOf(false, true)) {
+                var saved = "{}"
+                var current: DownloadQueue? = null
+                fun restore() = DownloadQueue(JSONObject(saved), temp.root, { null }, { it === current }) { saved = it }
+                val queue = restore()
+                current = queue
+                val files = JSONArray().put(JSONObject().put("id", "a").put("name", "a.ts").put("size", 10))
+                queue.command(JSONObject().put("action", "enqueue").put("files", files))
+                var running = true
+                val previews = Previews(api) { _, _, _, destination ->
+                    val part = File("$destination.part")
+                    part.writeText("jpgs")
+                    assertTrue(part.renameTo(destination))
+                    running = false
+                    if (replaceSession) {
+                        val replacement = restore()
+                        current = replacement
+                        replacement.command(JSONObject().put("action", "count").put("value", 7))
+                    }
+                }
+                server.enqueue(MockResponse().setBody("""{"state":"ready","previewId":"p","images":{"sizeBytes":4}}"""))
+                assertThrows(Stopped::class.java) {
+                    previews.talk(queue, mutableSetOf(), this) { action ->
+                        if (!running) throw Stopped()
+                        action()
+                    }
+                }
+                val restarted = restore()
+                val row = restarted.next()!!
+                if (replaceSession) {
+                    assertEquals(7, restarted.data.getInt("count"))
+                    assertFalse(row.optBoolean("previewsDone"))
+                } else {
+                    assertTrue(row.getBoolean("previewsDone"))
+                    assertEquals(4, row.getJSONObject("previews").getJSONObject("images").getInt("sizeBytes"))
+                }
+            }
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test fun automaticNetworkLossKeepsPartialAndRefusesMeteredReconnect() {
+        val queue = DownloadQueue(JSONObject("""{"wifi":false}"""), temp.root, { null }, { true }) {}
+        val server = MockWebServer()
+        server.start(InetAddress.getByName("127.0.0.1"), 0)
+        try {
+            val dest = File(temp.root, "automatic.ts")
+            val part = File("$dest.part")
+            val tag = "\"" + "b".repeat(64) + "\""
+            var wifi = true
+            fun checkNetwork() {
+                if (!allowed(queue.wifiOnly(true), wifi, !wifi, wifi)) throw Stopped()
+            }
+            fun transfer() = Transfer(server.url("/file").toUrl(), 6, dest,
+                { checkNetwork(); it.openConnection() as HttpURLConnection }, { "test" },
+                { checkNetwork(); it() }, { wifi = false }).run()
+            server.enqueue(MockResponse().setHeader("ETag", tag).setBody("abcdef"))
+            assertThrows(Stopped::class.java) { transfer() }
+            assertTrue(part.length() > 0)
+            val before = part.readText()
+            assertThrows(Stopped::class.java) { transfer() }
+            assertEquals(1, server.requestCount)
+            assertEquals(before, part.readText())
+            assertEquals(tag, File("$dest.etag").readText())
+            assertTrue(allowed(queue.wifiOnly(false), wifi, !wifi, wifi))
+        } finally {
+            server.shutdown()
+        }
+    }
+
     @Test fun queue() {
         var saved = "{}"
         fun restore() = DownloadQueue(JSONObject(saved), temp.root, { null }, { true }) { saved = it }
@@ -95,6 +259,71 @@ class DownloadsTest {
     private fun answer(state: String, id: String = "c", size: Long? = null, error: String? = null) = JSONObject()
         .put("copyId", id).put("state", state).put("sizeBytes", size ?: JSONObject.NULL).put("error", error ?: JSONObject.NULL)
 
+    private fun automaticStream(smaller: Boolean? = true): JSONObject {
+        val file = JSONObject().put("kind", "stream").put("id", "f").put("name", "f.ts")
+            .put("size", 9 * GB).put("copySize", 3 * GB)
+        return JSONObject().put("action", "enqueue").put("automatic", true)
+            .put("smaller", smaller).put("files", JSONArray().put(file))
+    }
+
+    @Test fun automaticStreamCannotSilentlySwitchToOriginalAtEnqueue() {
+        for (selected in listOf(true, false, null)) {
+            for (current in listOf(true, false)) {
+                val queue = DownloadQueue(JSONObject().put("smaller", current), temp.root, { null }, { true }) {}
+                queue.command(automaticStream(selected))
+                assertEquals(current, queue.data.getBoolean("smaller"))
+                if (selected == false && !current) {
+                    assertEquals(9 * GB, queue.next(automatic = true)!!.getLong("size"))
+                } else {
+                    assertNull(queue.next(automatic = true))
+                    assertEquals(3 * GB, queue.toPrepare(true).single().getLong("size"))
+                }
+            }
+        }
+
+        // Originals were selected, then a manual action switched back to copies.
+        val queue = DownloadQueue(JSONObject(), temp.root, { null }, { true }) {}
+        val batch = automaticStream(false)
+        batch.getJSONArray("files").put(JSONObject().put("kind", "stream").put("id", "g")
+            .put("name", "g.ts").put("size", 9 * GB))
+        assertThrows(DownloadError::class.java) { queue.command(batch) }
+        assertEquals(0, queue.data.getJSONArray("items").length())
+    }
+
+    @Test fun automaticCopyRefusalRequiresExplicitOriginalApproval() {
+        var saved = "{}"
+        fun restore() = DownloadQueue(JSONObject(saved), temp.root, { null }, { true }) { saved = it }
+        val queue = restore()
+        queue.command(automaticStream())
+        val server = MockWebServer()
+        server.start(InetAddress.getByName("127.0.0.1"), 0)
+        try {
+            val api = ServerApi(server.url("/").toString(), { it.openConnection() as HttpURLConnection }, { "t" })
+            // A provisional listing estimate can be wrong after codec probing
+            // or a move to overflow storage. Both return the same refusal.
+            server.enqueue(MockResponse().setResponseCode(409).setBody("""{"error":{"code":"copy_not_offered"}}"""))
+            Copies(api).talk(queue, mutableSetOf(), this, true) { it() }
+            assertEquals(1, server.requestCount)
+            assertEquals("POST /api/files/f/copy HTTP/1.1", server.takeRequest().requestLine)
+            val restarted = restore()
+            val row = restarted.data.getJSONArray("items").getJSONObject(0)
+            assertEquals("failed", row.getString("status"))
+            assertTrue(row.getBoolean("copy"))
+            assertEquals(3 * GB, row.getLong("size"))
+            assertNull(restarted.next())
+            assertNull(restarted.next(automatic = true))
+            restarted.command(JSONObject().put("action", "resume").put("id", "f"))
+            assertSame(row, restarted.toPrepare(true).single())
+            assertNull(restarted.next(automatic = true))
+            restarted.command(JSONObject().put("action", "original").put("id", "f"))
+            assertSame(row, restarted.next(automatic = true))
+            assertFalse(row.optBoolean("copy"))
+            assertEquals(9 * GB, row.getLong("size"))
+        } finally {
+            server.shutdown()
+        }
+    }
+
     @Test fun smallerCopies() {
         var saved = "{}"
         fun restore() = DownloadQueue(JSONObject(saved), temp.root, { null }, { true }) { saved = it }
@@ -112,7 +341,7 @@ class DownloadsTest {
         assertEquals("preparing", row().getString("status"))
         assertEquals(6 * GB, command("snapshot").getLong("remaining"))
         assertNull(queue.next())
-        assertTrue(queue.waitsForServer)
+        assertTrue(queue.waitsForServer(false))
 
         queue.answered(queue.toPrepare()[0], answer("running"), 5)
         queue = restore()
@@ -138,7 +367,7 @@ class DownloadsTest {
         assertEquals("c", report.getString("copyId"))
         assertTrue(report.getBoolean("saved"))
         queue.reported(report)
-        assertFalse(queue.waitsForServer)
+        assertFalse(queue.waitsForServer(false))
         command("remove")
         assertNull(queue.report())
 
@@ -299,11 +528,11 @@ class DownloadsTest {
             queue = restore()
             server.enqueue(MockResponse().setResponseCode(502))
             talk()
-            assertFalse(queue.waitsForServer)
+            assertFalse(queue.waitsForServer(false))
             server.enqueue(answer("queued"))
             talk()
             assertEquals("POST /api/files/f/previews HTTP/1.1", server.takeRequest().requestLine)
-            assertTrue(queue.waitsForServer)
+            assertTrue(queue.waitsForServer(false))
             assertTrue(row().isNull("previews"))
 
             // Too large for the budget: only the loudness, and a new try tomorrow.
@@ -311,7 +540,7 @@ class DownloadsTest {
             talk()
             assertEquals(-20.5, row().getJSONObject("previews").getJSONArray("loudness").getDouble(0), 0.0)
             assertFalse(row().has("previewPath"))
-            assertFalse(queue.waitsForServer)
+            assertFalse(queue.waitsForServer(false))
             val now = System.currentTimeMillis()
             assertTrue(queue.withoutPreviews(now).isEmpty())
             assertEquals(1, queue.withoutPreviews(now + 25 * 3600_000).size)
@@ -321,7 +550,7 @@ class DownloadsTest {
             fetch = { _, _, _, _ -> throw java.io.IOException() }
             server.enqueue(answer("ready", 4))
             talk()
-            assertTrue(queue.waitsForServer)
+            assertTrue(queue.waitsForServer(false))
             assertTrue(row().getJSONObject("previews").isNull("images"))
 
             fetch = { row, url, size, file ->
@@ -333,7 +562,7 @@ class DownloadsTest {
             server.enqueue(answer("ready", 4))
             talk()
             queue = restore()
-            assertFalse(queue.waitsForServer)
+            assertFalse(queue.waitsForServer(false))
             assertTrue(queue.withoutPreviews(now + 25 * 3600_000).isEmpty())
             val images = File(row().getString("previewPath"))
             assertEquals("old.ts.jpgs", images.name)
@@ -361,13 +590,13 @@ class DownloadsTest {
             enqueue()
             server.enqueue(answer("queued"))
             talk()
-            assertTrue(queue.waitsForServer)
+            assertTrue(queue.waitsForServer(false))
             queue.command(JSONObject().put("action", "pause").put("id", "g"))
-            assertFalse(queue.waitsForServer)
+            assertFalse(queue.waitsForServer(false))
             queue.command(JSONObject().put("action", "resume").put("id", "g"))
             server.enqueue(answer("failed"))
             talk()
-            assertFalse(queue.waitsForServer)
+            assertFalse(queue.waitsForServer(false))
             assertTrue(queue.withoutPreviews(System.currentTimeMillis()).isEmpty())
             assertEquals(1, queue.withoutPreviews(now + 25 * 3600_000).size)
         } finally {

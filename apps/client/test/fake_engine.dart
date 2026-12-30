@@ -60,9 +60,13 @@ class FakeEngine implements PlayerEngine {
     return c.future;
   }
 
+  /// An earlier command that [setSpeed] waits for.
+  Future<void>? speedAfter;
+
   @override
   Future<void> setSpeed(double value) async {
     calls.add('speed $value');
+    if (speedAfter case final earlier?) await earlier;
     speed = value;
     speeds.add(value);
   }

@@ -61,7 +61,15 @@ async function test() {
       const url = new URL(route.request().url());
       if (url.origin !== 'https://fixture.invalid') return route.abort();
       const name = url.pathname.slice(1) || 'index.html';
-      if (name === 'api/files/test') return route.fulfill({json: {remuxRevision: revision}});
+      if (name === 'api/files/test') return route.fulfill({json: {container:'mpegts', remuxRevision: revision}});
+      if (name === 'api/files/unsupported') return route.fulfill({json:{container:'mpegts'}});
+      if (name === 'api/files/replaced') return route.fulfill({json:{container:'mov,mp4,m4a,3gp,3g2,mj2'}});
+      if (name === 'api/files/replaced/content') {
+        const file = path.join(wire, 'direct.mp4');
+        const size = fs.statSync(file).size;
+        return route.fulfill({path:file, status:206, contentType:'video/mp4',
+          headers:{'content-range':'bytes 0-' + (size-1) + '/' + size}});
+      }
       if (name === 'api/files/test/remux') {
         assert.equal(url.searchParams.get('revision'), revision);
         const ms = url.searchParams.get('startMs');
@@ -69,8 +77,11 @@ async function test() {
         if (ms === '60000') return;
         if (ms === '75000' || ms === '70000') return route.fulfill({status: ms === '75000' ? 409 : 422});
         assert.ok(['0', '12700', '36000', '86600'].includes(ms));
-        const fields = Object.entries(headers(ms)).filter(([k]) => k.startsWith('x-vokoma-'));
-        return route.fulfill({path: path.join(wire, ms + '.mp4'), headers: Object.fromEntries(fields)});
+        const fields = Object.fromEntries(Object.entries(headers(ms)).filter(([k]) => k.startsWith('x-vokoma-')));
+        // A 90 kHz transport clock can put the first picture between milliseconds.
+        // Exercise a one-tick offset on the resumed clip, leaving integer cases too.
+        if (ms === '12700') fields['x-vokoma-origin-ms'] = String(Number(fields['x-vokoma-origin-ms']) + 1 / 90);
+        return route.fulfill({path: path.join(wire, ms + '.mp4'), headers: fields});
       }
       const file = ['sqlite3.wasm', 'engine_fixture.webm'].includes(name) ? name : path.join(web, name);
       if (!fs.existsSync(file)) return route.fulfill({status: 404});
@@ -96,7 +107,7 @@ async function test() {
     for (const target of [0, 86.6, 12.7, 42]) {
       assert.ok(framesSeen.some(pts => Math.abs(pts - 73.32 - target) < 0.041), 'frame at ' + target);
     }
-    assert.deepEqual(requests, ['0','86600','12700','12700','75000','36000','70000','60000']);
+    assert.deepEqual(requests, ['0','86600','12700','12700','75000','86600','0','36000','70000','60000']);
   } finally {
     await browser.close();
   }

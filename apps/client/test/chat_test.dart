@@ -7,6 +7,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:vokoma/api/api.dart';
+import 'package:vokoma/features/downloads/scope_consent.dart';
+import 'package:vokoma/features/player/auto_speed.dart';
 import 'package:vokoma/features/player/chat/chat_layout.dart';
 import 'package:vokoma/features/player/chat/heatmap.dart';
 import 'package:vokoma/features/player/chat/message.dart';
@@ -60,6 +62,7 @@ class ChatApi implements Api {
   int polls = 0;
   int images = 0;
   bool png = false;
+  List<Map<String, int>>? spikes;
   bool stall = false;
   int cancelled = 0;
   bool failPage = false;
@@ -75,6 +78,7 @@ class ChatApi implements Api {
     return {
       'state': state,
       'heatmap': List.generate(240, (i) => (10 + 6 * sin(i / 10) + 4 * sin(i / 3) + i % 5).round()),
+      'chatSpikes': ?spikes,
     };
   }
 
@@ -138,12 +142,17 @@ void main() {
   });
   tearDown(() => controller.dispose());
 
+  final spikes = <List<SpeedWindow>>[];
+  setUp(spikes.clear);
+
   Future<void> show(
     WidgetTester t, {
     bool enabled = true,
     bool pip = false,
     bool desktop = false,
     Widget? overlay,
+    Widget? offer,
+    bool showControls = true,
   }) async {
     t.view.devicePixelRatio = 1;
     t.view.physicalSize = tall;
@@ -162,6 +171,7 @@ void main() {
             pip: pip,
             desktop: desktop,
             overlay: overlay,
+            onSpikes: spikes.add,
             video: (button, map) => TouchPlayer(
               controller: controller,
               settings: settings,
@@ -169,7 +179,8 @@ void main() {
               inPictureInPicture: pip,
               onPictureInPicture: () {},
               onRotate: (_) {},
-              showControls: true,
+              showControls: showControls,
+              offer: offer,
               chatButton: button,
               heatmap: map,
             ),
@@ -192,6 +203,19 @@ void main() {
     expect(activity([0, 0]), isEmpty);
     expect(activity([4, 4, 4, 5000, 4]).first, greaterThan(.5));
     expect(nameColor('#000000').computeLuminance(), greaterThan(.2));
+  });
+
+  testWidgets('reports the bursts of a chat that is ready, if the server sends them', (t) async {
+    await show(t);
+    expect(spikes, isEmpty, reason: 'an older server');
+    await show(t, enabled: false);
+    api.spikes = [
+      {'startMs': 0, 'endMs': 20000},
+    ];
+    await show(t);
+    expect(spikes, [
+      [(startMs: 0, endMs: 20000)],
+    ]);
   });
 
   testWidgets('same video through rotation, independent toggles, no chat in PiP', (t) async {
@@ -535,5 +559,18 @@ void main() {
     expect(find.text('Continue at 12:00'), findsOneWidget);
     expect(offer.bottom, lessThan(t.getTopLeft(find.byType(ListView)).dy));
     expect(t.getRect(find.byType(TouchPlayer)).contains(offer.center), isTrue);
+  });
+
+  testWidgets('portrait download question sits inside the video above chat and leaves room for controls', (t) async {
+    final question = ScopeQuestion(label: 'A channel with quite a long name for one line', onAnswer: (_) {});
+    await show(t, offer: question, showControls: false);
+    final card = t.getRect(find.descendant(of: find.byType(ScopeQuestion), matching: find.byType(Material)).first);
+    expect(card.bottom, lessThan(t.getTopLeft(find.byType(ListView)).dy));
+    expect(t.getRect(find.byType(TouchPlayer)).expandToInclude(card), t.getRect(find.byType(TouchPlayer)));
+    expect(find.byTooltip('Back'), findsNothing);
+    await t.tapAt(card.bottomCenter + const Offset(0, 16));
+    await t.pump(const Duration(milliseconds: 400));
+    expect(find.byTooltip('Back'), findsOneWidget);
+    expect(find.byType(ScopeQuestion), findsNothing);
   });
 }

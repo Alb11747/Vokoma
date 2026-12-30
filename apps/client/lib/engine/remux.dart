@@ -53,15 +53,22 @@ class Remux {
   Future<http.StreamedResponse> _get(Uri uri) =>
       _client.send(http.AbortableRequest('GET', uri, abortTrigger: _abort.future)..followRedirects = false);
 
-  Future<void> run() async {
+  // The filename only tells us when to check. A replacement may retain
+  // the .ts suffix while its bytes are already browser-playable.
+  Future<bool> needsRemux() async {
+    if (revision != null) return true;
     // Remove only the final /content, preserving percent-encoded file ids.
     final file = content.replace(pathSegments: content.pathSegments.take(content.pathSegments.length - 1));
-    if (revision == null) {
-      final response = await http.Response.fromStream(await _get(file));
-      if (response.statusCode != 200) throw const FormatException();
-      revision = (jsonDecode(response.body) as Map)['remuxRevision'] as String?;
-      if (revision == null) throw UnsupportedError('Unsupported recording');
-    }
+    final response = await http.Response.fromStream(await _get(file));
+    if (response.statusCode != 200) throw const FormatException();
+    final metadata = jsonDecode(response.body) as Map;
+    if ((metadata['container'] as String) != 'mpegts') return false;
+    revision = metadata['remuxRevision'] as String?;
+    if (revision == null) throw UnsupportedError('Unsupported recording');
+    return true;
+  }
+
+  Future<void> run() async {
     final response = await _get(
       content
           .resolve('remux')
@@ -73,7 +80,8 @@ class Remux {
     if (response.statusCode != 200 || headers['x-vokoma-revision'] != revision) throw const FormatException();
     final type = 'video/mp4; codecs="${headers['x-vokoma-codecs']}"';
     if (!web.window.has('MediaSource') || !web.MediaSource.isTypeSupported(type)) throw UnsupportedError(type);
-    origin = int.parse(headers['x-vokoma-origin-ms']!) / 1000;
+    origin = double.parse(headers['x-vokoma-origin-ms']!) / 1000;
+    if (!origin.isFinite || origin < 0) throw const FormatException();
     first = int.parse(headers['x-vokoma-first-ms']!) / 1000;
     duration = Duration(milliseconds: int.parse(headers['x-vokoma-duration-ms']!));
     if (_abort.isCompleted) return;

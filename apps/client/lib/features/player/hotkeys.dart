@@ -98,6 +98,17 @@ class KeySteps {
   final double speed;
 }
 
+/// The injected Alt is part of the remap and never changes the jump.
+PlayerAction? numpadAction(int digit, KeySteps steps) => switch (digit) {
+  1 => SeekBy(-steps.seek),
+  2 => const TogglePlay(),
+  3 => SeekBy(steps.seek),
+  4 => ChangeSpeed(-steps.speed),
+  5 => const ToggleNormalSpeed(),
+  6 => ChangeSpeed(steps.speed),
+  _ => null,
+};
+
 /// Maps a key press to an action, or null when the key does nothing.
 ///
 /// Modifiers must match exactly, so for example plain `M` and number keys do

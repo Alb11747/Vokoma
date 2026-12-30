@@ -1,7 +1,7 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:vokoma/api/library.dart';
 import 'package:vokoma/features/browser/continue_watching.dart';
-import 'package:vokoma/features/player/player_settings.dart';
+import 'package:vokoma/features/player/on_start.dart';
 import 'package:vokoma/sync/watch_state.dart';
 
 const played = RangeKind.played, skimmed = RangeKind.skimmed;

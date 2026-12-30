@@ -85,7 +85,7 @@ class WebEngine implements BrowserEngine, TransportPlayback {
         remux.duration = previous.duration;
         remux.gaps.addAll(previous.gaps);
       }
-      unawaited(_stream(source, remux));
+      unawaited(_stream(source, remux, href));
     } else {
       video.src = href;
     }
@@ -97,8 +97,16 @@ class WebEngine implements BrowserEngine, TransportPlayback {
     if (play && transport && source == _source && source.playRequest == 0) unawaited(this.play());
   }
 
-  Future<void> _stream(_Source source, Remux remux) async {
+  Future<void> _stream(_Source source, Remux remux, String href) async {
     try {
+      final transport = await remux.needsRemux();
+      if (source != _source) return;
+      if (!transport) {
+        source.remux = null;
+        remux.close();
+        source.video.src = href;
+        return;
+      }
       await remux.run();
     } on UnsupportedError {
       _fail(source, PlaybackFailure.format, 'Unsupported recording. Try the native app.');
@@ -188,6 +196,12 @@ class WebEngine implements BrowserEngine, TransportPlayback {
   Future<void> play() async {
     final source = _source;
     if (source == null) return;
+    final remux = source.remux;
+    if (remux != null && source.video.ended) {
+      // The attached stream may start at a later seek or have evicted its
+      // beginning. Reopen from zero with the same revision and known gaps.
+      return _load(source.uri, '', Duration.zero, true, transport: true, previous: remux);
+    }
     final request = ++source.playRequest;
     if (source.remux != null && !source.opened.isCompleted) {
       await source.opened.future;

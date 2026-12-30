@@ -10,8 +10,68 @@
 #include <variant>
 
 #include "flutter/generated_plugin_registrant.h"
+#include "numpad.h"
 
 namespace {
+
+// The single runner window installs the hook on its message-loop thread.
+// No Flutter calls, logging or allocation on the keyboard input path.
+constexpr UINT kNumpadMessage = WM_APP + 0x56;
+HHOOK keyboard_hook = nullptr;
+HWND player_window = nullptr;
+int activation = 0;
+Numpad numpad;
+
+bool Held(int key) {
+  return (GetAsyncKeyState(key) & 0x8000) != 0;
+}
+
+LRESULT CALLBACK PlaybackKey(int code, WPARAM message, LPARAM data) {
+  if (code == HC_ACTION && activation >= 0) {
+    const auto& key = *reinterpret_cast<const KBDLLHOOKSTRUCT*>(data);
+    const int digit = NumpadDigit(key.scanCode, (key.flags & LLKHF_EXTENDED) != 0);
+    if (digit && key.vkCode != VK_PACKET) {
+      const bool up = (key.flags & LLKHF_UP) != 0;
+      const bool injected = (key.flags & LLKHF_INJECTED) != 0;
+      auto& press = numpad.presses[injected][digit - 1];
+      const bool first = !up && !press;
+      // The hook runs before the OS updates key state. Don't take over a
+      // repeat of a key already down when the hook was installed.
+      const bool held_before_install = first && Held(static_cast<int>(key.vkCode));
+      const bool alt = (key.flags & LLKHF_ALTDOWN) != 0 || Held(VK_MENU);
+      const bool other = held_before_install || Held(VK_SHIFT) || Held(VK_CONTROL) ||
+                         Held(VK_LWIN) || Held(VK_RWIN);
+      auto decision = numpad.Handle(digit, up, injected, alt, other, activation);
+      if (decision == KeyDecision::dispatch &&
+          !PostMessage(player_window, kNumpadMessage, digit, activation)) {
+        decision = numpad.PostFailed(digit, injected, first);
+      }
+      if (decision != KeyDecision::pass) return 1;
+    }
+  }
+  return CallNextHookEx(nullptr, code, message, data);
+}
+
+// Runs on the hook's own thread, outside the callback. Never wait for a
+// release or queue a cleanup message that could outlive this player.
+bool SetNumpad(HWND window, int session) {
+  activation = session;
+  if (numpad.ResetIfDetached(session)) {
+    if (keyboard_hook && !UnhookWindowsHookEx(keyboard_hook)) return false;
+    player_window = nullptr;
+    keyboard_hook = nullptr;
+    return true;
+  }
+  if (session > 0 && !keyboard_hook) {
+    player_window = window;
+    keyboard_hook = SetWindowsHookEx(WH_KEYBOARD_LL, PlaybackKey, GetModuleHandle(nullptr), 0);
+    if (!keyboard_hook) {
+      activation = 0;
+      return false;
+    }
+  }
+  return true;
+}
 
 constexpr wchar_t kExitWindowClass[] = L"VOKOMA_PIP_EXIT";
 constexpr WORD kExitButtonId = 0x5650;
@@ -97,7 +157,16 @@ bool FlutterWindow::OnCreate() {
   window_channel_->SetMethodCallHandler(
       [this](const flutter::MethodCall<flutter::EncodableValue>& call,
              std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result) {
-        if (call.method_name() == "setMode") {
+        if (call.method_name() == "setNumpad") {
+          const auto* session = std::get_if<int32_t>(call.arguments());
+          if (!session) {
+            result->Error("bad_args", "Expected a numpad activation number");
+          } else if (!SetNumpad(GetHandle(), *session)) {
+            result->Error("hook_failed", "Could not change the global numpad shortcuts");
+          } else {
+            result->Success();
+          }
+        } else if (call.method_name() == "setMode") {
           const auto* args = std::get_if<flutter::EncodableMap>(call.arguments());
           const std::string* name = nullptr;
           const double* opacity = nullptr;
@@ -440,6 +509,7 @@ bool FlutterWindow::LayoutExitButton(HWND hwnd) {
 }
 
 void FlutterWindow::OnDestroy() {
+  SetNumpad(nullptr, -1);
   ReleasePip();
   mode_ = WindowMode::kNormal;
   window_channel_ = nullptr;
@@ -454,6 +524,15 @@ LRESULT
 FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
                               WPARAM const wparam,
                               LPARAM const lparam) noexcept {
+  if (message == kNumpadMessage) {
+    if (activation > 0 && lparam == activation && wparam >= 1 && wparam <= 6 &&
+        window_channel_) {
+      window_channel_->InvokeMethod("numpad", std::make_unique<flutter::EncodableValue>(
+          flutter::EncodableList{flutter::EncodableValue(activation),
+                                 flutter::EncodableValue(static_cast<int>(wparam))}));
+    }
+    return 0;
+  }
   // Moving a window to a monitor with another scale makes Windows suggest a
   // new size. The place that is being restored is already the right one.
   if (changing_mode_ && message == WM_DPICHANGED) {

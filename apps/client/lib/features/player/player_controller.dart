@@ -4,19 +4,47 @@ import 'dart:collection';
 import 'package:flutter/foundation.dart';
 
 import '../../engine/player_engine.dart';
+import 'auto_speed.dart';
+import 'broadcast.dart';
 import 'hotkeys.dart';
 import 'loudness.dart';
 import 'tracks.dart';
+
+/// Identity is the generation of this attempt. Replacing a destination also
+/// replaces its classification, but carries the last committed origin and intent.
+class PartSwitch {
+  PartSwitch(this.origin, this.target, this.kind, this.play);
+
+  final Duration origin;
+  final PartPosition target;
+  final SwitchKind kind;
+  bool play;
+  Duration get position => Duration(milliseconds: target.part.offsetMs + target.positionMs);
+}
+
+enum SwitchKind { jump, scrub, advance }
 
 /// Player behaviour on top of a [PlayerEngine]: speed rules, the pacing of
 /// frame steps and touch seeks, holding, and track choices. Window actions
 /// (fullscreen, leaving) belong to the screen.
 class PlayerController {
-  PlayerController(this.engine, {TrackPreference? tracks, this.onTracksChosen, this._maxSpeed = topSpeed})
-    : trackPreference = tracks ?? TrackPreference() {
+  PlayerController(
+    this.engine, {
+    TrackPreference? tracks,
+    this.onTracksChosen,
+    this._maxSpeed = topSpeed,
+    this.auto,
+    this.timeline,
+    this.activePart,
+    this.switchPart,
+    this.beginSwitch,
+    this.cancelReadiness,
+  }) : trackPreference = tracks ?? TrackPreference() {
     _positions = engine.positionStream.listen((position) {
+      if (switching) return;
       // A 0 can also be left from before the engine went to the start position.
       if (position > Duration.zero || _openedAt == Duration.zero) _openedAt = null;
+      _followAuto(position);
     });
   }
 
@@ -26,6 +54,25 @@ class PlayerController {
   static const topSpeed = 4.0;
 
   final PlayerEngine engine;
+  final BroadcastTimeline? timeline;
+  BroadcastPart? activePart;
+  final Future<void> Function(PartSwitch request)? switchPart;
+  final bool Function()? beginSwitch;
+  PartSwitch? _switch;
+  PartSwitch? get pendingSwitch => _switch;
+  bool get switching => _switch != null;
+  final VoidCallback? cancelReadiness;
+
+  bool pauseRequested = false;
+
+  Duration get offset => Duration(milliseconds: activePart?.offsetMs ?? 0);
+  Duration get duration => timeline == null ? engine.duration : Duration(milliseconds: timeline!.durationMs);
+  Duration globalSample(Duration local) => timeline?.enginePosition(activePart!.itemId, local) ?? local;
+  Duration get localPosition => position - offset;
+  List<Chapter> get chapters => timeline == null
+      ? engine.chapters
+      : [for (final c in engine.chapters) Chapter(start: c.start + offset, title: c.title)];
+
   final TrackPreference trackPreference;
 
   /// Called after the user changed [trackPreference].
@@ -61,8 +108,9 @@ class PlayerController {
   double _gain = 0;
   bool _night = false;
 
-  ({Duration position, SeekMode mode})? _nextSeek;
+  ({Duration position, SeekMode mode, PartSwitch? request, bool scrub})? _nextSeek;
   Future<void>? _seeking;
+  Completer<void>? _replaceSeek;
   bool _disposed = false;
   late final StreamSubscription<Duration> _positions;
 
@@ -76,6 +124,9 @@ class PlayerController {
 
   ({double speed, bool playing})? _held;
 
+  /// Whether a finger holds the video, which plays it even if it was paused.
+  bool get holding => _held != null;
+
   /// Whether to play on after scrubbing; null when not scrubbing.
   bool? _scrubResumes;
 
@@ -88,15 +139,77 @@ class PlayerController {
   set maxSpeed(double speed) {
     _maxSpeed = speed;
     // [previousSpeed] and the speed after a hold are limited when they return.
-    if (engine.speed > speed) unawaited(setSpeed(speed));
+    if (this.speed > speed) unawaited(_applySpeed(speed));
   }
 
-  /// Plays at [speed] as far as it is allowed, and returns the speed used.
+  /// Plays at the [speed] that the user chose, as far as it is allowed, and
+  /// returns the speed used. The choice ends auto speed.
+  Future<double> setSpeed(double speed) {
+    auto?.enabled = false;
+    return _applySpeed(speed);
+  }
+
+  /// The speed asked for last. The engine reports an older one until it has
+  /// carried out the command, so decisions must not use its value.
+  double get speed => _pendingSpeed ?? engine.speed;
+  double? _pendingSpeed;
+  int _speedChanges = 0;
+
   /// Every change of the speed goes through here.
-  Future<double> setSpeed(double speed) async {
-    final allowed = _clampSpeed(speed);
-    await engine.setSpeed(allowed);
+  Future<double> _applySpeed(double speed) async {
+    final change = ++_speedChanges;
+    final allowed = _pendingSpeed = _clampSpeed(speed);
+    try {
+      await engine.setSpeed(allowed);
+    } finally {
+      // A newer change is still on its way.
+      if (change == _speedChanges) _pendingSpeed = null;
+    }
     return allowed;
+  }
+
+  /// Decides the speed while the user has turned it on. Null where it is not
+  /// offered: only streams have it.
+  final AutoSpeed? auto;
+
+  /// Whether auto speed is turned on. It can still have nothing to go by; then
+  /// the speed stays as it is.
+  bool get autoSpeed => auto?.enabled ?? false;
+  set autoSpeed(bool on) => _changeAuto((auto) => auto.enabled = on);
+
+  /// Tells [auto] what is known about the open file, also when that is nothing
+  /// (any more). The times are those of the engine, so for a broadcast they
+  /// are inside the active part. When another part is opened, call this with
+  /// what is known of that part; [opened] then starts anew.
+  void setSpeedSignals({List<List<SpeedWindow>>? silenceByTrack, List<SpeedWindow>? chatSpikes}) {
+    // Told repeatedly. The same again must not slow down a silence.
+    if (auto case final auto?) {
+      final drove = auto.driving;
+      if (auto.use(silenceByTrack: silenceByTrack, chatSpikes: chatSpikes)) _restartAuto(drove);
+    }
+  }
+
+  void _changeAuto(void Function(AutoSpeed auto) change) {
+    if (auto case final auto?) {
+      final drove = auto.driving;
+      change(auto);
+      _restartAuto(drove);
+    }
+  }
+
+  /// Ends a speed that no longer fits the place, track or file. [drove] is
+  /// whether auto speed had set it; what the user chose stays.
+  void _restartAuto(bool drove) {
+    auto?.restart();
+    if (drove && _held == null && speed != 1) unawaited(_applySpeed(1));
+  }
+
+  /// Takes the engine's own position: the target of a seek, which the
+  /// controller's says at once, is not a place that plays yet.
+  void _followAuto(Duration position) {
+    if (_held != null || scrubbing || _seeking != null || _openedAt != null || _suspendedAt != null) return;
+    final wanted = auto?.speedAt(position, maxSpeed: maxSpeed);
+    if (wanted != null && wanted != speed) unawaited(_applySpeed(wanted));
   }
 
   final _steps = Queue<bool>();
@@ -115,10 +228,10 @@ class PlayerController {
         return null;
       case SeekSection(:final forward):
         // Keep bookmarks out of the embedded chapter list used for intro skipping.
-        final markers = {for (final chapter in engine.chapters) chapter.start, ...bookmarks}.toList()..sort();
+        final markers = {for (final chapter in chapters) chapter.start, ...bookmarks}.toList()..sort();
         final at = position;
         final target = forward
-            ? markers.firstWhere((time) => time > at, orElse: () => engine.duration)
+            ? markers.firstWhere((time) => time > at, orElse: () => duration)
             : markers.lastWhere((time) => time < at, orElse: () => Duration.zero);
         // A zero duration can mean the end is still unknown.
         if (forward ? target > at : target < at) touchSeek(target, mode: SeekMode.exact);
@@ -137,15 +250,18 @@ class PlayerController {
         step(forward: forward, isRepeat: isRepeat);
         return null;
       case ChangeSpeed(:final delta):
-        final current = engine.speed;
+        final current = speed;
         final next = current + delta;
         // Large steps, and those after a stop at the limits, could skip it.
         final passesNormal = current < 1 && next > 1 || current > 1 && next < 1;
         return speedLabel(await setSpeed(passesNormal ? 1 : next));
       case ToggleNormalSpeed():
-        final current = engine.speed;
+        final current = speed;
+        final automatic = auto?.driving ?? false;
+        auto?.enabled = false;
         if (current != 1.0) {
-          previousSpeed = current;
+          // Only a speed that the user chose is worth returning to.
+          if (!automatic) previousSpeed = current;
           return speedLabel(await setSpeed(1));
         }
         final previous = previousSpeed;
@@ -165,7 +281,7 @@ class PlayerController {
   /// running, so releasing the key stops stepping at once instead of
   /// draining a backlog. Back steps cost 20–500 ms depending on the file.
   void step({required bool forward, bool isRepeat = false}) {
-    if (_disposed) return;
+    if (_disposed || switching) return;
     if (isRepeat && _stepping != null) return;
     _steps.add(forward);
     _stepping ??= _drainSteps();
@@ -194,24 +310,34 @@ class PlayerController {
     _disposed = true;
     _steps.clear();
     _nextSeek = null;
+    _switch = null;
+    _replaceSeek?.complete();
+    _replaceSeek = null;
     unawaited(_positions.cancel());
     seekTarget.dispose();
   }
 
   // A failed seek can settle at the old time after the stream was closed.
   Duration? _suspendedAt;
-  Duration get position => _suspendedAt ?? seekTarget.value ?? _openedAt ?? engine.position;
+  Duration get position => _suspendedAt ?? seekTarget.value ?? actualPosition;
+  Duration get actualPosition => _switch?.origin ?? _openedAt ?? globalSample(engine.position);
 
   /// Call right after the engine opened a file at [start].
   void opened(Duration start) {
     _suspendedAt = null;
     _openedAt = start;
+    _restartAuto(auto?.driving ?? false);
   }
 
   bool get scrubbing => _scrubResumes != null;
 
+  // The engine may already show a tentative local frame when the gesture
+  // crosses a boundary. Only the pre-gesture owner can save this origin.
+  Duration? _scrubOrigin;
+  Duration? get scrubOrigin => scrubbing ? _scrubOrigin : null;
+
   Duration _inside(Duration position) {
-    final end = engine.duration;
+    final end = duration;
     return position < Duration.zero
         ? Duration.zero
         : end > Duration.zero && position > end
@@ -223,14 +349,81 @@ class PlayerController {
   void touchSeek(Duration position, {SeekMode mode = SeekMode.responsive}) =>
       _touchSeek(position, mode: mode, scrubbing: false);
 
-  void _touchSeek(Duration position, {required SeekMode mode, required bool scrubbing}) {
+  /// Only the screen can distinguish EOF from a broken network stream.
+  void advance() {
+    final part = activePart!;
+    final end = Duration(milliseconds: part.offsetMs + part.durationMs);
+    if (end < duration && seekTarget.value == null && !scrubbing) {
+      _touchSeek(end, mode: SeekMode.exact, scrubbing: false, advance: true);
+    }
+  }
+
+  void _touchSeek(Duration position, {required SeekMode mode, required bool scrubbing, bool advance = false}) {
     if (_disposed) return;
     final target = _inside(position);
-    onSeek?.call(this.position, target, scrubbing: scrubbing);
-    if (_openedAt != null) _openedAt = target;
-    _nextSeek = (position: target, mode: mode);
+    final local = timeline?.locate(target.inMilliseconds);
+    if (local == null) {
+      onSeek?.call(this.position, target, scrubbing: scrubbing);
+      if (_openedAt != null) _openedAt = target;
+    } else if (switching || local.part != activePart) {
+      final previous = _switch;
+      final play =
+          previous?.play ??
+          (!_pausing &&
+              !pauseRequested &&
+              (advance || (_held?.playing ?? _scrubResumes ?? _wantedPlaying ?? engine.playing)));
+      final kind = advance
+          ? SwitchKind.advance
+          : scrubbing
+          ? SwitchKind.scrub
+          : SwitchKind.jump;
+      final request = PartSwitch(scrubOrigin ?? actualPosition, local, kind, play);
+      if (previous == null) {
+        if (beginSwitch?.call() == false) return;
+        _toggle++;
+        _wantedPlaying = null;
+        _steps.clear();
+        _replaceSeek?.complete();
+        _replaceSeek = null;
+      }
+      _switch = request;
+      cancelReadiness?.call();
+    }
+    _queue(target, mode, scrub: scrubbing);
+  }
+
+  // The panel interrupts the gesture. Its eventual pointer-up must not
+  // replace a retry or wake the engine behind the panel.
+  void holdSwitch() {
+    _scrubResumes = null;
+    holdEnd();
+  }
+
+  void retrySwitch({required bool play}) {
+    final previous = _switch!;
+    _switch = PartSwitch(previous.origin, previous.target, previous.kind, previous.play && play);
+    _queue(previous.position, SeekMode.exact);
+  }
+
+  void _queue(Duration target, SeekMode mode, {bool scrub = false}) {
+    _nextSeek = (position: target, mode: mode, request: _switch, scrub: scrub);
     seekTarget.value = target;
+    _restartAuto(auto?.driving ?? false);
     _seeking ??= _drainSeeks();
+  }
+
+  /// Publish the owner before the recorder observes the winning seek.
+  bool commitSwitch(PartSwitch request, VoidCallback startRecording) {
+    assert(request == _switch);
+    _scrubOrigin = null;
+    activePart = request.target.part;
+    opened(request.position);
+    _switch = null;
+    startRecording();
+    if (request.kind != SwitchKind.advance) {
+      onSeek?.call(request.origin, request.position, scrubbing: request.kind == SwitchKind.scrub);
+    }
+    return request.play && !scrubbing;
   }
 
   /// Completes when no touch seek is waiting or running.
@@ -240,16 +433,40 @@ class PlayerController {
     try {
       for (var next = _nextSeek; next != null; next = _nextSeek) {
         _nextSeek = null;
-        await engine.seekAndSettle(next.position, mode: next.mode);
+        if (next.request case final request?) {
+          await switchPart!(request);
+          continue;
+        }
+        if (timeline != null) {
+          onSeek?.call(actualPosition, next.position, scrubbing: next.scrub);
+          if (_openedAt != null) _openedAt = next.position;
+        }
+        // A seek without data can only settle when another file opens.
+        // Release this same drain for replacement, never for another local
+        // seek. Late results cannot report a miss against the new owner.
+        final replace = _replaceSeek = timeline == null ? null : Completer<void>();
+        final settled = engine.seekAndSettle(next.position - offset, mode: next.mode);
+        if (replace == null) {
+          await settled;
+        } else {
+          try {
+            await Future.any<void>([replace.future, settled]);
+          } catch (_) {
+            // Closing the abandoned stream can also fail its seek.
+            if (!replace.isCompleted) rethrow;
+          } finally {
+            _replaceSeek = null;
+          }
+        }
         if (_disposed || _nextSeek != null) continue;
-        if ((engine.position - next.position).abs() > _missedBy) onSeekMissed?.call();
+        if ((globalSample(engine.position) - next.position).abs() > _missedBy) onSeekMissed?.call();
       }
     } catch (_) {
       // The engine rejects commands once it is disposed.
       if (!_disposed) rethrow;
     } finally {
       _seeking = null;
-      if (!_disposed && _scrubResumes == null) seekTarget.value = null;
+      if (!_disposed && !switching && !scrubbing) seekTarget.value = null;
     }
   }
 
@@ -270,7 +487,8 @@ class PlayerController {
   /// the picture.
   void scrubStart() {
     if (_scrubResumes != null) return;
-    _scrubResumes = engine.playing;
+    _scrubOrigin = timeline == null ? null : actualPosition;
+    _scrubResumes = _switch?.play ?? _wantedPlaying ?? engine.playing;
     if (engine.playing) unawaited(engine.pause());
   }
 
@@ -282,15 +500,30 @@ class PlayerController {
   void scrubEnd(Duration position) {
     final resume = _scrubResumes;
     if (_disposed || resume == null) return;
-    _scrubResumes = null;
     _touchSeek(position, mode: SeekMode.responsive, scrubbing: true);
-    if (resume) unawaited(engine.play());
+    _scrubResumes = null;
+    if (resume && !switching) {
+      if (timeline == null) {
+        unawaited(engine.play());
+      } else {
+        final command = ++_toggle;
+        _wantedPlaying = true;
+        unawaited(
+          seeksIdle.then((_) async {
+            if (_disposed || command != _toggle) return;
+            _wantedPlaying = null;
+            if (_suspendedAt == null && !scrubbing && !switching) await engine.play();
+          }),
+        );
+      }
+    }
   }
 
   void holdStart(double speed) {
-    if (_held != null || engine.state == EngineState.ended) return;
-    _held = (speed: engine.speed, playing: engine.playing);
-    unawaited(setSpeed(speed));
+    if (switching || _held != null || engine.state == EngineState.ended) return;
+    // Auto speed goes on from normal speed after the hold.
+    _held = (speed: (auto?.driving ?? false) ? 1.0 : this.speed, playing: engine.playing);
+    unawaited(_applySpeed(speed));
     if (!engine.playing) unawaited(engine.play());
   }
 
@@ -298,7 +531,8 @@ class PlayerController {
     final held = _held;
     if (held == null) return;
     _held = null;
-    unawaited(setSpeed(held.speed));
+    auto?.restart();
+    unawaited(_applySpeed(held.speed));
     if (!held.playing) unawaited(engine.pause());
   }
 
@@ -308,8 +542,22 @@ class PlayerController {
   int _toggle = 0;
 
   Future<void> togglePlay() async {
+    if (_switch case final request?) {
+      request.play = !request.play;
+      pauseRequested = !request.play;
+      if (scrubbing) _scrubResumes = request.play;
+      return;
+    }
+    final parts = timeline?.parts;
+    if (parts != null && parts.length > 1 && activePart == parts.last && engine.state == EngineState.ended) {
+      // Replay is an EOF transition, not a seek within the last recording.
+      pauseRequested = false;
+      _touchSeek(Duration.zero, mode: SeekMode.exact, scrubbing: false, advance: true);
+      return;
+    }
     final command = ++_toggle;
     _wantedPlaying = !(_wantedPlaying ?? engine.playing);
+    pauseRequested = !_wantedPlaying!;
     try {
       await engine.playOrPause();
     } finally {
@@ -323,6 +571,10 @@ class PlayerController {
 
   /// Pauses, also for after a touch that is in progress.
   Future<void> pause() {
+    _toggle++;
+    _wantedPlaying = null;
+    pauseRequested = true;
+    _switch?.play = false;
     _pausing = true;
     if (_held case final held?) _held = (speed: held.speed, playing: false);
     if (_scrubResumes != null) _scrubResumes = false;
@@ -358,6 +610,7 @@ class PlayerController {
   /// both applies, so neither is heard with the gain of a quieter one.
   Future<void> selectAudio(String id) async {
     final index = engine.tracks.where((t) => t.kind == TrackKind.audio).toList().indexWhere((t) => t.id == id);
+    _changeAuto((auto) => auto.track = index);
     final known = loudness;
     final gain = gainFor(known != null && index >= 0 && index < known.length ? known[index] : null);
     if (gain < _gain) await _setGain(gain);

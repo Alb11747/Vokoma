@@ -10,10 +10,10 @@ import 'watch_store.dart';
 export 'watch_store.dart';
 
 abstract final class NativeWatchStore {
-  static WatchStore _configure(Database db) {
+  static WatchStore _configure(Database db, [(Uri, String?)? owner]) {
     // In WAL mode NORMAL keeps committed changes across app termination.
     db.execute('PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=2000;');
-    return WatchStore(db);
+    return WatchStore(db, owner);
   }
 
   /// [server] and [username] own the database. The name is null in sessions
@@ -26,7 +26,7 @@ abstract final class NativeWatchStore {
       folder.createSync(recursive: true);
       final db = sqlite3.open(path);
       try {
-        return _configure(db);
+        return _configure(db, (server, username));
       } catch (_) {
         db.close();
         rethrow;

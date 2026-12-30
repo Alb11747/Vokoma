@@ -22,6 +22,7 @@ class PlayerMenu extends StatefulWidget {
     required this.rotationLocked,
     required this.onLockRotation,
     required this.onNight,
+    this.onAutoSpeed,
     this.pipOpacity,
     this.onPipOpacity,
   });
@@ -37,6 +38,9 @@ class PlayerMenu extends StatefulWidget {
   /// Null where the screen does not turn.
   final ValueChanged<bool>? onLockRotation;
   final ValueChanged<bool> onNight;
+
+  /// Null where auto speed is not offered.
+  final ValueChanged<bool>? onAutoSpeed;
 
   /// Null where the system decides how picture-in-picture looks.
   final double? pipOpacity;
@@ -67,16 +71,20 @@ class _PlayerMenuState extends State<PlayerMenu> {
   @override
   Widget build(BuildContext context) => StreamBuilder<List<MediaTrack>>(
     stream: _engine.tracksStream,
-    builder: (context, _) => SafeArea(
-      child: ListView(
-        shrinkWrap: true,
-        padding: const EdgeInsets.symmetric(vertical: 8),
-        children: switch (_page) {
-          _Page.main => _main(),
-          _Page.speed => _speed(),
-          _Page.audio => _audio(),
-          _Page.subtitles => _subtitles(),
-        },
+    // Auto speed changes the speed while the menu is open.
+    builder: (context, _) => StreamBuilder<double>(
+      stream: _engine.speedStream,
+      builder: (context, _) => SafeArea(
+        child: ListView(
+          shrinkWrap: true,
+          padding: const EdgeInsets.symmetric(vertical: 8),
+          children: switch (_page) {
+            _Page.main => _main(),
+            _Page.speed => _speed(),
+            _Page.audio => _audio(),
+            _Page.subtitles => _subtitles(),
+          },
+        ),
       ),
     ),
   );
@@ -88,7 +96,9 @@ class _PlayerMenuState extends State<PlayerMenu> {
       ListTile(
         leading: const Icon(Icons.speed),
         title: const Text('Speed'),
-        trailing: Text(PlayerController.speedLabel(_engine.speed)),
+        trailing: Text(
+          [if (widget.controller.autoSpeed) 'Auto', PlayerController.speedLabel(_engine.speed)].join(' · '),
+        ),
         onTap: () => _show(_Page.speed),
       ),
       SwitchListTile(
@@ -161,6 +171,18 @@ class _PlayerMenuState extends State<PlayerMenu> {
 
     return [
       _header('Speed'),
+      if (widget.onAutoSpeed case final set?)
+        SwitchListTile(
+          secondary: const Icon(Icons.fast_forward_outlined),
+          title: const Text('Auto speed'),
+          subtitle: Text(
+            widget.controller.auto?.available ?? false
+                ? 'Faster in silence, normal when the chat is busy.'
+                : 'Silence in this video is not known yet.',
+          ),
+          value: widget.controller.autoSpeed,
+          onChanged: (on) => setState(() => set(on)),
+        ),
       Row(
         mainAxisAlignment: MainAxisAlignment.center,
         children: [
@@ -185,7 +207,7 @@ class _PlayerMenuState extends State<PlayerMenu> {
             for (final speed in _speeds.where((s) => s <= widget.controller.maxSpeed))
               ChoiceChip(
                 label: Text(speed == 1 ? 'Normal' : '$speed×'),
-                selected: _engine.speed == speed,
+                selected: !widget.controller.autoSpeed && _engine.speed == speed,
                 onSelected: (_) => _closeAfter(widget.controller.setSpeed(speed)),
               ),
           ],

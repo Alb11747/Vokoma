@@ -20,8 +20,15 @@ const types = new Map([
 const extensions = [...types.keys()];
 const media = new RegExp(`\\.(${extensions.join("|")})$`, "i");
 export const isMedia = (name: string) => media.test(name);
-export function mediaType(name: string) {
+export function mediaType(name: string, probe?: string | null) {
   const extension = media.exec(name)?.[1]?.toLowerCase();
+  // A recording can be replaced with an MP4 without changing its .ts name.
+  // Reuse the metadata fetched before browser playback, including for ranges.
+  if (extension === "ts" && probe) {
+    const formats = (JSON.parse(probe) as Metadata).container.split(",");
+    if (formats.includes("mp4")) return "video/mp4";
+    if (formats.includes("webm")) return "video/webm";
+  }
   return types.get(extension ?? "") ?? "application/octet-stream";
 }
 export type ItemRow = {

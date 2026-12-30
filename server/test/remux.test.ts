@@ -340,4 +340,32 @@ test("browser TS playback retains PTS, audio lead and gaps through local and ove
   assert.equal((await get(0)).statusCode, 409);
   await rename(file, path.join(scratch, "offline"));
   assert.equal((await get(0)).statusCode, 503);
+
+  // A replacement can keep the original transport filename and file id.
+  execFileSync("ffmpeg", [
+    "-v",
+    "error",
+    "-i",
+    path.join(scratch, "offline"),
+    "-t",
+    "3",
+    "-c",
+    "copy",
+    "-movflags",
+    "+faststart",
+    "-f",
+    "mp4",
+    file,
+  ]);
+  const direct = (await app.inject({ url: base, headers })).json();
+  assert.match(direct.container, /\bmp4\b/);
+  assert.equal(direct.remuxRevision, undefined);
+  const content = await app.inject({
+    url: base + "/content",
+    headers: { ...headers, range: "bytes=0-" },
+  });
+  assert.equal(content.statusCode, 206);
+  assert.equal(content.headers["content-type"], "video/mp4");
+  assert.deepEqual(content.rawPayload, await readFile(file));
+  if (wire) await writeFile(path.join(wire, "direct.mp4"), content.rawPayload);
 });

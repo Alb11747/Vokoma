@@ -163,7 +163,10 @@ class _ChatPanelState extends State<ChatPanel> {
 
   void _update({bool retry = false}) {
     if (!widget.active || !_following || (_failed && !retry) || widget.controller.scrubbing) return;
-    final now = max(0, widget.controller.position.inMilliseconds);
+    final local = widget.controller.localPosition;
+    final part = widget.controller.activePart;
+    if (part != null && (local.isNegative || local.inMilliseconds >= part.durationMs)) return;
+    final now = max(0, local.inMilliseconds);
     if (now < _from || now >= _pendingEnd) {
       _cancel();
       _cancelImages();
