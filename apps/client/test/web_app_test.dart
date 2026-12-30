@@ -340,6 +340,8 @@ void main() {
 
   for (final (reason, answer, title) in <(String, http.Response Function(), String)>[
     ('a missing file', () => http.Response('', 404), 'This video is not available'),
+    for (final status in [429, 500, 503])
+      ('a temporary refusal ($status)', () => http.Response('', status), 'No connection to the server'),
     ('no connection', () => throw http.ClientException('offline'), 'No connection to the server'),
   ]) {
     testWidgets('does not blame the format for $reason', (tester) async {

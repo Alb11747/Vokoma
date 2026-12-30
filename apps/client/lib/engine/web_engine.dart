@@ -177,6 +177,7 @@ class WebEngine implements BrowserEngine, TransportPlayback {
       }
       if (source.seeked) source.finishSeek(true);
     }
+    if (source.opened.isCompleted) remux?.playbackChanged(video.paused);
     _emit();
   }
 
@@ -247,7 +248,7 @@ class WebEngine implements BrowserEngine, TransportPlayback {
     var seconds = _seconds(target);
     final remux = source.remux;
     if (remux != null) {
-      if (!remux.contains(seconds)) {
+      if (remux.recovering || !remux.contains(seconds)) {
         final ms = (seconds * 1000).round().clamp(0, remux.duration.inMilliseconds - 1);
         final generation = _generation + 1;
         await _load(source.uri, '', Duration(milliseconds: ms), playing, transport: true, previous: remux);
@@ -343,7 +344,7 @@ class WebEngine implements BrowserEngine, TransportPlayback {
     final remux = source.remux;
     if (remux == null) return _time(source.video.currentTime);
     if (!source.opened.isCompleted) return source.start;
-    return _time(remux.landing(source.video.currentTime - remux.origin));
+    return _time(remux.confirmed(remux.landing(source.video.currentTime - remux.origin)));
   }
 
   @override

@@ -183,6 +183,7 @@ export async function remux(
                 .header("X-Vokoma-First-Ms", part.firstMs)
                 .header("X-Vokoma-Duration-Ms", durationMs)
                 .header("X-Vokoma-Codecs", codec)
+                .header("X-Vokoma-Completion", "VOKE")
                 .header("X-Accel-Buffering", "no")
                 .type("video/mp4");
               first = false;
@@ -190,10 +191,20 @@ export async function remux(
               prefix.length = 0;
             }
             if (part?.gaps.length) yield* deliver(gapBox(part.gaps));
+            // The final picture may cover a long gap in MSE before the
+            // following fragment reveals it. Report the actual picture end.
+            if (part) {
+              const end = Buffer.from("0000freeVOK2" + part.endMs);
+              end.writeUInt32BE(end.length);
+              yield* deliver(end);
+            }
           }
           if (!first) yield* deliver(box.data);
         }
         if (first || !(await finished)) throw failed();
+        // Old clients ignore unknown free boxes. A clean HTTP EOF alone
+        // cannot distinguish a proxy cut between boxes from success.
+        yield* deliver(Buffer.from("0000000c66726565564f4b45", "hex"));
       } catch (error) {
         if (overBudget) throw failed();
         throw error;
