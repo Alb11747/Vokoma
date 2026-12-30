@@ -632,6 +632,35 @@ test("confirmation requires exactly the pending key and UV, then permits a fresh
   assert.equal((await other.login(fresh)).statusCode, 401);
 });
 
+test("passkey requests refused per address spare the shared limits", async () => {
+  for (const setup of [true, false]) {
+    db.exec("DELETE FROM passkey_limit");
+    const request = (remoteAddress: string) =>
+      app.inject({
+        remoteAddress,
+        method: "POST",
+        url: setup
+          ? "/api/auth/passkeys/register/options"
+          : "/api/auth/passkeys/login/options",
+        headers: { ...proxy, origin },
+        payload: setup ? {} : { mode: "signIn" },
+      });
+    const allowed = setup ? 5 : 60;
+    const status = setup ? 401 : 200;
+    for (let i = 0; i < allowed; i++)
+      assert.equal((await request("192.0.2.1")).statusCode, status);
+    assert.equal((await request("192.0.2.1")).statusCode, 429);
+    assert.equal((await request("192.0.2.2")).statusCode, status);
+    for (const bucket of setup ? ["setup", "total"] : ["total"])
+      assert.equal(
+        db
+          .prepare("SELECT attempts FROM passkey_limit WHERE bucket=?")
+          .get(bucket)?.attempts,
+        allowed + 1,
+      );
+  }
+});
+
 test("invitation replacement, one use, cancellation and deadline", async () => {
   db.exec("DELETE FROM passkey_limit");
   const browser = new Browser(app);
