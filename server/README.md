@@ -37,16 +37,28 @@ immediately revokes both token types for that device. Already running byte trans
 
 ### Browser access
 
-Browser access is off by default. It needs the packaged web image, a separate DNS hostname from the native API, and a trusted HTTPS reverse proxy. Configure `browserOrigin` as the exact canonical public HTTPS origin without a trailing slash, `nativeHost` as the native DNS hostname without a port, `browserIngressFile` as the absolute path of a private read-only file, and `browserEnabled` as true. IP literals and port-only separation are unsupported. Keep `browserOrigin` reserved when disabling the feature.
+Browser access is off by default. The website and the apps use one public HTTPS address. It needs the packaged web image and a trusted reverse proxy. Set `browserOrigin` to the exact canonical address without a trailing slash (for example `https://vokoma.example.com`), `browserIngressFile` to the absolute path of a private read-only file, and `browserEnabled` to true. IP literals are unsupported. Passkeys are bound to this address, so changing it later makes existing ones useless. An old `nativeHost` setting is ignored.
 
-Generate 32 random bytes for this site only, encoded as unpadded base64url. Provision the same value by private file to the browser proxy and server. Never include it in arguments, environment values, generated config literals, logs, diagnostics or a response. Both vhosts must discard any inbound `X-Vokoma-Web-Ingress` header. Only the browser proxy sets it from the file on every upstream request, including assets and media. Reject unexpected SNI and authorities, overwrite Host with the configured browser authority including any non-default port, isolate the upstream, and replace untrusted forwarding headers. Keep the native vhost separate. Host alone cannot enable browser access.
+The proxy marks website requests with a proof, the `X-Vokoma-Web-Ingress` header. Generate 32 random bytes for this site only, encoded as unpadded base64url, and give the same value to the proxy and the server by private file. Never include it in arguments, environment values, generated config literals, logs, diagnostics or a response.
 
-Preserve Origin, Fetch Metadata, Cookie, Set-Cookie, X-Vokoma-Device, Range, If-Range, Content-Range, ETag, media revision headers and status codes. Forward X-Vokoma-Enrollment only to registration options. Disable caching, credential and body logging, cross-origin access and framing. Do not rewrite API failures to HTML. Browser requests must omit Authorization and use the exact configured Origin on writes. GET and HEAD may omit Origin. Only the following routes are available on the browser origin.
+- **With a proof** a request is the website's. It needs the exact Host, no Authorization header and one of the routes below, or it is refused. A wrong, empty or repeated proof is refused too, never ignored.
+- **Without a proof** a request is an app's. Session cookies, setup codes, passkey routes, `/api/auth/session` and the packaged pages are refused. Everything except `/api/server`, password login and token refresh needs a Bearer token, and those last two refuse requests that carry Origin or Sec-Fetch headers.
+
+So the proxy must follow these rules.
+
+- Send the proof only when the request has no Authorization header, its Host is exact, and its method and path are in the list below. Leave out `/api/server`, because apps ask for it too. Never send it for `/api/auth/login` or `/api/auth/refresh`, which apps call without a token.
+- In all other cases remove the header, whatever the client sent, and forward the request anyway.
+- Overwrite Host and the forwarding headers. Forward Authorization, Cookie, Origin and Sec-Fetch headers unchanged, so that the server sees and refuses mixed credentials.
+- Isolate the server from everything but the proxy.
+
+To close only the website, stop sending the proof. The apps keep working, including password login. New website requests are refused at once, but a response that is already streaming runs to its end.
+
+Preserve Set-Cookie, X-Vokoma-Device, Range, If-Range, Content-Range, ETag, media revision headers and status codes. Disable caching, credential and body logging, cross-origin access and framing. Do not rewrite API failures to HTML. Website writes need the exact configured Origin. GET and HEAD may omit it. Only the following routes are available to the website.
 
 - GET and HEAD for packaged assets, `/api/server`, `/api/auth/session`, `/api/roots`, `/api/roots/:rootId/entries`, `/api/files/:fileId` and `/api/files/:fileId/content`. Only assets and liveness are public.
 - Authenticated GET only for `/api/files/:fileId/remux`. Preserve the seek, revision and part query parameters and the X-Vokoma-Parts and X-Vokoma-Part response headers.
 - POST for `/api/auth/passkeys/register/options`, `/api/auth/passkeys/register/verify`, `/api/auth/passkeys/login/options` and `/api/auth/passkeys/login/verify`. Registration requires a private invitation and confirmation with the exact newly created key. Both registration and sign-in require user verification. Challenges last two minutes. Pending confirmation lasts up to ten minutes within the original invitation deadline.
-- Authenticated POST for `/api/sync` and `/api/auth/logout`. Password login, refresh, copies and other native operations remain native-only.
+- Authenticated POST for `/api/sync` and `/api/auth/logout`. Password login, refresh, copies and other native operations are for the apps only. `test/one-address.test.ts` lists who may use each route, and a new route fails it until it is added there.
 
 ### Private enrollment and recovery
 
@@ -54,7 +66,7 @@ Only the designated account operator issues real invitations. Run `passkey-issue
 
 Issuing again or running `passkey-cancel` invalidates prior invitations and pending confirmation. `passkeys` lists local references. `passkey-revoke <reference>` revokes that key and its browser devices. `passkey-reset --confirm` revokes all browser keys and devices and cancels setup for lost-key recovery. Issue a fresh code afterward. Native logins and confirmed watch history are preserved. Use `revoke <device id>` to end only one device session.
 
-Before rollback, deny the browser vhost at the proxy and verify that even originless JSON cannot reach password login there. Then turn off `browserEnabled` while retaining the reserved hostname. Keep a schema-compatible server running. Version 9 preserves native devices and retires legacy browser sessions. An older binary rejects this database. Never restore an old backup over new history for a routine web rollback.
+To turn the website off for longer, stop sending the proof first, then set `browserEnabled` to false. Keep a schema-compatible server running. Releases up to nightly.42 do not start when `browserOrigin` is also the apps' address, so before going back to one, restore the older configuration first. Version 9 preserves native devices and retires legacy browser sessions. An older binary rejects this database. Never restore an old backup over new history for a routine web rollback.
 
 ### Browser session lifetime
 
@@ -260,7 +272,7 @@ Twitch deletes archives after about two months. What it said about them stays in
 
 ## Web image
 
-Published images include the Flutter web build. Follow Browser access above to enable the separate browser origin. The standalone build remains the default and has no web files. To reproduce the packaged image on Linux from the repository root with the Flutter version pinned in the client pubspec, run the following commands.
+Published images include the Flutter web build. Follow Browser access above to enable the website. The standalone build remains the default and has no web files. To reproduce the packaged image on Linux from the repository root with the Flutter version pinned in the client pubspec, run the following commands.
 
 ```sh
 bash tools/release/build-web.sh

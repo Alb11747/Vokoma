@@ -398,18 +398,7 @@ export async function buildApp(
         response: { 200: tokenSchema, ...errors },
       },
     },
-    async (req) => {
-      if (
-        req.headers.origin !== undefined ||
-        Object.keys(req.headers).some((name) => name.startsWith("sec-fetch-"))
-      )
-        throw new HttpError(
-          403,
-          "forbidden",
-          "Browser password login unavailable",
-        );
-      return auth.login(req.body, req.ip);
-    },
+    async (req) => auth.login(req.body, req.ip),
   );
   const keys =
     config.browserEnabled && config.browserOrigin

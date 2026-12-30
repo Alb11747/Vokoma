@@ -125,7 +125,7 @@ test("browser mode requires a configured canonical origin", async () => {
     const json = await disabled.inject({
       method: "POST",
       url: login,
-      headers: { host: proxy.host },
+      headers: proxy,
       payload: { username: "fixture", password: "fixture" },
     });
     assert.equal(json.statusCode, 404);
@@ -533,7 +533,7 @@ test("rollback-safe digest isolation in both directions, independent of platform
   assert.equal((await refresh(refreshToken)).statusCode, 200);
 });
 
-test("browser host requires independent ingress and denies native-only operations", async () => {
+test("the website requires the ingress proof and denies native-only operations", async () => {
   const { cookie } = await signIn();
   for (const headers of [
     { host: proxy.host },
@@ -790,7 +790,7 @@ test("confirmation is browser-bound, atomic, expiring and checks signed data", a
   assert.equal((await browser.login(next)).statusCode, 401);
 });
 
-test("the configured web authority requires its own DNS name and proof file", async () => {
+test("browser access requires a web bundle and a proof file", async () => {
   const config = configSchema.parse({
     dataDirectory: scratch,
     account: { username: "fixture", passwordHash: "$argon2id$fixture" },
@@ -798,12 +798,11 @@ test("the configured web authority requires its own DNS name and proof file", as
     roots: [],
     ...(await webConfig(scratch)),
   });
-  for (const overrides of [
-    { nativeHost: proxy.host, browserOrigin: origin + ":8443" },
-    { browserIngressFile: path.join(scratch, "missing") },
-  ]) {
-    await assert.rejects(
-      buildApp({ ...config, ...overrides }, { webRoot: scratch }),
-    );
-  }
+  await assert.rejects(buildApp(config));
+  await assert.rejects(
+    buildApp(
+      { ...config, browserIngressFile: path.join(scratch, "missing") },
+      { webRoot: scratch },
+    ),
+  );
 });

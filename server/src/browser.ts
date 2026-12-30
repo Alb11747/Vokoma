@@ -52,21 +52,18 @@ const deny = (): never => {
   throw new HttpError(404, "not_found", "Not found");
 };
 
-// The container port is reachable from other containers. Neither its peer
-// address nor the public Host alone establishes that nginx handled a request.
+// Decides for every request whether the website or an app sent it. Both use one
+// address, so only the proof tells them apart. nginx adds it to website requests
+// and leaves it out of app requests, replacing any copy the client sent. The
+// container port is reachable from other containers, so neither the peer address
+// nor Host shows that a request came through nginx.
 export async function ingress(config: Config, packaged: boolean) {
   const origin = config.browserOrigin && new URL(config.browserOrigin);
   let proof: Buffer | undefined;
   if (config.browserEnabled) {
-    if (
-      !origin ||
-      !config.nativeHost ||
-      origin.hostname === config.nativeHost ||
-      !packaged ||
-      !config.browserIngressFile
-    )
+    if (!origin || !packaged || !config.browserIngressFile)
       throw new Error(
-        "Browser access requires separate DNS names, a web bundle and an ingress file",
+        "Browser access requires an origin, a web bundle and an ingress file",
       );
     const value = (await readFile(config.browserIngressFile, "utf8")).trim();
     if (
@@ -77,14 +74,12 @@ export async function ingress(config: Config, packaged: boolean) {
     proof = Buffer.from(value);
   }
   return (request: FastifyRequest) => {
-    const host = request.headers.host ?? "";
-    const supplied = request.headers[proofHeader];
+    const { host, [proofHeader]: supplied } = request.headers;
     const route = request.routeOptions.url;
-    const reserved =
-      origin &&
-      host.split(":")[0]!.toLowerCase().replace(/\.+$/, "") === origin.hostname;
     const ceremony = route?.startsWith(passkeyPrefix);
-    if (!reserved && supplied === undefined) {
+    // Without a proof a request can only be an app's. This is also what closes
+    // the website while the apps keep working: nginx stops sending the proof.
+    if (supplied === undefined) {
       if (
         ceremony ||
         route === "/api/auth/session" ||
@@ -92,8 +87,20 @@ export async function ingress(config: Config, packaged: boolean) {
         request.headers["x-vokoma-enrollment"] !== undefined
       )
         deny();
+      // These two hand out tokens without needing one, so a page must not
+      // reach them. All other app routes need a token that no page has.
+      if (
+        (route === "/api/auth/login" || route === "/api/auth/refresh") &&
+        (request.headers.origin !== undefined ||
+          Object.keys(request.headers).some((name) =>
+            name.startsWith("sec-fetch-"),
+          ))
+      )
+        throw new HttpError(403, "forbidden", "Unavailable in a browser");
       return false;
     }
+    // A request with the header is the website's or refused, never an app's,
+    // even when the header is empty, wrong or repeated.
     if (
       !origin ||
       host !== origin.host ||

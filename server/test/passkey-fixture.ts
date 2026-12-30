@@ -25,7 +25,6 @@ export async function webConfig(dir: string) {
   return {
     browserOrigin: origin,
     browserEnabled: true,
-    nativeHost: "native.invalid",
     browserIngressFile,
   };
 }

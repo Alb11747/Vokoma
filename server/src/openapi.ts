@@ -27,7 +27,7 @@ try {
   const doc = app.swagger() as import("openapi-types").OpenAPIV3.Document;
   const login = doc.paths?.["/api/auth/login"]?.post;
   if (!login) throw new Error("Missing native login");
-  login.description = "Native JSON only. Unavailable on the browser host.";
+  login.description = "Apps only. Requests from a web page are refused.";
   for (const route of [...sharedReads, remuxRoute]) {
     if (route === "/api/server" || route === "/api/auth/session") continue;
     const path = doc.paths?.[route.replace(/:(\w+)/g, "{$1}")];
@@ -56,7 +56,7 @@ try {
     const op = doc.paths?.[passkeyPrefix + path]?.post;
     if (!op) throw new Error("Missing passkey operation");
     op.description =
-      "Browser host and exact configured Origin required. " + description;
+      "Website only, with the exact configured Origin. " + description;
   }
   const schemes = doc.components?.securitySchemes;
   const session = doc.paths?.["/api/auth/session"]?.get;
