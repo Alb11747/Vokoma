@@ -177,6 +177,13 @@ class Api implements SyncApi {
   Future<Map<String, dynamic>> previews(String fileId, {required Future<void> abort}) async =>
       _decode(await _abortable('POST', ['files', fileId, 'previews'], headers: _jsonHeaders, body: '{}', abort: abort));
 
+  /// `GET /api/files/{fileId}/chapters`: the category changes of a recorded
+  /// broadcast. The first request can wait for the server to read the file.
+  Future<List<Object?>> streamChapters(String fileId, {required Future<void> abort}) async {
+    final body = _decode(await _abortable('GET', ['files', fileId, 'chapters'], headers: const {}, abort: abort));
+    return body['chapters'] as List;
+  }
+
   /// Part of `GET /api/previews/{previewId}/content`, from [start] up to and
   /// without [end].
   Future<Uint8List> previewBytes(String previewId, int start, int end, {required Future<void> abort}) async {

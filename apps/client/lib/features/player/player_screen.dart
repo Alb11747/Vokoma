@@ -147,6 +147,8 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     saved: saved,
     imageFile: image,
     part: _controller.pendingSwitch?.target.part ?? _controller.activePart,
+    // Not for a broadcast of several recordings yet.
+    wantsChapters: _timeline == null && _place?.kind == 'stream',
     mayLoad: () => _blocked == null && !_awaitingSource && _gate.mayLoadExtras,
   );
   MediaProxy? _proxy;
@@ -252,6 +254,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     }
     _previews.addListener(_onPreviews);
     _controller.loudness = _previews.loudness;
+    _controller.streamChapters = _previews.streamChapters;
     _updateSpeedSignals();
     unawaited(_start());
   }
@@ -369,6 +372,9 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
   /// track or opening the file again after a lost connection would apply it.
   void _onPreviews() {
     _updateSpeedSignals();
+    if (_controller.streamChapters != _previews.streamChapters) {
+      setState(() => _controller.streamChapters = _previews.streamChapters);
+    }
     if (_heard || _controller.loudness != null || _previews.loudness == null) return;
     _controller.loudness = _previews.loudness;
     final audio = selected(_engine.tracks, TrackKind.audio)?.id;

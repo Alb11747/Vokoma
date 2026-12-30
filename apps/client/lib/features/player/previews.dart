@@ -5,6 +5,7 @@ import 'dart:ui' as ui;
 import 'package:flutter/foundation.dart';
 
 import '../../api/api.dart';
+import '../../engine/player_engine.dart' show Chapter;
 import 'auto_speed.dart';
 import 'broadcast.dart';
 
@@ -48,14 +49,22 @@ class PreviewImages {
 /// One picture for the seek bar. [image] is null while it is being loaded.
 typedef PreviewFrame = ({ui.Image? image, ui.Rect place});
 
-/// The preview images, the loudness and the signals for auto speed of the open
-/// file: from [saved], the answer that a download was stored with, or else
-/// from the server.
+/// The preview images, the loudness, the signals for auto speed and the stream
+/// chapters of the open file: from [saved], the answer that a download was
+/// stored with, or else from the server.
 ///
 /// Nothing here may disturb playback. Whatever goes wrong, the seek bar just
 /// has no images.
 class Previews extends ChangeNotifier {
-  Previews(this._api, this._fileId, {Map<String, dynamic>? saved, this.imageFile, this.part, required this.mayLoad}) {
+  Previews(
+    this._api,
+    this._fileId, {
+    Map<String, dynamic>? saved,
+    this.imageFile,
+    this.part,
+    this.wantsChapters = false,
+    required this.mayLoad,
+  }) {
     if (saved != null) _use(saved);
   }
 
@@ -65,6 +74,9 @@ class Previews extends ChangeNotifier {
 
   /// The images of a download.
   final File? imageFile;
+
+  /// Whether to ask for [streamChapters].
+  final bool wantsChapters;
 
   /// Whether the network may be used now.
   final bool Function() mayLoad;
@@ -96,6 +108,13 @@ class Previews extends ChangeNotifier {
   /// Bursts of chat with some time before them. The server can know them
   /// before the rest. Null when unknown.
   List<SpeedWindow>? get chatSpikes => _chatSpikes;
+
+  /// What was streamed when. Empty until known, and when nothing is known.
+  List<Chapter> get streamChapters => _streamChapters;
+  List<Chapter> _streamChapters = const [];
+  bool _askingChapters = false;
+  bool _chaptersDone = false;
+  Timer? _chaptersTimer;
 
   String? _id;
   PreviewImages? _images;
@@ -144,6 +163,7 @@ class Previews extends ChangeNotifier {
     _loudness = (json['loudness'] as List?)?.map((e) => (e as num?)?.toDouble()).toList();
     _silenceByTrack = (json['silenceByTrack'] as List?)?.map((e) => speedWindows(e)!).toList();
     _useSpikes(json);
+    if (json['streamChapters'] case final List<Object?> chapters) _useChapters(chapters);
     _images = switch (json['images']) {
       final Map<String, dynamic> images => PreviewImages.fromJson(images),
       _ => null,
@@ -151,6 +171,42 @@ class Previews extends ChangeNotifier {
   }
 
   void _useSpikes(Map<String, dynamic> json) => _chatSpikes = speedWindows(json['chatSpikes']) ?? _chatSpikes;
+
+  void _useChapters(List<Object?> json) {
+    _streamChapters = [
+      for (final c in json.cast<Map<String, dynamic>>())
+        Chapter(
+          start: Duration(milliseconds: c['startMs'] as int),
+          title: c['title'] as String,
+        ),
+    ];
+    _chaptersDone = true;
+  }
+
+  /// On its own, because the first answer can take much longer than the
+  /// loudness, which playback waits for. A failure says nothing about the
+  /// recording, so it is asked again.
+  Future<void> _askChapters() async {
+    if (!wantsChapters || _askingChapters || _chaptersDone || _disposed) return;
+    _chaptersTimer?.cancel();
+    if (mayLoad()) {
+      _askingChapters = true;
+      try {
+        final json = await _request(_loadTimeout, (abort) => _api.streamChapters(_fileId, abort: abort));
+        if (_disposed) return;
+        _useChapters(json);
+        notifyListeners();
+      } on ApiException catch (error) {
+        // An older server, or a file that it does not have any more.
+        _chaptersDone = error.statusCode < 500;
+      } catch (error) {
+        debugPrint('Could not ask for the chapters: ${error.runtimeType}');
+      } finally {
+        _askingChapters = false;
+      }
+    }
+    if (!_chaptersDone && !_disposed) _chaptersTimer = Timer(askEvery, _askChapters);
+  }
 
   void _dropSheets() {
     for (final image in _sheets.values) {
@@ -165,7 +221,10 @@ class Previews extends ChangeNotifier {
 
   /// Asks the server and, while it is still busy with the file, asks again
   /// until [dispose]. Completes after the first answer.
-  Future<void> ask() => _asking ??= _ask().whenComplete(() => _asking = null);
+  Future<void> ask() {
+    unawaited(_askChapters());
+    return _asking ??= _ask().whenComplete(() => _asking = null);
+  }
 
   Future<void> _ask() async {
     if (_disposed || _finished || _complete) return;
@@ -282,6 +341,7 @@ class Previews extends ChangeNotifier {
     _disposed = true;
     _abort();
     _timer?.cancel();
+    _chaptersTimer?.cancel();
     _dropSheets();
     super.dispose();
   }
