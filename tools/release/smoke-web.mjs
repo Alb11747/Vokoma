@@ -36,7 +36,7 @@ let container, browser;
 try {
   writeFileSync('proof', proof);
   writeFileSync('config.json', JSON.stringify({
-    browserOrigin: origin, browserEnabled: true, nativeHost: 'native.test', browserIngressFile: '/proof', listen: { host: '0.0.0.0' }, dataDirectory: '/tmp/data',
+    browserOrigin: origin, browserEnabled: true, browserIngressFile: '/proof', listen: { host: '0.0.0.0' }, dataDirectory: '/tmp/data',
     account: { username: 'fixture', passwordHash }, tokenSecret: randomBytes(32).toString('hex'),
     roots: [{ id: 'media', name: 'Smoke library', kind: 'movie', path: '/media' }],
   }));

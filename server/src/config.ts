@@ -12,7 +12,7 @@ const absolutePath = z
   .string()
   .startsWith("/")
   .refine((value) => !value.includes("\0"));
-export const dnsName = (host: string) =>
+const dnsName = (host: string) =>
   !isIP(host) &&
   host.length <= 253 &&
   host.includes(".") &&
@@ -44,7 +44,6 @@ export const configSchema = z.object({
     )
     .optional(),
   browserEnabled: z.boolean().optional(),
-  nativeHost: z.string().toLowerCase().refine(dnsName).optional(),
   browserIngressFile: absolutePath.optional(),
   dataDirectory: z.string().min(1),
   account: z.object({
