@@ -10,14 +10,45 @@ import 'package:web/web.dart' as web;
 
 class _Expired implements Exception {}
 
+/// Why a copy of an MKV or MP4 file cannot be played.
+enum CopyFailure {
+  /// The browser or the server does not support a codec.
+  codec,
+
+  /// The server could not read the file at this position.
+  decode,
+
+  /// The browser cannot start at this position.
+  unsafeStart,
+
+  /// The browser cannot hold enough of the file at once.
+  tooLarge,
+
+  /// The copied audio has a hole, where the browser would stop.
+  audioGap,
+}
+
+class CopyException implements Exception {
+  const CopyException(this.failure);
+  final CopyFailure failure;
+}
+
 class _Interrupted implements Exception {
   const _Interrupted();
 }
 
+final isFirefox = web.window.navigator.userAgent.contains('Firefox');
+
+bool supportsMedia(String type) => web.window.has('MediaSource') && web.MediaSource.isTypeSupported(type);
+
 /// One MediaSource per unbuffered seek. The element, stream and
 /// object URL have the same lifetime. The browser supplies its origin cookie.
 class Remux {
-  Remux(this.video, this.content, this.target, this.revision);
+  Remux(this.video, this.content, this.target, this.revision, {this.convert});
+
+  /// What the server does with an MKV or MP4 file: `copy.INDEX.copy` or
+  /// `copy.INDEX.aac`, with the stream index of the audio. Null for a transport stream.
+  final String? convert;
 
   final web.HTMLVideoElement video;
   final Uri content;
@@ -93,7 +124,7 @@ class Remux {
       .replace(
         queryParameters: {
           // An older server must reject the request even after a rolling downgrade.
-          'startMs': 'p$_start', 'revision': revision!, 'part': '$_id.$part',
+          'startMs': 'p$_start', 'revision': revision!, 'part': '$_id.$part', 'convert': ?convert,
         },
       );
 
@@ -122,8 +153,14 @@ class Remux {
     _start = start;
     _part = 0;
     _id = web.window.crypto.randomUUID();
-    _boxes = _Boxes((end) => _pictureEnd = math.max(_pictureEnd ?? end, end));
+    _boxes = _Boxes((end) {
+      _pictureEnd = math.max(_pictureEnd ?? end, end);
+      if (convert != null) _groupEnds.add(end);
+    });
   }
+
+  /// Where groups of pictures end and the next ones start.
+  final _groupEnds = <double>[];
 
   double? _pictureEnd;
   Completer<void>? _transfer;
@@ -273,7 +310,15 @@ class Remux {
       if (_abort.isCompleted) return true;
       if (response.statusCode == 410) throw _Expired();
       if (const {408, 429, 502, 503, 504}.contains(response.statusCode)) throw const _Interrupted();
-      if (response.statusCode == 422) throw UnsupportedError('Unsafe seek');
+      if (response.statusCode == 422) {
+        if (convert == null) throw UnsupportedError('Unsafe seek');
+        throw CopyException(switch (_errorCode(await response.stream.bytesToString())) {
+          'audio_gap' => CopyFailure.audioGap,
+          'unsafe_start' => CopyFailure.unsafeStart,
+          'unsupported_remux' => CopyFailure.codec,
+          _ => CopyFailure.decode,
+        });
+      }
       final headers = response.headers;
       if (response.statusCode != 200 || headers['x-vokoma-revision'] != revision) throw const FormatException();
       final type = 'video/mp4; codecs="${headers['x-vokoma-codecs']}"';
@@ -287,7 +332,9 @@ class Remux {
         throw const FormatException();
       }
       if (_media == null) {
-        if (!web.window.has('MediaSource') || !web.MediaSource.isTypeSupported(type)) throw UnsupportedError(type);
+        if (!supportsMedia(type)) {
+          throw convert == null ? UnsupportedError(type) : const CopyException(CopyFailure.codec);
+        }
         origin = clock;
         duration = length;
         first = firstMs / 1000;
@@ -330,10 +377,16 @@ class Remux {
         _progress = edge;
         _withoutProgress = 0;
       } else if ((_withoutProgress += lengthBytes) >= 64 * 1024 * 1024) {
+        if (convert != null) throw const CopyException(CopyFailure.tooLarge);
         throw UnsupportedError('No playable progress');
       }
       if (!last) return false;
       if (!_boxes.complete || !_boxes.finished) throw const FormatException();
+      // At any speed but 1, Firefox 152 stops for good where the sound ends,
+      // also in the file itself. Converted sound lasts as long as the picture.
+      if (isFirefox && (convert?.endsWith('.copy') ?? false) && _groupEnds.last - _frontier > 0.1) {
+        throw const CopyException(CopyFailure.audioGap);
+      }
       _pictureEnd = null;
       recovering = false;
       _media!.endOfStream();
@@ -351,7 +404,11 @@ class Remux {
         if (ranges.length == 0) break;
         final clock = origin + _clock;
         if (ranges.start(0) < clock - 30 && ranges.end(ranges.length - 1) > clock) {
-          await _event(buffer, 'updateend', () => buffer.remove(0, clock - 15));
+          if (convert != null) {
+            await _trim(behind: 15);
+          } else {
+            await _event(buffer, 'updateend', () => buffer.remove(0, clock - 15));
+          }
         }
         if (confirmed(ranges.end(ranges.length - 1) - origin) < _clock + 25) break;
         _active = false;
@@ -361,7 +418,16 @@ class Remux {
       if (_abort.isCompleted) return;
       _active = true;
       _updateClocks();
-      await _event(buffer, 'updateend', () => buffer.appendBuffer(bytes.toJS));
+      while (!_abort.isCompleted) {
+        try {
+          await _event(buffer, 'updateend', () => buffer.appendBuffer(bytes.toJS));
+          break;
+        } catch (error) {
+          // The browser added nothing.
+          if (convert == null || !'$error'.contains('QuotaExceededError')) rethrow;
+          await _makeRoom();
+        }
+      }
       if (_abort.isCompleted) return;
       if (_failedEnd case final end? when _newCoverage(end) >= 10) {
         _failedEnd = null;
@@ -371,6 +437,39 @@ class Remux {
           ..stop()
           ..reset();
       }
+    }
+  }
+
+  /// Removes groups of pictures that ended [behind] seconds ago. A browser
+  /// extends a removal up to the next keyframe, which must not be the one
+  /// after the group being played.
+  Future<bool> _trim({required double behind}) async {
+    final buffer = _buffer!;
+    final end = _groupEnds.where((end) => end <= _clock - behind).fold(0.0, math.max);
+    final ranges = buffer.buffered;
+    final until = origin + end - 1;
+    if (ranges.length == 0 || until <= ranges.start(0)) return false;
+    await _event(buffer, 'updateend', () => buffer.remove(0, until));
+    _groupEnds.removeWhere((e) => e < end);
+    return true;
+  }
+
+  Future<void> _makeRoom() async {
+    if (await _trim(behind: 15) || _abort.isCompleted || await _trim(behind: 2) || _abort.isCompleted) return;
+    // Playing on makes room. A paused picture can wait as long as it likes.
+    if (_ahead <= 0.1) throw const CopyException(CopyFailure.tooLarge);
+    _active = false;
+    _updateClocks();
+    await Future<void>.delayed(const Duration(milliseconds: 250));
+    _active = true;
+    _updateClocks();
+  }
+
+  static String? _errorCode(String body) {
+    try {
+      return ((jsonDecode(body) as Map)['error'] as Map)['code'] as String?;
+    } catch (_) {
+      return null; // Not from our server.
     }
   }
 

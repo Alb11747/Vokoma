@@ -197,6 +197,7 @@ before(async () => {
     tokenSecret: "test-secret-only-for-generated-fixtures",
     watched: { ignoreStartMinutes: 15, ignoreEndMinutes: 5 },
     copies: configSchema.shape.copies.parse(undefined),
+    conversion: { copy: false },
     roots: [{ id: "media", name: "Media", kind: "anime", path: root }],
   };
   app = await buildApp(config);

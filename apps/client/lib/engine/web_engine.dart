@@ -1,16 +1,19 @@
 import 'dart:async';
 import 'dart:js_interop';
+import 'dart:math' as math;
 
 import 'package:flutter/rendering.dart' show PlatformViewHitTestBehavior;
 import 'package:flutter/widgets.dart';
 import 'package:web/web.dart' as web;
 
 import 'browser_engine.dart';
+import 'media_details.dart';
 import 'player_engine.dart';
 import 'remux.dart';
 
-/// Browser playback of direct files and remuxed recordings. The server must accept the
-/// same-origin session cookie on every range request. No script reads it.
+/// Browser playback of direct files, remuxed recordings and copies of files that
+/// the browser cannot open itself. The server must accept the same-origin session
+/// cookie on every range request. No script reads it.
 class WebEngine implements BrowserEngine, TransportPlayback {
   final _surface = ValueNotifier<web.HTMLVideoElement?>(null);
   final _events = StreamController<_Snapshot>.broadcast();
@@ -32,6 +35,8 @@ class WebEngine implements BrowserEngine, TransportPlayback {
     String? fileName,
     bool play = true,
     Duration start = Duration.zero,
+    MediaDetails? details,
+    Duration timeout = BrowserEngine.openTimeout,
   }) async {
     if (_disposed) throw StateError('The player is closed.');
     if (httpHeaders.isNotEmpty || uri.userInfo.isNotEmpty || uri.hasQuery || uri.hasFragment) {
@@ -47,21 +52,47 @@ class WebEngine implements BrowserEngine, TransportPlayback {
     }
 
     final transport = RegExp(r'\.(ts|m2ts|mts)$', caseSensitive: false).hasMatch(fileName ?? '');
-    return _load(uri, url.href, start, play, transport: transport);
+    final route = transport ? const _Transport() : _firstRoute(details);
+    return _load(uri, url.href, start, play, route, timeout: timeout);
   }
 
   Future<void> _load(
     Uri uri,
     String href,
     Duration start,
-    bool play, {
-    required bool transport,
+    bool play,
+    _Route route, {
     Remux? previous,
+    Duration timeout = BrowserEngine.openTimeout,
   }) async {
     _generation++;
     _failure = null;
+    _close();
+    final opening = _Opening(play);
+    opening.timeout = Timer(timeout, () {
+      final source = _source;
+      if (source?.opening != opening) return;
+      _fail(
+        source!,
+        PlaybackFailure.timeout,
+        'Video did not load. Check the connection and session, or try the native app.',
+      );
+    });
+    _attach(opening, uri, href, start, route, previous: previous);
+    await opening.done.future;
+    // Only a file that went straight to the browser is already playing. A `.ts`
+    // name can turn out to be something else later.
+    final source = _source;
+    if (opening.play && source?.opening == opening && source!.route is! _Direct) unawaited(this.play());
+  }
+
+  /// Makes a new element the current one. [opening] can need two, when the
+  /// first one cannot play the file.
+  void _attach(_Opening opening, Uri uri, String href, Duration start, _Route route, {Remux? previous}) {
     _source?.close();
-    final source = _source = _Source(uri, start);
+    final conversion = route.details?.conversion;
+    if (conversion != null && start < conversion.firstPicture) start = conversion.firstPicture;
+    final source = _source = _Source(opening, uri, href, start, route);
     final video = source.video
       ..playsInline = true
       ..preload = 'auto'
@@ -72,29 +103,65 @@ class WebEngine implements BrowserEngine, TransportPlayback {
     video.style.cssText = 'width:100%;height:100%;pointer-events:none';
     source.listen((event) => _onEvent(source, event.type));
     _surface.value = video;
-    source.timeout = Timer(const Duration(seconds: 30), () {
-      _fail(
-        source,
-        PlaybackFailure.timeout,
-        'Video did not load. Check the connection and session, or try the native app.',
+    if (route is _Direct) {
+      video.src = href;
+    } else {
+      final remux = source.remux = Remux(
+        video,
+        uri,
+        start,
+        conversion?.revision ?? previous?.revision,
+        convert: route is _Copy ? route.convert : null,
       );
-    });
-    if (transport) {
-      final remux = source.remux = Remux(video, uri, start, previous?.revision);
       if (previous != null) {
         remux.duration = previous.duration;
         remux.gaps.addAll(previous.gaps);
       }
       unawaited(_stream(source, remux, href));
-    } else {
-      video.src = href;
     }
     _emit();
     // Start inside the initiating gesture. Waiting for metadata first can
     // lose permission to play audio. A blocked play leaves the file paused.
-    if (play && !transport) unawaited(this.play());
-    await source.opened.future;
-    if (play && transport && source == _source && source.playRequest == 0) unawaited(this.play());
+    if (opening.play && route is _Direct) unawaited(play());
+  }
+
+  /// Codecs that browsers play from a file. Without sound they give no error,
+  /// so any other track must never be left to them.
+  static bool _playsDirectly(MediaDetails details, MediaTrack track) =>
+      switch (details.conversion!.audio[track.id]?.codec ?? track.codec) {
+        // Firefox 152 plays these from MP4, but from MKV without sound.
+        'flac' || 'mp3' when isFirefox && details.matroska => false,
+        final codec? when const {'mp4a.40.2', 'opus', 'flac'}.contains(codec) => supportsMedia(
+          'audio/mp4; codecs="$codec"',
+        ),
+        final codec? when const {'mp3', 'vorbis'}.contains(codec) =>
+          web.HTMLAudioElement().canPlayType(codec == 'mp3' ? 'audio/mpeg' : 'audio/webm; codecs="vorbis"') != '',
+        _ => false,
+      };
+
+  static _Route _firstRoute(MediaDetails? details) {
+    final conversion = details?.conversion;
+    final audio = details?.audio;
+    // Copying HEVC is only proven in Firefox. No Chrome that decodes it has run
+    // the gate (README.md).
+    if (conversion == null ||
+        audio == null ||
+        !isFirefox && conversion.videoCodec.startsWith('hvc1') ||
+        !supportsMedia('video/mp4; codecs="${conversion.videoCodec}"')) {
+      return _Direct(details);
+    }
+    final tracks = [
+      for (final t in details!.tracks)
+        if (t.kind == TrackKind.audio) t,
+    ];
+    final (:codec, :copy) = conversion.audio[audio]!;
+    final accepted = copy && supportsMedia('video/mp4; codecs="${conversion.videoCodec}, $codec"');
+    final route = _Copy(details, convertAudio: !accepted);
+    if (!tracks.every((t) => _playsDirectly(details, t))) return route;
+    // With several tracks the browser would choose itself. Firefox 152 can keep
+    // an old picture after a seek in an HEVC file that it opened itself.
+    if (tracks.length > 1 || conversion.videoCodec.startsWith('hvc1')) return route.or(_Direct(details));
+    return _Direct(details, otherwise: route);
   }
 
   Future<void> _stream(_Source source, Remux remux, String href) async {
@@ -110,15 +177,48 @@ class WebEngine implements BrowserEngine, TransportPlayback {
       await remux.run();
     } on UnsupportedError {
       _fail(source, PlaybackFailure.format, 'Unsupported recording. Try the native app.');
+    } on CopyException catch (error) {
+      switch (error.failure) {
+        case CopyFailure.audioGap:
+          await _fillAudio(source);
+        case CopyFailure.tooLarge:
+          _fail(source, PlaybackFailure.tooLarge, 'This video is too large for this browser. Try the native app.');
+        case CopyFailure.codec || CopyFailure.decode || CopyFailure.unsafeStart:
+          _fail(source, PlaybackFailure.format, 'This browser could not play the video. Try the native app.');
+      }
     } catch (_) {
+      // A picture that cannot be decoded also ends the transfer.
+      if (source == _source && source.route is _Copy && source.video.error != null) return _onEvent(source, 'error');
       _fail(source, PlaybackFailure.transfer, 'Recording interrupted or changed. Retry to reload.');
     }
+  }
+
+  /// Goes on at the same place with the audio converted, which fills its holes
+  /// with silence. Stays that way until another file is opened.
+  Future<void> _fillAudio(_Source source) async {
+    if (source != _source) return;
+    final route = (source.route as _Copy).filled;
+    final opening = source.opening;
+    if (!opening.done.isCompleted) {
+      return _attach(opening, source.uri, source.href, source.start, route, previous: source.remux);
+    }
+    return _reopen(source, route);
+  }
+
+  /// Replaces a copy after its first picture, at the same place.
+  Future<void> _reopen(_Source source, _Route route) async {
+    // Reports the target of a seek that has not landed yet.
+    final target = position;
+    final seek = source.seek;
+    source.seek = null;
+    await _load(source.uri, source.href, target, playing, route.only, previous: source.remux);
+    seek?.complete(settled);
   }
 
   @override
   bool get remuxing => _source?.remux != null;
   @override
-  bool get settled => _source?.opened.isCompleted == true && _source?.seek == null && !_source!.video.seeking;
+  bool get settled => _source?.opening.done.isCompleted == true && _source?.seek == null && !_source!.video.seeking;
   @override
   List<({int startMs, int endMs})> get gaps => _source?.remux?.gaps ?? const [];
 
@@ -144,8 +244,8 @@ class WebEngine implements BrowserEngine, TransportPlayback {
       source.metadataLoaded = true;
       if (remux != null) {
         video.currentTime = remux.origin + remux.landing(_seconds(source.start));
-      } else if (source.start > Duration.zero) {
-        video.currentTime = _seconds(source.start);
+      } else if (source.start > Duration.zero || source.zero != 0) {
+        video.currentTime = source.zero + _seconds(source.start);
       }
     }
     if (remux != null && source.metadataLoaded) {
@@ -171,26 +271,34 @@ class WebEngine implements BrowserEngine, TransportPlayback {
         _fail(source, PlaybackFailure.format, 'No playable video track in this browser. Try the native app.');
         return;
       }
-      if (!source.opened.isCompleted) {
-        source.timeout?.cancel();
-        source.opened.complete();
-      }
+      source.opening.finish();
       if (source.seeked) source.finishSeek(true);
     }
-    if (source.opened.isCompleted) remux?.playbackChanged(video.paused);
+    if (source.opening.done.isCompleted) remux?.playbackChanged(video.paused);
     _emit();
   }
 
   void _fail(_Source source, PlaybackFailure failure, String message) {
     if (source != _source) return;
+    final opened = source.opening.done.isCompleted;
+    final otherwise = source.route.otherwise;
+    if (!opened && otherwise != null && (failure == PlaybackFailure.format || failure == PlaybackFailure.tooLarge)) {
+      return _attach(source.opening, source.uri, source.href, source.start, otherwise);
+    }
     _failure = failure;
-    final failed = source.opened.isCompleted ? null : source.uri;
+    final failed = opened ? null : source.uri;
     _generation++;
-    _source = null;
-    source.close();
+    _close();
     _surface.value = null;
     _errors.add((generation: _generation, failed: failed, message: message));
     _emit();
+  }
+
+  void _close() {
+    final source = _source;
+    _source = null;
+    source?.close();
+    source?.opening.finish();
   }
 
   @override
@@ -201,12 +309,13 @@ class WebEngine implements BrowserEngine, TransportPlayback {
     if (remux != null && source.video.ended) {
       // The attached stream may start at a later seek or have evicted its
       // beginning. Reopen from zero with the same revision and known gaps.
-      return _load(source.uri, '', Duration.zero, true, transport: true, previous: remux);
+      return _load(source.uri, source.href, Duration.zero, true, source.route.only, previous: remux);
     }
     final request = ++source.playRequest;
-    if (source.remux != null && !source.opened.isCompleted) {
-      await source.opened.future;
-      if (source != _source || request != source.playRequest) return;
+    if (!source.opening.done.isCompleted) {
+      source.opening.play = true;
+      // [_load] plays it once there is a picture.
+      if (remux != null) return source.opening.done.future;
     }
     try {
       await source.video.play().toDart;
@@ -226,6 +335,7 @@ class WebEngine implements BrowserEngine, TransportPlayback {
     final source = _source;
     if (source == null) return;
     source.playRequest++;
+    source.opening.play = false;
     source.video.pause();
     _emit();
   }
@@ -240,10 +350,13 @@ class WebEngine implements BrowserEngine, TransportPlayback {
   }
 
   Future<bool> _seek(Duration target, {bool Function()? expired}) async {
-    final source = _source;
+    var source = _source;
     if (source == null) return false;
-    await source.opened.future;
-    if (source != _source || expired?.call() == true) return false;
+    final opening = source.opening;
+    await source.opening.done.future;
+    // Opening can have needed another element.
+    source = _source;
+    if (source == null || source.opening != opening || expired?.call() == true) return false;
     final video = source.video;
     var seconds = _seconds(target);
     final remux = source.remux;
@@ -251,10 +364,12 @@ class WebEngine implements BrowserEngine, TransportPlayback {
       if (remux.recovering || !remux.contains(seconds)) {
         final ms = (seconds * 1000).round().clamp(0, remux.duration.inMilliseconds - 1);
         final generation = _generation + 1;
-        await _load(source.uri, '', Duration(milliseconds: ms), playing, transport: true, previous: remux);
+        await _load(source.uri, source.href, Duration(milliseconds: ms), playing, source.route.only, previous: remux);
         return generation == _generation && settled;
       }
       seconds = remux.origin + remux.landing(seconds);
+    } else {
+      seconds += source.zero;
     }
     source.finishSeek(false);
     if (!video.seeking && video.currentTime == seconds) return false;
@@ -342,16 +457,35 @@ class WebEngine implements BrowserEngine, TransportPlayback {
     final source = _source;
     if (source == null) return Duration.zero;
     final remux = source.remux;
-    if (remux == null) return _time(source.video.currentTime);
-    if (!source.opened.isCompleted) return source.start;
+    if (remux == null) return _time(math.max(0, source.video.currentTime - source.zero));
+    if (!source.opening.done.isCompleted) return source.start;
     return _time(remux.confirmed(remux.landing(source.video.currentTime - remux.origin)));
   }
 
   @override
-  Duration get duration => _source?.remux?.duration ?? _time(_source?.video.duration);
+  Duration get duration {
+    final source = _source;
+    // The browser may count from the file's own zero.
+    final details = source?.route.details;
+    if (details?.conversion != null) return details!.duration!;
+    return source?.remux?.duration ?? _time(source?.video.duration);
+  }
+
+  @override
+  Duration? get fileTimeOffset {
+    final source = _source;
+    final conversion = source?.route.details?.conversion;
+    if (conversion == null) return null;
+    if (source!.route is _Copy) return -conversion.mediaOffset;
+    return conversion.containerStart - _time(source.zero);
+  }
+
   @override
   bool get playing {
-    final video = _source?.video;
+    final source = _source;
+    final video = source?.video;
+    // So that a second press takes the first one back.
+    if (source != null && source.route is _Copy && !source.opening.done.isCompleted) return source.opening.play;
     return video != null && !video.paused && !video.ended;
   }
 
@@ -370,7 +504,7 @@ class WebEngine implements BrowserEngine, TransportPlayback {
   @override
   bool get muted => _muted;
   @override
-  List<MediaTrack> get tracks => const [];
+  List<MediaTrack> get tracks => _source?.tracks ?? const [];
   @override
   List<Chapter> get chapters => const [];
   @override
@@ -450,8 +584,7 @@ class WebEngine implements BrowserEngine, TransportPlayback {
     if (_disposed) return;
     _disposed = true;
     _generation++;
-    _source?.close();
-    _source = null;
+    _close();
     _surface.dispose();
     await Future.wait([_events.close(), _errors.close()]);
   }
@@ -469,19 +602,89 @@ typedef _Snapshot = ({
   Size? size,
 });
 
-/// A fresh element per open gives even late DOM events an unambiguous owner.
-class _Source {
-  _Source(this.uri, this.start);
+/// Where the element gets the file from.
+sealed class _Route {
+  const _Route(this.details, this.otherwise);
+  final MediaDetails? details;
 
+  /// What to try when the browser cannot show the first picture this way.
+  final _Route? otherwise;
+
+  /// Once there was a picture, a file stays on its route.
+  _Route get only => this;
+}
+
+/// The file as it is.
+class _Direct extends _Route {
+  const _Direct(MediaDetails? details, {_Route? otherwise}) : super(details, otherwise);
+}
+
+/// A recording in an MPEG transport stream.
+class _Transport extends _Route {
+  const _Transport() : super(null, null);
+}
+
+/// The server's copy of an MKV or MP4 file, with one audio track.
+class _Copy extends _Route {
+  const _Copy(MediaDetails details, {required this.convertAudio, _Route? otherwise}) : super(details, otherwise);
+  final bool convertAudio;
+
+  String get convert => 'copy.${details!.audio}.${convertAudio ? 'aac' : 'copy'}';
+  _Copy get filled => _Copy(details!, convertAudio: true, otherwise: otherwise);
+  @override
+  _Copy get only => _Copy(details!, convertAudio: convertAudio);
+  _Copy or(_Route otherwise) => _Copy(details!, convertAudio: convertAudio, otherwise: otherwise);
+}
+
+/// One call of open or one unbuffered seek, until the first picture.
+class _Opening {
+  _Opening(this.play);
+  final done = Completer<void>();
+  Timer? timeout;
+
+  /// Whether to play once there is a picture.
+  bool play;
+
+  void finish() {
+    timeout?.cancel();
+    if (!done.isCompleted) done.complete();
+  }
+}
+
+/// A fresh element gives even late DOM events an unambiguous owner.
+class _Source {
+  _Source(this.opening, this.uri, this.href, this.start, this.route);
+
+  final _Opening opening;
   final Uri uri;
+  final String href;
   final Duration start;
+  final _Route route;
+
+  /// Every audio track in the file. The playing one is selected if that is
+  /// certain. Empty without details.
+  late final List<MediaTrack> tracks = switch (route) {
+    _Transport() || _Route(details: null) => const [],
+    _Copy(:final details?) => details.audioTracks(playing: details.audio),
+    _Route(:final details?) => details.audioTracks(
+      playing: details.audioTracks(playing: null).length == 1 ? details.audio : null,
+    ),
+  };
+
+  /// Where position 0 is on the clock of an element that opened the file
+  /// itself, in seconds. Chrome keeps the file's timestamps. Firefox counts from
+  /// the first picture or sound, but not if that is below zero.
+  late final double zero = switch (route.details?.conversion) {
+    final conversion? when !isFirefox || conversion.containerStart.isNegative =>
+      conversion.containerStart.inMicroseconds / 1e6,
+    _ => 0,
+  };
+
   final video = web.HTMLVideoElement();
-  final opened = Completer<void>();
   Remux? remux;
   bool metadataLoaded = false;
   bool seeked = false;
   Completer<bool>? seek;
-  Timer? timeout;
   int playRequest = 0;
   late final JSFunction _listener;
 
@@ -517,14 +720,12 @@ class _Source {
 
   void close() {
     remux?.close();
-    timeout?.cancel();
     for (final event in _events) {
       video.removeEventListener(event, _listener);
     }
     video.pause();
     video.removeAttribute('src');
     video.load();
-    if (!opened.isCompleted) opened.complete();
     finishSeek(false);
   }
 }

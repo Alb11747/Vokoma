@@ -34,12 +34,13 @@ import { Files } from "./library/files.js";
 import { Items, mediaType } from "./library/items.js";
 import { Sync } from "./sync/sync.js";
 import { probe } from "./media/probe.js";
-import { Copies, smallerCopyBytes } from "./media/copies.js";
+import { Copies, settled, smallerCopyBytes } from "./media/copies.js";
 import { Previews } from "./media/previews.js";
 import { Archives } from "./streams/archives.js";
 import type { Encoder } from "./media/ffmpeg.js";
 import { RemuxParts } from "./media/parts.js";
 import { revision, remux, sourceRevision } from "./media/remux.js";
+import { conversion, requestedAudio } from "./media/conversion.js";
 import { sendContent } from "./media/content.js";
 import { indexWeb } from "./web.js";
 import { HttpError } from "./errors.js";
@@ -179,6 +180,7 @@ export async function buildApp(
     fileId: string,
     localOnly = false,
     expected?: string,
+    forBrowser = !!expected,
   ) => {
     const { row, handle, remote, stat } = await files.get(fileId, localOnly);
     try {
@@ -200,7 +202,7 @@ export async function buildApp(
         () => items.publish(row.item_id),
         before,
         identity,
-        !!expected,
+        forBrowser,
       );
       const after = await stat();
       // Growing recordings remain available to direct players. Metadata
@@ -233,6 +235,13 @@ export async function buildApp(
   };
   // Even a job queued before a move must never scan a mounted recording.
   const readLocal = (id: string) => readFile(id, true);
+  /** How a browser can play a file from `readFile`, if it needs help. */
+  const conversionOf = (file: Awaited<ReturnType<typeof readFile>>) =>
+    config.conversion.copy &&
+    !file.remote &&
+    Date.now() - file.changedAt >= settled
+      ? conversion(file.metadata, sourceRevision(file.row.id, file.identity))
+      : undefined;
   const copies = new Copies(
     config,
     db,
@@ -532,13 +541,20 @@ export async function buildApp(
       preHandler: secured,
       schema: {
         response: {
-          200: z.object({ roots: z.array(rootSchema.omit({ path: true })) }),
+          200: z.object({
+            roots: z.array(rootSchema.omit({ path: true })),
+            conversion: z
+              .literal(true)
+              .optional()
+              .describe("A browser may ask for `conversion` of MKV and MP4."),
+          }),
           ...errors,
         },
       },
     },
     async () => ({
       roots: config.roots.map(({ id, name, kind }) => ({ id, name, kind })),
+      ...(config.conversion.copy && { conversion: true as const }),
     }),
   );
   app.get(
@@ -610,12 +626,22 @@ export async function buildApp(
       preHandler: secured,
       schema: {
         params: z.object({ fileId: z.string() }),
+        querystring: z.object({
+          conversion: z
+            .literal("1")
+            .optional()
+            .describe("Adds `conversion`. Only finds files on the local disk."),
+        }),
         response: { 200: fileSchema, ...errors },
       },
     },
     async (req, reply) => {
       reply.header("X-Vokoma-Parts", "1");
+      const local = req.query.conversion
+        ? await readFile(req.params.fileId, true, undefined, true)
+        : undefined;
       const file =
+        local ??
         (await files.cachedOverflow(req.params.fileId)) ??
         (await readFile(req.params.fileId));
       if ("handle" in file) await file.handle.close();
@@ -624,6 +650,7 @@ export async function buildApp(
       return {
         ...metadata,
         remuxRevision: revision(metadata, file.identity),
+        conversion: local && conversionOf(local),
         itemId: item.id,
         rootId: item.root_id,
         folder: item.folder,
@@ -674,6 +701,13 @@ export async function buildApp(
             .regex(/^[a-f0-9-]{36}\.(0|[1-9]\d{0,9}|close)$/)
             .optional(),
           revision: z.string().regex(/^[a-f0-9]{64}$/),
+          convert: z
+            .string()
+            .regex(/^copy\.\d{1,4}\.(copy|aac)$/)
+            .optional()
+            .describe(
+              "For a file with `conversion`: copy.<audio stream index>.<copy or aac>. Needs part.",
+            ),
         }),
         response: {
           ...errors,
@@ -684,12 +718,17 @@ export async function buildApp(
       },
     },
     async (req, reply) => {
-      const { startMs, revision: pinned, part } = req.query;
-      if (startMs.startsWith("p") !== !!part)
+      const { startMs, revision: pinned, part, convert } = req.query;
+      if (startMs.startsWith("p") !== !!part || (convert && !part))
         throw new HttpError(400, "invalid_request", "Invalid part");
       if (part) {
         const [id, index] = part.split(".");
-        const scope = JSON.stringify([req.params.fileId, pinned, startMs]);
+        const scope = JSON.stringify([
+          req.params.fileId,
+          pinned,
+          startMs,
+          ...(convert ? [convert] : []),
+        ]);
         await parts.send(
           reply,
           req.deviceId,
@@ -697,16 +736,19 @@ export async function buildApp(
           id!,
           index!,
           async (signal) => {
-            const file = await readFile(req.params.fileId, false, pinned);
+            const file = await readFile(req.params.fileId, !!convert, pinned);
             try {
-              const rev = revision(file.metadata, file.identity);
+              const source = convert ? conversionOf(file) : undefined;
+              const rev = convert
+                ? source?.revision
+                : revision(file.metadata, file.identity);
               if (!rev)
                 throw new HttpError(
                   422,
                   "unsupported_remux",
                   "Unsupported recording",
                 );
-              const source = await remux(
+              const producer = await remux(
                 reply,
                 file.handle,
                 file.metadata,
@@ -714,10 +756,15 @@ export async function buildApp(
                 Number(startMs.slice(1)),
                 file.remote,
                 signal,
+                source && {
+                  source,
+                  audio: requestedAudio(convert!, source),
+                  stream: files.kindOf(file.row.id) === "stream",
+                },
               );
-              if (!source) throw new Error("Missing remux producer");
+              if (!producer) throw new Error("Missing remux producer");
               return {
-                ...source,
+                ...producer,
                 validate: file.validate,
                 close: () => file.handle.close(),
               };

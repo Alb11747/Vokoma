@@ -5,22 +5,24 @@ import 'package:flutter/services.dart';
 
 import '../../api/web_api.dart';
 import '../../engine/browser_engine.dart';
+import '../../engine/media_details.dart';
 import '../../engine/player_engine.dart';
 import '../../format.dart';
 import '../../platform/web_page.dart';
 import '../../sync/watch_state.dart';
 import '../player/hotkeys.dart';
 import '../player/player_controller.dart';
+import '../player/tracks.dart';
 import 'web_watch.dart';
 
 /// Why there is no picture.
-enum _Failure { checking, unsupported, unavailable, connection, timeout, interrupted }
+enum _Failure { checking, unsupported, tooLarge, unavailable, connection, timeout, interrupted }
 
 /// Plays a file as it is on the server, with the controls on top of the video.
 /// It opens paused, because a browser refuses to start sound without a click
 /// or a key press.
 ///
-/// The first web engine knows no tracks or chapters and cannot change the
+/// The web engine cannot switch tracks, knows no chapters and cannot change the
 /// loudness, so there are no controls for them.
 class WebPlayerScreen extends StatefulWidget {
   const WebPlayerScreen({
@@ -72,6 +74,13 @@ class _WebPlayerScreenState extends State<WebPlayerScreen> {
   Duration? _resumeAt;
   VoidCallback? _closeWatch;
 
+  /// Ends the question to the server that comes before opening. Null once the
+  /// engine has the file.
+  Completer<void>? _check;
+
+  /// Play or Pause pressed during [_check], for the engine.
+  bool _playWhenReady = false;
+
   bool _controls = true;
   Timer? _hideTimer;
 
@@ -103,6 +112,7 @@ class _WebPlayerScreenState extends State<WebPlayerScreen> {
   @override
   void dispose() {
     _attempt++;
+    _check?.complete();
     _hideTimer?.cancel();
     for (final s in _subscriptions) {
       unawaited(s.cancel());
@@ -118,8 +128,19 @@ class _WebPlayerScreenState extends State<WebPlayerScreen> {
     if (mounted) setState(() {});
   }
 
+  /// Files that the server may have to convert, if it can.
+  bool get _mayConvert =>
+      widget.api.offersConversion && RegExp(r'\.(mkv|mp4|m4v)$', caseSensitive: false).hasMatch(widget.file.name);
+
   Future<void> _open() async {
     final attempt = ++_attempt;
+    // Pictures must come within one time limit, however many steps it takes.
+    final waited = Stopwatch()..start();
+    _check?.complete();
+    final check = _check = _mayConvert ? Completer<void>() : null;
+    final answer = check == null ? null : widget.api.conversion(widget.file.fileId, abort: check.future)
+      ?..ignore();
+    _playWhenReady = false;
     var start = _resumeAt ?? Duration.zero;
     if (_resumeAt == null) {
       try {
@@ -133,10 +154,36 @@ class _WebPlayerScreenState extends State<WebPlayerScreen> {
     _controller.opened(start);
     _update();
     try {
-      await _engine.open(_uri, fileName: widget.file.name, play: false, start: start);
+      if (answer == null) {
+        await _engine.open(_uri, fileName: widget.file.name, play: false, start: start);
+      } else {
+        final json = await answer.timeout(BrowserEngine.openTimeout - waited.elapsed);
+        if (attempt != _attempt) return;
+        var details = json == null ? null : MediaDetails.fromJson(json);
+        if (details != null) {
+          final preference = widget.watch.tracks(widget.file, widget.place);
+          details = details.withAudio(chooseTracks(details.tracks, preference: preference).audio?.id);
+        }
+        _check = null;
+        await _engine.open(
+          _uri,
+          fileName: widget.file.name,
+          play: _playWhenReady,
+          start: start,
+          details: details,
+          timeout: BrowserEngine.openTimeout - waited.elapsed,
+        );
+      }
+    } on SessionExpiredException {
+      return; // The sign-in page is already on its way.
     } catch (error) {
       debugPrint('Could not open the video: ${error.runtimeType}');
-      return _failed(attempt);
+      if (attempt != _attempt || _check == null) return _failed(attempt);
+      // The server did not answer, so there is nothing more to ask it.
+      _check!.complete();
+      _check = null;
+      setState(() => _failure = error is TimeoutException ? _Failure.timeout : _Failure.connection);
+      return;
     }
     if (attempt != _attempt || _failure != null) return;
     // Opening also completes when the file failed, maybe before
@@ -165,6 +212,7 @@ class _WebPlayerScreenState extends State<WebPlayerScreen> {
               // Only the browser can say this. That the server has the file
               // does not show what was wrong.
               PlaybackFailure.format => _Failure.unsupported,
+              PlaybackFailure.tooLarge => _Failure.tooLarge,
               PlaybackFailure.timeout => _Failure.timeout,
               PlaybackFailure.transfer || null => _Failure.interrupted,
             };
@@ -211,6 +259,10 @@ class _WebPlayerScreenState extends State<WebPlayerScreen> {
     // Playing is allowed earlier: a phone may load nothing before that.
     if (_failure != null || !_opened && action is! TogglePlay) return;
     _wake();
+    if (_check != null) {
+      if (action is TogglePlay && !isRepeat) setState(() => _playWhenReady = !_playWhenReady);
+      return;
+    }
     try {
       await _controller.perform(action, isRepeat: isRepeat);
     } catch (error) {
@@ -345,7 +397,7 @@ class _WebPlayerScreenState extends State<WebPlayerScreen> {
   }
 
   Widget _buttons() {
-    final playing = _engine.playing;
+    final playing = _engine.playing || _check != null && _playWhenReady;
     final (icon, label) = switch (_engine.state) {
       EngineState.ended => (Icons.replay, 'Play again'),
       _ when playing => (Icons.pause, 'Pause'),
@@ -427,6 +479,11 @@ class _FailurePanel extends StatelessWidget {
         'The server has the file, but it is damaged or in a format that this browser does not support. '
             'Open the same video in the Vokoma app for Windows or Android, which plays many more formats.',
       ),
+      _Failure.tooLarge => (
+        'This video is too large for this browser',
+        'The browser cannot hold enough of it at once. '
+            'Open the same video in the Vokoma app for Windows or Android.',
+      ),
       _Failure.unavailable => (
         'This video is not available',
         'It is no longer on the server, or its disk is not available right now.',
@@ -452,7 +509,7 @@ class _FailurePanel extends StatelessWidget {
                 const SizedBox(height: 8),
                 Text(text, textAlign: TextAlign.center),
                 const SizedBox(height: 16),
-                if (failure == _Failure.unsupported)
+                if (failure == _Failure.unsupported || failure == _Failure.tooLarge)
                   FilledButton(onPressed: onGetApp, child: const Text('Get the Vokoma app')),
                 if (failure != _Failure.checking) TextButton(onPressed: onRetry, child: const Text('Try again')),
                 TextButton(onPressed: () => Navigator.of(context).maybePop(), child: const Text('Back')),

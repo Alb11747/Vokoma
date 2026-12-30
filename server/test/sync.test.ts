@@ -63,6 +63,7 @@ beforeEach(async (t) => {
     tokenSecret: "test-secret-only-for-generated-fixtures",
     watched: { ignoreStartMinutes: 15, ignoreEndMinutes: 5 },
     copies: configSchema.shape.copies.parse(undefined),
+    conversion: { copy: false },
     roots: [
       { id: "streams", name: "Streams", kind: "stream", path: streams },
       { id: "anime", name: "Anime", kind: "anime", path: anime },

@@ -8,6 +8,7 @@ import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:vokoma/api/web_api.dart';
 import 'package:vokoma/engine/browser_engine.dart';
+import 'package:vokoma/engine/media_details.dart';
 import 'package:vokoma/engine/player_engine.dart';
 import 'package:vokoma/features/player/player_controller.dart';
 import 'package:vokoma/features/web/web_app.dart';
@@ -38,6 +39,9 @@ class FailingEngine extends FakeEngine implements BrowserEngine {
   bool failed = false;
   @override
   PlaybackFailure? failure;
+  @override
+  Duration? fileTimeOffset;
+  MediaDetails? details;
 
   @override
   EngineState get state => failed ? EngineState.idle : super.state;
@@ -49,9 +53,12 @@ class FailingEngine extends FakeEngine implements BrowserEngine {
     String? fileName,
     bool play = true,
     Duration start = Duration.zero,
+    MediaDetails? details,
+    Duration timeout = BrowserEngine.openTimeout,
   }) {
     expect(httpHeaders, isEmpty);
     expect(play, isFalse);
+    this.details = details;
     return super.open(uri, fileName: fileName, play: play, start: start);
   }
 

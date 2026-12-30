@@ -1,6 +1,6 @@
 import type { FastifyReply } from "fastify";
 import { HttpError } from "../errors.js";
-import type { remux } from "./remux.js";
+import { audioGap, type remux } from "./remux.js";
 
 // Firefox can drain an entire unread Fetch. Bound the HTTP response itself,
 // including MP4 metadata, rather than relying on TCP or MSE backpressure.
@@ -149,6 +149,9 @@ export class RemuxParts {
           // A changed file may itself have interrupted FFmpeg. Do not
           // translate the source validation error into a retry.
           if (!current.closing) await source.validate();
+          // Not a lost producer: the client must ask for something else.
+          if (error instanceof HttpError && error.code === audioGap)
+            throw error;
           throw expired();
         } finally {
           clearTimeout(deadline);

@@ -69,7 +69,19 @@ Pass the original `fileName` too. For .ts, .mts and .m2ts recordings WebEngine c
 
 The player keeps both tracks on their source timeline and presents time relative to the first picture. It requests one wire part of at most 2 MiB at a time because a browser can drain an unread Fetch response. It requires bounded transfer support before starting a remux and stops after 64 MiB without playable progress. A high-bitrate recording with a long keyframe lead can hit that bound before the requested frame. It pauses fetch around 25 seconds ahead and trims back to about 15 seconds behind when more than 30 seconds accumulate. Actual byte use depends on bitrate, browser queues and keyframe spacing. Unbuffered seeks replace the stream. Only confirmed landings update history. Picture gaps signaled by the server are excluded from watch ranges, including when the browser reports continuous buffering. Gaps outside the responses fetched so far are unknown.
 
-There is no transcoding or track picker. Chapters, audio filters and demuxer settings are unavailable. All seek modes use the browser's time seek. A step pauses and seeks by 1/30 second in either direction, so it can repeat or skip a frame.
+When the server offers it, the player asks for details of `.mkv`, `.mp4` and `.m4v` files before opening them, chooses the audio track as the native player does, and passes both to `open`. The engine then takes one of two routes. A file with one audio track that browsers play goes directly to the element. With several tracks, or one that browsers do not play, the engine uses the [server's copy](../../server/README.md#browser-playback-of-mkv-and-mp4-files) with the chosen track. If the first route shows no picture for a reason of format, it tries the other one once, unless direct playback could be silent. After the first picture the route never changes, except from copied to converted audio at a hole in the sound.
+
+Limits of this:
+
+- In Chrome, HEVC files always open directly, so they can play silently or with the wrong audio track. Copying HEVC waits until the gate below has passed in a Chrome that decodes it.
+- Firefox gets a copy of every HEVC file, also with one audio track, because it can keep an old picture after a seek in a file that it opened itself.
+- Sound may end before the picture in a copied track. Firefox then gets converted sound for the rest, because it stops where the sound ends at any speed but 1. It also does that in files that it opens itself.
+- Chrome cannot start at some keyframes of H.264 files (see the server README).
+- A file of 40 Mbit/s with 10 seconds between keyframes is too large to copy.
+
+`tracks` lists every audio track of such a file. One is selected only if it is certain which one plays. `fileTimeOffset` leads from the clock of the element to the file's own timestamps.
+
+There is no picture transcoding or track picker. Chapters, audio filters and demuxer settings are unavailable. All seek modes use the browser's time seek. A step pauses and seeks by 1/30 second in either direction, so it can repeat or skip a frame.
 
 The Chrome suite runs explicitly because it imports browser bindings. Generate its two fixtures from `apps/client` in a clean checkout with FFmpeg and libvpx. Flutter's test server serves them from `test/`.
 
@@ -339,3 +351,13 @@ The same job gets the preview images and the loudness of each download (`Preview
 Resume requires the server's strong ETag and a matching range and length. An older server without a validator forces a fresh transfer after interruption. Only a complete file renamed from its partial is eligible for playback. Its own extension, not the original's, controls TS seek behavior.
 
 After building the APK, run `cd android && ./gradlew :app:testDebugUnitTest` for queue, network policy and mock HTTP tests. On a phone, verify a trusted LAN HTTP server can refresh after 15 minutes and resume a transfer. Prefer HTTPS because plain HTTP exposes credentials and media to anyone able to observe the connection. Verify an upgrade with a saved session, screen lock during a long transfer, loss and return of Wi-Fi, metered Wi-Fi, notification denial, SD removal and reinsertion, process restart, and playback in airplane mode.
+
+The gate for converted playback runs the real server on generated media, in any browser and without a driver. The page plays each case and compares the picture's frame number, the tone and the beeps with the position. Build it and add the probe. Then open `http://127.0.0.1:8099/?` followed by case names from `test/conversion_browser.dart`, separated by commas. Allow playback with sound without a click.
+
+```sh
+cd apps/client
+flutter build web --no-web-resources-cdn --no-wasm-dry-run --target test/conversion_browser.dart
+cp test/conversion_probe.js build/web/probe.js
+cd ../../server
+FIXTURES=aac.mkv,ac3.mkv,tracks.mkv pnpm exec tsx test/conversion-browser.ts ../apps/client/build/web /tmp/vokoma-media 8099
+```

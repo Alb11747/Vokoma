@@ -72,7 +72,21 @@ class WebApi implements SyncApi {
 
   Future<List<MediaRoot>> roots() async {
     final json = await _getJson(['roots']);
+    offersConversion = json['conversion'] == true;
     return [for (final r in json['roots'] as List) MediaRoot.fromJson(r as Map<String, dynamic>)];
+  }
+
+  /// Whether [conversion] is worth asking, as of the last [roots].
+  bool offersConversion = false;
+
+  /// What the server knows about a file and how it can help the browser play
+  /// it. Null if the file is not on its disk or cannot be read. Completing
+  /// [abort] ends the request.
+  Future<Map<String, dynamic>?> conversion(String fileId, {required Future<void> abort}) async {
+    final uri = _uri(['files', fileId], query: {'conversion': '1'});
+    final response = await _send(http.AbortableRequest('GET', uri, abortTrigger: abort));
+    if (response.statusCode == 404 || response.statusCode == 422) return null;
+    return decodeResponse(response);
   }
 
   /// An empty [path] means the root.

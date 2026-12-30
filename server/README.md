@@ -350,3 +350,34 @@ Allow the local MediaSource blob URL in the browser media policy. Append the fra
 Read top-level MP4 boxes by their big-endian size across fetch chunks. Before an affected fragment the server inserts a `free` box with payload `VOK1` followed by a UTF-8 JSON array of half-open `{startMs,endMs}` gaps in part time. Skip the box when appending. These picture discontinuities of at least one second can appear buffered. Stop watch credit at the gap start, seek to its end and begin a fresh interval there, including when resuming inside a gap. Only gaps encountered in this response are known. No full-file index or background job is needed.
 
 The source revision binds local reads to descriptor identity, size and timestamps, and overflow reads to the verifier’s digest. Reload metadata after a move. Remote startup uses a 64 MiB read watchdog per attempt, sampled every 20 ms until the first fragment. Sampling allows overshoot and measures process reads, not mount-level read-ahead. An initial six-second lead can expand once to 30 seconds when the first keyframe is late.
+
+### Browser playback of MKV and MP4 files
+
+Set `conversion.copy` to `true` to let browsers play MKV and MP4 files whose container or audio they do not support. It is off by default. The server copies the picture and copies or converts one audio track. It never encodes the picture, uses no graphics chip and stores nothing. Turning it off and restarting is the rollback.
+
+While it is on, `GET /api/roots` answers `conversion: true`. A client may then ask `GET /api/files/{fileId}?conversion=1` for names ending in `.mkv`, `.mp4` or `.m4v`. That question only looks at the local disk, so a recording that is only in the overflow gives a 404 without opening the mount. `conversion` is in the answer for a file that has not changed for five minutes, has a known duration and an audio track, and whose picture is H.264 8-bit 4:2:0, HEVC Main or Main 10, or AV1 Main. Without it, open the file directly.
+
+Request parts as for a bounded transport stream, with the `revision` from `conversion` and `convert=copy.<audio stream index>.<copy or aac>`. Use `copy` only if the track says so. `aac` works for every track and gives stereo AAC-LC with silence where the file has no sound, up to the end of the picture.
+
+ffmpeg reads the file twice at once, once for the picture and once for the sound, and lets neither get ahead. So it needs no more memory where the sound is missing, for however long. To find the next sound in an MKV file it has to read up to it, so a start inside a very long silence takes as long as the disk needs for that. After 30 s it fails.
+
+| 422 code            | Meaning                                                                                                       |
+| ------------------- | ------------------------------------------------------------------------------------------------------------- |
+| `unsupported_remux` | The file or the track is not eligible, or the switch is off                                                   |
+| `unsafe_start`      | Picture and sound cannot both begin at or before the start                                                    |
+| `remux_failed`      | ffmpeg gave nothing usable                                                                                    |
+| `audio_gap`         | The copied sound is missing for over 100 ms and then goes on. Continue with `aac`. Also comes on a later part |
+
+Copied sound may end before the picture. The server keeps the pictures after the last sound, up to 32 MiB, until it knows that no more sound follows. With more than that it answers `audio_gap`. The same if it finds no sound within the first 128 MiB that it reads for a start. End the stream after the last part, so that the browser plays them.
+
+Known limit: a file with very long groups of pictures fails with `remux_failed`, because ffmpeg writes a whole group at once. At 24 pictures a second, that is from about 80 s between keyframes.
+
+Known limit: Chrome cannot start at about 1 in 16 keyframes of H.264 files that have both open groups and layered B-frames, because later pictures refer to the group before. It fails on the original file at the same places. Neither an earlier start nor hiding the keyframe helps. The player reports that it cannot play the video, and "Try again" goes back to the last position.
+
+This adds no route, header or path for a proxy in front of the server. It only adds the query `conversion=1` to `GET /api/files/{fileId}`, and `convert` to `GET /api/files/{fileId}/remux`. Let both through.
+
+Position 0 is the start of the container, as in the apps, previews and smaller copies. `conversion.containerStartMs` is that place in the file's own timestamps. A transfer keeps those timestamps and adds `mediaOffsetMs`, which is only above zero if the container starts below zero. `X-Vokoma-Origin-Ms` is the sum of both. Subtitles use the file's timestamps: the media element's time minus `mediaOffsetMs`. `X-Vokoma-First-Ms` is the keyframe that the transfer starts with. Raise a start before `firstPictureMs` to it.
+
+Only files in a stream root get `VOK1` gaps. Elsewhere a picture that stays for a second or more is not missing footage.
+
+`test/conversion-media.ts` generates the files for the tests, and `test/conversion-browser.ts` serves them to a browser (see the [client README](../apps/client/README.md#browser-playback)).

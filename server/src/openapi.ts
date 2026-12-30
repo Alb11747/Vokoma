@@ -19,6 +19,7 @@ const app = await buildApp(
       keepDays: 7,
     },
     previews: { maxTotalGB: 10, minFreeGB: 20 },
+    conversion: { copy: false },
     roots: [],
   },
   { contractOnly: true },

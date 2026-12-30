@@ -7,6 +7,7 @@ import type { FileRow } from "../library/files.js";
 import { metadataSchema, type Metadata } from "../schemas.js";
 import { concurrencyLimit } from "../concurrency.js";
 import { HttpError } from "../errors.js";
+import { copySource } from "./conversion.js";
 const stream = z.object({
   index: z.number(),
   codec_type: z.string(),
@@ -14,6 +15,7 @@ const stream = z.object({
   width: z.number().optional(),
   height: z.number().optional(),
   profile: z.string().optional(),
+  level: z.number().optional(),
   start_time: z.string().optional(),
   pix_fmt: z.string().optional(),
   avg_frame_rate: z.string().optional(),
@@ -69,12 +71,14 @@ export async function probe(
   ) {
     const stored = JSON.parse(row.probe);
     const cached = metadataSchema.parse(stored);
-    // Only a browser remux needs to upgrade an old TS probe.
+    // Only browser playback needs to upgrade an old probe.
+    const sameFile = stored.clockIdentity === identity;
     if (
-      cached.container !== "mpegts" ||
-      (cached.tsClock === undefined
-        ? !needClock
-        : stored.clockIdentity === identity)
+      cached.container !== "mpegts"
+        ? !needClock || (cached.copySource !== undefined && sameFile)
+        : cached.tsClock === undefined
+          ? !needClock
+          : sameFile
     )
       return cached;
   }
@@ -162,6 +166,10 @@ async function run(
             p.streams.find((s) => s.codec_type === "audio")?.profile === "LC"
           ? { originMs, leadMs }
           : null,
+    copySource:
+      p.format.format_name === "mpegts"
+        ? undefined
+        : copySource(p.format.start_time, video, p.streams),
     fileId: row.id,
     name: path.posix.basename(row.path),
     sizeBytes: Number(stat.size),
@@ -200,11 +208,7 @@ async function run(
     db.prepare("UPDATE media_file SET size=?,mtime=?,probe=? WHERE id=?").run(
       Number(stat.size),
       stat.mtimeNs.toString(),
-      JSON.stringify(
-        result.container === "mpegts"
-          ? { ...result, clockIdentity: identity }
-          : result,
-      ),
+      JSON.stringify({ ...result, clockIdentity: identity }),
       row.id,
     );
     onStored();

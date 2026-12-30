@@ -135,6 +135,18 @@ void main() {
     expect(errors, isEmpty);
   });
 
+  test('keeps Play that comes while a wrong .ts name is checked', () async {
+    await engine.setMuted(true);
+    final opening = engine.open(Uri.base.resolve('/renamed/content'), fileName: 'renamed.ts', play: false);
+    // The answer to what the file is cannot be here yet.
+    await engine.play();
+    await opening;
+    await engine.positionStream
+        .firstWhere((position) => position > const Duration(milliseconds: 200))
+        .timeout(const Duration(seconds: 5));
+    expect(engine.playing, isTrue);
+  });
+
   test('reports an undecodable response once and can reopen', () async {
     final failures = <Uri>[];
     final errors = <String>[];
