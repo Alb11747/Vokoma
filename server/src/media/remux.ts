@@ -75,6 +75,22 @@ export function remuxArgs(m: Metadata, seekMs: number) {
 // -ss or a damaged GOP with no next keyframe. rchar includes cached reads.
 // Linux reports bytes already read, so one sampling interval can overshoot.
 export const startupBudget = { bytes: 64 * 1024 * 1024 };
+// Also for copied audio. ffmpeg would keep every picture in memory up to the
+// first sound, and there may be none. Two inputs read the file, so this is
+// enough for groups of pictures of 64 MiB.
+const copyBudget = 128 * 1024 * 1024;
+
+/**
+ * If the process is gone, or only waits for this one to notice its end. Then
+ * the kernel refuses to say what it read.
+ */
+function ended(pid: number) {
+  try {
+    return /^State:\s+[ZX]/m.test(readFileSync(`/proc/${pid}/status`, "utf8"));
+  } catch {
+    return true;
+  }
+}
 
 const failed = () =>
   new HttpError(422, "remux_failed", "Cannot start playback at this position");
@@ -141,6 +157,7 @@ export async function remux(
   if (startMs >= durationMs)
     throw new HttpError(400, "invalid_position", "Outside recording");
   const copied = copy?.audio.mode === "copy";
+  const budget = copied ? copyBudget : remote ? startupBudget.bytes : undefined;
   // Input seeking may skip to the next GOP. Try a wider lead once for long
   // GOPs and reconnect gaps. Never fall back to scanning a distant prefix.
   for (const { seekMs, args } of attempts) {
@@ -183,7 +200,7 @@ export async function remux(
     let overBudget = false;
     function checkBudget() {
       if (
-        !remote ||
+        !budget ||
         !child.pid ||
         child.exitCode !== null ||
         child.signalCode !== null
@@ -192,15 +209,15 @@ export async function remux(
       try {
         const io = readFileSync(`/proc/${child.pid}/io`, "utf8");
         const used = Number(/^rchar: (\d+)/m.exec(io)?.[1]);
-        if (used <= startupBudget.bytes) return;
+        if (used <= budget) return;
       } catch (error) {
-        if ((error as NodeJS.ErrnoException).code === "ENOENT") return; // child exited
+        if (ended(child.pid)) return;
         reply.log.error({ error }, "Cannot measure remux reads");
       }
       overBudget = true;
       cancel();
     }
-    const meter = remote ? setInterval(checkBudget, 20) : undefined;
+    const meter = budget ? setInterval(checkBudget, 20) : undefined;
     const startup = setTimeout(cancel, 30000);
     const headers: Record<string, string> = {};
     async function* output() {
@@ -261,7 +278,7 @@ export async function remux(
                 throw silent && copied ? hole() : unsafe();
               }
               checkBudget();
-              if (overBudget) throw failed();
+              if (overBudget) throw copied ? hole() : failed();
               clearInterval(meter);
               clearTimeout(startup);
               Object.assign(headers, {
@@ -305,7 +322,7 @@ export async function remux(
         // cannot distinguish a proxy cut between boxes from success.
         yield* deliver(Buffer.from("0000000c66726565564f4b45", "hex"));
       } catch (error) {
-        if (overBudget) throw failed();
+        if (overBudget) throw copied ? hole() : failed();
         throw error;
       } finally {
         clearInterval(meter);

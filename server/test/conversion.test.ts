@@ -29,6 +29,7 @@ const anime = [
   ...["end-0.5.mkv", "end-5.mkv"],
   ...["early-aac.mkv", "early-opus.mkv", "single.mp4", "edited.mp4"],
   ...["cut.mkv", "high10.mkv", "vp9.mkv"],
+  ...["quiet-hole.mkv", "quiet-end.mkv", "quiet-large.mkv", "quiet-hour.mkv"],
 ];
 const streams = ["archive.mkv"];
 let scratch: string, app: App, off: App;
@@ -290,6 +291,10 @@ test("converted audio has sound or silence under every picture, on time", async 
     ["late-ac3.mkv", [0, 1000, 5000], [0, 1.8]],
     ["late-aac.mkv", [0], [0, 1.8]],
     ["short-ac3.mkv", [0, 65000, 82000], [70, 91]],
+    // Its first sound comes within 20 ms after a mark of silence.
+    ["ac3.mkv", [60067], []],
+    ["quiet-hole.mkv", [0, 35000, 60000, 100000, 165000], [20.5, 170.5]],
+    ["quiet-end.mkv", [0, 45000, 100000], [20.5, 201]],
   ] as const)
     for (const ms of startsMs) {
       const context = `${name} at ${ms}`;
@@ -303,17 +308,21 @@ test("converted audio has sound or silence under every picture, on time", async 
       assert.ok(audio.at(-1)!.end >= video.at(-1)!.time, context);
       const start = Math.ceil(video[0]!.time);
       const expected = [];
-      for (let t = start; t < 90; t++) {
+      const seconds = name.startsWith("quiet") ? 200 : 90;
+      for (let t = start; t < seconds; t++) {
         let audible = true;
         for (let i = 0; i < silent.length; i += 2)
           if (t >= silent[i]! && t < silent[i + 1]!) audible = false;
         if (audible) expected.push(t);
       }
+      // Older ffmpeg versions put the start of some files a little before 0.
+      // Then the picture and the sound both move by this much.
+      const offset = result.conversion.mediaOffsetMs / 1000;
       // A beep can be cut in two where the sound begins.
       const heard = beeps(file, start - 0.02);
       assert.equal(heard.length, expected.length, `${context}: ${heard}`);
       for (const [i, t] of heard.entries())
-        near(t, expected[i]!, 0.03, context);
+        near(t, expected[i]! + offset, 0.005, context);
     }
 });
 
@@ -366,6 +375,54 @@ test("copied audio may end before the picture", async () => {
     assert.equal(result.failure, "audio_gap");
   } finally {
     silentEnd.bytes = limit;
+  }
+});
+
+/** The most memory that ffmpeg took so far during [work], in MiB. */
+async function memory(work: () => Promise<unknown>) {
+  let peak = 0;
+  const look = async () => {
+    const list = `/proc/self/task/${process.pid}/children`;
+    for (const pid of (await readFile(list, "utf8")).split(" ").filter(Boolean))
+      try {
+        const status = await readFile(`/proc/${pid}/status`, "utf8");
+        const kib = /^VmHWM:\s+(\d+)/m.exec(status)?.[1];
+        peak = Math.max(peak, Number(kib ?? 0) / 1024);
+      } catch {
+        // It has ended.
+      }
+  };
+  const timer = setInterval(() => void look(), 10);
+  try {
+    await work();
+    await look();
+  } finally {
+    clearInterval(timer);
+  }
+  return peak;
+}
+
+test("ffmpeg keeps no more in memory where the sound is missing", async (t) => {
+  for (const [name, ms, mode] of [
+    ["quiet-large.mkv", 0, "aac"],
+    ["quiet-large.mkv", 25000, "aac"],
+    ["quiet-large.mkv", 25000, "copy"],
+    ["quiet-hour.mkv", 0, "aac"],
+    ["quiet-hour.mkv", 1800000, "aac"],
+  ] as const) {
+    const context = `${name} at ${ms}, ${mode}`;
+    const peak = await memory(async () => {
+      const result = await transfer(name, ms, mode);
+      assert.equal(
+        result.failure,
+        mode === "copy" ? "audio_gap" : undefined,
+        context,
+      );
+    });
+    t.diagnostic(`${context}: ${Math.round(peak)} MiB`);
+    // It takes up to 95 MiB with sound everywhere. The pictures without sound
+    // are 200 MiB, and an hour of silence is 1300 MiB.
+    assert.ok(peak > 10 && peak < 160, `${context}: ${peak} MiB`);
   }
 });
 

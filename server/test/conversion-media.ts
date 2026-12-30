@@ -72,8 +72,25 @@ const single =
       ...(filter ? ["-af", filter] : []),
       ...[...encoders[codec]!, ...more, out],
     );
+/**
+ * Nothing between these times. Not with `aselect`: it keeps everything in the
+ * ffmpeg 8.0.1 of Ubuntu 26.04.
+ */
+const without = (...breaks: [from: number, to: number][]) => {
+  const edges = [0, ...breaks.flat(), 1e6];
+  const kept = edges.flatMap((from, i) =>
+    i % 2 ? [] : [[from, edges[i + 1]]],
+  );
+  const names = kept.map((_, i) => `[k${i}]`).join("");
+  return [
+    // `ainterleave` writes microseconds, but keeps the time base.
+    `asettb=1/1000000,asplit=${kept.length}${names.replaceAll("k", "s")}`,
+    ...kept.map(([from, to], i) => `[s${i}]atrim=${from}:${to}[k${i}]`),
+    `${names}ainterleave=${kept.length}`,
+  ].join(";");
+};
 /** 12 s without sound at 20.5 s, and 30 s at 45.5 s. */
-const holes = "aselect='not(between(t,20.5,32.5)+between(t,45.5,75.5))'";
+const holes = without([20.5, 32.5], [45.5, 75.5]);
 const remuxed =
   (from: string, ...args: string[]): Make =>
   (out, use) =>
@@ -137,12 +154,42 @@ const make: Record<string, Make> = {
   "holes-ac3.mkv": single("ac3", 90, holes),
   // Large enough for the hole to come during playback.
   "holes-rate.mkv": rate(6, 0, 90, holes),
-  "late-aac.mkv": single("aac", 90, "aselect='gte(t,1.8)'"),
-  "late-ac3.mkv": single("ac3", 90, "aselect='gte(t,1.8)'"),
+  "late-aac.mkv": single("aac", 90, "atrim=start=1.8"),
+  "late-ac3.mkv": single("ac3", 90, "atrim=start=1.8"),
   "short-aac.mkv": single("aac", 70),
   "short-ac3.mkv": single("ac3", 70),
   "end-0.5.mkv": single("aac", 89.5),
   "end-5.mkv": single("aac", 85),
+  // Silence for longer than ffmpeg can keep the pictures of.
+  "quiet-hole.mkv": quiet("ac3", [20.5, 170.5]),
+  "quiet-end.mkv": quiet("aac", [20.5, 1000]),
+  // The same with more picture than a browser or ffmpeg may keep.
+  "quiet-rate.mkv": rate(25, 0, 90, without([10.5, 75.5])),
+  // Quickly made, from one group of pictures with 31 MB.
+  "quiet-large.mkv": (out) => {
+    const group = out.replace(".mkv", ".group.mkv");
+    ffmpeg(...lavfi(picture(10)), ...filled(25), group);
+    ffmpeg(
+      ...["-stream_loop", "8", "-i", group, ...lavfi(sound(tones.main, 15))],
+      ...["-map", "0:v", "-map", "1:a", ...copy, ...encoders.aac!, out],
+    );
+    rmSync(group);
+  },
+  // An hour without sound, from pictures that repeat.
+  "quiet-hour.mkv": (out, use) =>
+    ffmpeg(
+      ...["-stream_loop", "39", "-i", use("picture.mkv")],
+      ...[...lavfi(sound(tones.main, 10)), "-itsoffset", "3590"],
+      ...[...lavfi(sound(tones.main, 10)), "-filter_complex"],
+      ...[
+        "[1:a]asettb=1/1000000[1];[1][2:a]ainterleave[a]",
+        "-map",
+        "0:v",
+        "-map",
+        "[a]",
+      ],
+      ...[...copy, ...encoders.ac3!, out],
+    ),
   // (f) 12 s are missing from an archived recording.
   "archive.mkv": (out) =>
     ffmpeg(
@@ -221,19 +268,33 @@ function tracks(format: string, ...encoder: string[]): Make {
       ...["-output_ts_offset", "5.3", out],
     );
 }
+/** 200 s, with one break in the sound. */
+function quiet(codec: string, hole: [from: number, to: number]): Make {
+  return (out) =>
+    ffmpeg(
+      ...[...lavfi(picture(200)), ...lavfi(sound(tones.main, 200)), ...h264],
+      ...["-af", without(hole), ...encoders[codec]!, out],
+    );
+}
+/** Always that bit rate, or little. */
+function filled(megabits?: number) {
+  const bits = `${megabits}M`;
+  return [
+    ...["-c:v", "libx264", "-preset", "veryfast", "-threads", "2"],
+    ...["-g", "240", "-keyint_min", "240", "-bf", "3", "-x264-params"],
+    `scenecut=0${megabits ? ":nal-hrd=cbr" : ""}`,
+    ...(megabits
+      ? ["-b:v", bits, "-minrate", bits, "-maxrate", bits, "-bufsize", bits]
+      : ["-b:v", "2M"]),
+  ];
+}
 /** 90 s, with that bit rate between `from` and `to` and little outside. */
 function rate(megabits: number, from = 0, to = 90, filter = "anull"): Make {
-  const bits = `${megabits}M`;
   const name = (part: string, out: string) => out.replace(".mkv", part);
   const piece = (out: string, start: number, seconds: number, full: boolean) =>
     ffmpeg(
       ...[...lavfi(picture(90)), "-ss", String(start), "-t", String(seconds)],
-      ...["-c:v", "libx264", "-preset", "veryfast", "-threads", "2"],
-      ...["-g", "240", "-keyint_min", "240", "-bf", "3", "-x264-params"],
-      `scenecut=0${full ? ":nal-hrd=cbr" : ""}`,
-      ...(full
-        ? ["-b:v", bits, "-minrate", bits, "-maxrate", bits, "-bufsize", bits]
-        : ["-b:v", "2M"]),
+      ...filled(full ? megabits : undefined),
       ...["-f", "mpegts", out],
     );
   return (out) => {

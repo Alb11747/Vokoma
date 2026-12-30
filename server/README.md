@@ -359,6 +359,8 @@ While it is on, `GET /api/roots` answers `conversion: true`. A client may then a
 
 Request parts as for a bounded transport stream, with the `revision` from `conversion` and `convert=copy.<audio stream index>.<copy or aac>`. Use `copy` only if the track says so. `aac` works for every track and gives stereo AAC-LC with silence where the file has no sound, up to the end of the picture.
 
+ffmpeg reads the file twice at once, once for the picture and once for the sound, and lets neither get ahead. So it needs no more memory where the sound is missing, for however long. To find the next sound in an MKV file it has to read up to it, so a start inside a very long silence takes as long as the disk needs for that. After 30 s it fails.
+
 | 422 code            | Meaning                                                                                                       |
 | ------------------- | ------------------------------------------------------------------------------------------------------------- |
 | `unsupported_remux` | The file or the track is not eligible, or the switch is off                                                   |
@@ -366,7 +368,9 @@ Request parts as for a bounded transport stream, with the `revision` from `conve
 | `remux_failed`      | ffmpeg gave nothing usable                                                                                    |
 | `audio_gap`         | The copied sound is missing for over 100 ms and then goes on. Continue with `aac`. Also comes on a later part |
 
-Copied sound may end before the picture. The server keeps the pictures after the last sound, up to 32 MiB, until it knows that no more sound follows. With more than that it answers `audio_gap`. End the stream after the last part, so that the browser plays them.
+Copied sound may end before the picture. The server keeps the pictures after the last sound, up to 32 MiB, until it knows that no more sound follows. With more than that it answers `audio_gap`. The same if it finds no sound within the first 128 MiB that it reads for a start. End the stream after the last part, so that the browser plays them.
+
+Known limit: a file with very long groups of pictures fails with `remux_failed`, because ffmpeg writes a whole group at once. At 24 pictures a second, that is from about 80 s between keyframes.
 
 Known limit: Chrome cannot start at about 1 in 16 keyframes of H.264 files that have both open groups and layered B-frames, because later pictures refer to the group before. It fails on the original file at the same places. Neither an earlier start nor hiding the keyframe helps. The player reports that it cannot play the video, and "Try again" goes back to the last position.
 

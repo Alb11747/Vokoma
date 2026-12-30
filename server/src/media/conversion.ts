@@ -131,6 +131,8 @@ export function requestedAudio(value: string, source: Conversion): Audio {
  */
 const silenceMs = 40_000;
 const rate = 48_000;
+/** Samples in a mark of silence. No codec has frames of this size. */
+const mark = 125;
 
 /** Arguments that read file descriptor 3 from the last keyframe before `seekMs`. */
 export function conversionArgs(
@@ -142,8 +144,8 @@ export function conversionArgs(
   const { containerStartMs, mediaOffsetMs } = source;
   const from = Math.max(0, seekMs - silenceMs);
   const first = Math.round(((containerStartMs + from) * rate) / 1000);
-  return [
-    ...["-nostdin", "-hide_banner", "-loglevel", "error", "-copyts"],
+  const seconds = (m.durationMs! - from) / 1000;
+  const input = [
     // AC-3 and DTS need more than the limits for recordings.
     ...["-probesize", "5M", "-analyzeduration", "5M"],
     ...["-format_whitelist", "matroska,webm,mov"],
@@ -152,32 +154,53 @@ export function conversionArgs(
     // keyframe, and the sound must start there too.
     ...(seekMs > 0 ? ["-noaccurate_seek", "-ss", String(seekMs / 1000)] : []),
     ...["-i", "/proc/self/fd/3"],
-    ...["-map", `0:${m.video!.index}`, "-map", `0:${audio.index}`],
+  ];
+  return [
+    ...["-nostdin", "-hide_banner", "-loglevel", "error", "-copyts"],
+    // The second one only reads the sound. ffmpeg stops reading an input that
+    // is ahead of the other. With one input it would have to keep every picture
+    // in memory until it finds the next sound.
+    ...[...input, ...input],
+    ...(audio.mode === "copy"
+      ? ["-map", `0:${m.video!.index}`, "-map", `1:${audio.index}`]
+      : [
+          "-filter_complex",
+          [
+            `[1:${audio.index}]aresample=${rate}:ochl=stereo,` +
+              // Timestamps can be uneven by some milliseconds in sound that
+              // goes on. Below 20 ms, a frame follows the last one directly.
+              "asetpts='st(1,if(gt(ld(0),0)*lt(abs(PTS-ld(0)),960),ld(0),PTS));" +
+              "st(0,ld(1)+NB_SAMPLES);ld(1)'," +
+              // `ainterleave` writes microseconds, but announces the time base
+              // of its first input.
+              "asettb=1/1000000[sound]",
+            // A mark of silence for every second.
+            `anullsrc=r=${rate}:cl=stereo:n=${mark},` +
+              `atrim=end_sample=${Math.ceil(seconds) * mark},` +
+              `asetpts=PTS*${rate / mark}+${first}[marks]`,
+            "[sound][marks]ainterleave," +
+              // Moves a mark out of the way if there was anything in the last 2 s.
+              // (`aselect` could drop it, but does nothing in Ubuntu's 8.0.1.)
+              `asetpts='if(eq(NB_SAMPLES,${mark})*lt(T-ld(0),2),-1e15,st(0,T)*0+PTS)',` +
+              // Drops these marks, and sound from before the start.
+              `atrim=start=${(containerStartMs + from) / 1000},` +
+              // Fills a late start and gaps with silence, and moves nothing
+              // else. It creates a gap in memory at once, hence the marks.
+              `aresample=${rate}:async=1:min_hard_comp=0.001:first_pts=${first},` +
+              // The same after the last sound.
+              `apad=whole_dur=${seconds},` +
+              // The sound is continuous now. With nothing but silence it would
+              // start at 0 instead.
+              `asetpts=N+${first}[audio]`,
+          ].join(";"),
+          ...["-map", `0:${m.video!.index}`, "-map", "[audio]"],
+        ]),
     ...["-map_metadata", "-1", "-map_chapters", "-1"],
     ...["-c:v", "copy", "-copypriorss", "1"],
     ...(m.video!.codec === "hevc" ? ["-tag:v", "hvc1"] : []),
     ...(audio.mode === "copy"
       ? ["-c:a", "copy"]
-      : [
-          "-af",
-          [
-            // Usually trims nothing: only if keyframes are further apart than
-            // that. `aresample` would drop too much.
-            `atrim=start=${(containerStartMs + from) / 1000}`,
-            // Fills a late start and gaps with silence, and moves nothing else.
-            `aresample=${rate}:ochl=stereo:async=1:min_hard_comp=0.02:first_pts=${first}`,
-            // The same after the last sound.
-            `apad=whole_dur=${(m.durationMs! - from) / 1000}`,
-            // The sound is continuous now. With nothing but silence it would
-            // start at 0 instead.
-            `asetpts=N+${first}`,
-          ].join(","),
-          ...["-c:a", "aac", "-b:a", "192k"],
-        ]),
-    // The first sound may come long after the first picture. Pictures wait in
-    // memory until then, up to this much.
-    ...["-max_muxing_queue_size", "1000000"],
-    ...["-muxing_queue_data_threshold", "128M"],
+      : ["-c:a", "aac", "-b:a", "192k"]),
     // Never move the clock except by the offset that the client knows.
     ...["-avoid_negative_ts", "disabled"],
     ...["-output_ts_offset", String(mediaOffsetMs / 1000)],
