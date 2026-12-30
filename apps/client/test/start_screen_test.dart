@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
@@ -62,6 +63,14 @@ void main() {
       return engine;
     };
     final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    // Windows activates the numpad when playback recovers. A missing runner
+    // would queue an unrelated shortcut warning ahead of the playback error.
+    const window = MethodChannel('vokoma/window');
+    messenger.setMockMethodCallHandler(window, (call) async {
+      expect(call.method, 'setNumpad');
+      return null;
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(window, null));
     messenger.setMockMethodCallHandler(
       SecureTokenStore.channel,
       (_) async => jsonEncode({'skipped': 0, 'items': downloads, 'folders': folders}),
