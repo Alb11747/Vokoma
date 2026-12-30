@@ -8,6 +8,7 @@ import 'package:sqlite3/wasm.dart';
 import 'package:vokoma/api/sync_api.dart';
 import 'package:vokoma/api/web_api.dart';
 import 'package:vokoma/engine/browser_engine.dart';
+import 'package:vokoma/engine/media_details.dart';
 import 'package:vokoma/features/player/player_controller.dart';
 import 'package:vokoma/features/web/browser_watch.dart';
 import 'package:vokoma/features/web/web_watch.dart';
@@ -33,6 +34,19 @@ class _Offline implements SyncApi {
 class _Video extends FakeEngine implements BrowserEngine {
   @override
   PlaybackFailure? failure;
+  @override
+  Duration? fileTimeOffset;
+
+  @override
+  Future<void> open(
+    Uri uri, {
+    Map<String, String> httpHeaders = const {},
+    String? fileName,
+    bool play = true,
+    Duration start = Duration.zero,
+    MediaDetails? details,
+    Duration timeout = BrowserEngine.openTimeout,
+  }) => super.open(uri, fileName: fileName, play: play, start: start);
 }
 
 void main() {

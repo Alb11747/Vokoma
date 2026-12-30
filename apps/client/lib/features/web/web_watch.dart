@@ -9,6 +9,7 @@ import '../../sync/sync_client.dart';
 import '../../sync/watch_state.dart';
 import '../../sync/watch_store.dart';
 import '../player/player_controller.dart';
+import '../player/tracks.dart';
 import '../player/watch_recorder.dart';
 
 /// One browser session. When storage is unavailable the library and player
@@ -20,6 +21,10 @@ class WebWatch {
 
   void listed(MediaPlace place, Iterable<FileEntry> files) {}
   Future<Duration> startOf(FileEntry file, MediaPlace place) async => Duration.zero;
+
+  /// The user's track choices for this file. Read it after [startOf], which
+  /// waits for the first sync.
+  TrackPreference tracks(FileEntry file, MediaPlace place) => TrackPreference();
 
   /// Tells when [recent] and [folder] can have changed.
   Listenable? get changes => null;
@@ -168,6 +173,10 @@ class SyncedWebWatch extends WebWatch {
       return Duration.zero;
     }
   }
+
+  @override
+  TrackPreference tracks(FileEntry file, MediaPlace place) =>
+      _read(() => _store.tracks(place.rootId, place.folder, itemId: _id(file))) ?? TrackPreference();
 
   @override
   VoidCallback? opened(PlayerController controller, FileEntry file, MediaPlace place) {
