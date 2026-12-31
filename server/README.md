@@ -408,3 +408,41 @@ Position 0 is the start of the container, as in the apps, previews and smaller c
 Only files in a stream root get `VOK1` gaps. Elsewhere a picture that stays for a second or more is not missing footage.
 
 `test/conversion-media.ts` generates the files for the tests, and `test/conversion-browser.ts` serves them to a browser (see the [client README](../apps/client/README.md#browser-playback)).
+
+### Cleanup preview
+
+From the server source directory, run `pnpm --silent preview-cleanup < snapshot.json` for one media disk. The standalone command reads a supplied snapshot from standard input and prints JSON. Nothing invokes it during server startup. There is no library scan, database access, background job or cleanup operation. For example, use this invented snapshot.
+
+```json
+{
+  "nowMs": 86400000,
+  "clockTrusted": true,
+  "disk": { "mounted": true, "measuredMs": 86400000, "freePercent": 10 },
+  "groups": [
+    {
+      "id": "s",
+      "kind": "stream",
+      "location": "library",
+      "complete": true,
+      "watched": true,
+      "files": [
+        {
+          "id": "a",
+          "revision": "1",
+          "watchedRevision": "1",
+          "watched": true,
+          "finalized": true,
+          "playing": false,
+          "downloading": false
+        }
+      ]
+    }
+  ]
+}
+```
+
+Each group represents one entire broadcast or one anime season (`kind` set to `anime`). Use unique group and file IDs. Set `complete` only when membership is confirmed, including all expected parts or episodes. Supply current effective watched flags after manual changes, and the exact file revision covered by each watched flag. Set `finalized` only after writing stops. Use `bin` with the original `enteredBinMs` for a group already recycled. Report mixed locations as `mixed`. Missing or null evidence holds the group. Invalid structure, unknown fields or invalid timestamps reject the snapshot.
+
+Times are UTC Unix milliseconds. Confirm the expected disk is mounted and the clock is reliable before setting those flags. Use false after an unexplained clock jump. The preview cannot detect a jump from a single snapshot. It accepts a free-space measurement up to five minutes old and rejects future readings.
+
+Each group gets a reason and one decision. The example yields `recycle` with assumed entry now and expiry seven days later. For `in-bin`, the same calculation uses the original entry even after rewatching. Both include `expiresMs` and `due` (true at or past expiry). The current free percentage selects 60 days at 15% or above, seven days at 5% to below 15%, and one day below 5%. A fully watched anime season can only receive a `recommend` suggestion. A `keep` decision leaves the group where it is, including in the bin.

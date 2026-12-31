@@ -11,6 +11,7 @@
     "dev": "tsx src/main.ts api",
     "start": "node dist/main.js",
     "hash-password": "tsx src/main.ts hash-password",
+    "preview-cleanup": "tsx src/lifecycle/command.ts",
     "build": "tsc",
     "typecheck": "tsc --noEmit",
     "lint": "eslint .",
