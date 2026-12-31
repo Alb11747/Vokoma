@@ -29,6 +29,10 @@ export const broadcastSchema = z.object({
 });
 
 const maxGap = 10 * 60_000;
+// A drive switch can repeat one ~2 s segment. Filename starts have ms
+// precision and ffprobe durations round to the nearest ms. Allow another
+// second for segment length variation and estimated container boundaries.
+const maxOverlap = 3_000;
 
 function evidence(items: Items, itemId: string) {
   const file = items.offered(itemId);
@@ -98,7 +102,11 @@ function membership(db: Database, config: Config, items: Items, id: string) {
       members.length = 0;
       invalid = false;
     }
-    if (overlaps || batch.length > 1) invalid = true;
+    if (
+      batch.length > 1 ||
+      (overlaps && (!continues || end - start > maxOverlap))
+    )
+      invalid = true;
     titles = new Set(batch.map((part) => part.title));
     previous = [];
     for (const part of batch) {
@@ -107,6 +115,8 @@ function membership(db: Database, config: Config, items: Items, id: string) {
       if (!file || start + file.durationMs > Date.now() - settled)
         invalid = true;
       if (!file) continue;
+      // Even a short continuation must add footage beyond the prior end.
+      if (start + file.durationMs <= end) invalid = true;
       previous.push(file);
       members.push(file);
       if (start + file.durationMs > end) {
@@ -159,6 +169,8 @@ export async function broadcast(
     () => {
       // A listing or archive replacement could have completed during stat.
       if (JSON.stringify(read()) !== JSON.stringify(snapshot)) return;
+      // Both files play in full. A wall-clock overlap cannot tell us which
+      // frames repeat, so keep the same offsets for seeks and watch credit.
       let durationMs = 0;
       const parts = members.map(({ itemId, fileId, durationMs: length }) => {
         const offsetMs = durationMs;
