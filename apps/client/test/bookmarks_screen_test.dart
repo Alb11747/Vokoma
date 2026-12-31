@@ -2,6 +2,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:vokoma/api/api.dart';
 import 'package:vokoma/features/bookmarks/bookmarks_screen.dart';
+import 'package:vokoma/features/browser/continue_watching.dart';
+import 'package:vokoma/features/web/web_library_rows.dart';
 import 'package:vokoma/sync/watch_state.dart';
 import 'package:vokoma/sync/native_watch_store.dart';
 
@@ -46,6 +48,81 @@ void main() {
   List<String> titles(WidgetTester tester) => [
     for (final tile in tester.widgetList<ListTile>(find.byType(ListTile))) (tile.title! as Text).data!,
   ];
+
+  for (final width in [360.0, 1200.0]) {
+    testWidgets('corrected siblings keep separate labels and open targets at width $width', (tester) async {
+      const title = 'Night Sky and the Lost Observatory Beyond the Northern Lights';
+      const place = MediaPlace('r', 'Sky', kind: 'anime');
+      for (final number in [3, 4]) {
+        final id = 'ep$number';
+        final file = FileEntry(
+          'Sky $number.mkv',
+          fileId: id,
+          itemId: id,
+          sizeBytes: 10,
+          series: SeriesInfo(key: 'sky', title: 'Sky', episode: number),
+        );
+        store.remember(id, file, place);
+        store.addBookmark(id, positionMs: 12000, name: 'Look up');
+        store.saveProgress(id, position: const Duration(minutes: 3), duration: const Duration(minutes: 22));
+      }
+      void snapshot(String revision, String? correction) => store.apply(
+        {
+          'cursor': 0,
+          'items': [],
+          'trackPrefs': [],
+          'bookmarks': [],
+          'titleRevision': revision,
+          'animeTitles': [
+            if (correction != null) {'seriesKey': 'sky', 'season': null, 'title': correction},
+          ],
+        },
+        sent: [],
+        clockOffset: 0,
+      );
+      snapshot('saved', title);
+      await show(tester, size: Size(width, 800));
+      await tap(tester, 'Anime');
+      expect(find.text('Look up'), findsNWidgets(2));
+      expect(find.text('0:12'), findsNWidgets(2));
+      expect(find.text(title), findsNWidgets(2));
+      for (final number in [3, 4]) {
+        await tap(tester, 'Episode $number · Sky $number');
+        expect(opened.last.itemId, 'ep$number');
+      }
+      snapshot('clear', null);
+      await tester.pumpAndSettle();
+      expect(find.text(title), findsNothing);
+      expect(find.text('Sky 3'), findsOneWidget);
+      await tester.pageBack();
+      await tester.pumpAndSettle();
+      snapshot('saved', title);
+      final items = store.recent();
+      final targets = <String>[];
+      void open(WatchItem item) => targets.add(item.itemId);
+      for (final web in [false, true]) {
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: SingleChildScrollView(
+                child: web
+                    ? ContinueCards(items: items, onOpen: open, onOpenFolder: (_) => null)
+                    : ContinueRow(items: items, isSaved: (_) => false, onOpen: open),
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        for (final number in [3, 4]) {
+          if (web) expect(find.text('Sky $number.mkv'), findsOneWidget);
+          final label = web ? '$title · Episode $number' : 'Episode $number · Sky $number';
+          await tester.ensureVisible(find.text(label));
+          await tap(tester, label);
+          expect(targets.last, 'ep$number');
+        }
+      }
+    });
+  }
 
   testWidgets('without bookmarks both folders are there and say so', (tester) async {
     await show(tester);

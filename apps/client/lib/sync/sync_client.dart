@@ -108,7 +108,12 @@ class SyncClient {
       final answer = await _api.sync(() {
         // Read for each attempt, or old changes would look new to the server.
         deviceTime = store.now();
-        return {'since': since, 'deviceTime': deviceTime, 'changes': batch.changes};
+        return {
+          'since': since,
+          'titleRevision': store.titleRevision,
+          'deviceTime': deviceTime,
+          'changes': batch.changes,
+        };
       }, timeout: timeout);
       if (_closed) return;
       final moved = store.apply(

@@ -2,6 +2,7 @@ import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:vokoma/api/api.dart';
+import 'package:vokoma/features/player/tracks.dart';
 import 'package:vokoma/sync/sync_client.dart';
 import 'package:vokoma/sync/watch_state.dart';
 import 'package:vokoma/sync/native_watch_store.dart';
@@ -65,6 +66,142 @@ void main() {
 
   bool receive(Map<String, dynamic> answer, [List<int> sent = const []]) =>
       store.apply(answer, sent: sent, clockOffset: 0);
+
+  const place = MediaPlace('r', 'Sky', kind: 'anime');
+  FileEntry episode(String id, {int? season, String key = 'sky'}) => FileEntry(
+    'Sky $id.mkv',
+    fileId: id,
+    itemId: id,
+    sizeBytes: 100,
+    displayTitle: 'Stale listing',
+    series: SeriesInfo(key: key, title: 'Sky', season: season, episode: 1),
+  );
+  Map<String, dynamic> titles(String revision, String? title, {int cursor = 1}) => {
+    ...page(cursor: cursor),
+    'titleRevision': revision,
+    'animeTitles': [
+      if (title != null) ...[
+        {'seriesKey': 'sky', 'season': null, 'title': title},
+        {'seriesKey': 'sky', 'season': 0, 'title': 'Extras'},
+      ],
+    ],
+  };
+
+  test('title changes do not replay watch history, signal positions or select downloads', () async {
+    receive(page(cursor: 17));
+    store.remember('i', episode('i'), place);
+    final watch = store.watchRevision;
+    final api = ScriptedApi([
+      titles('a', 'Night', cursor: 17),
+      {...page(cursor: 17), 'titleRevision': 'a'},
+      titles('b', 'Dawn', cursor: 17),
+      page(cursor: 17),
+      titles('b', 'Dawn', cursor: 17),
+      titles('c', null, cursor: 17),
+    ]);
+    final client = SyncClient(api, store);
+    addTearDown(client.close);
+    final positions = <SyncedPosition>[];
+    final subscription = client.positions.listen(positions.add);
+    addTearDown(subscription.cancel);
+    for (final expected in ['Night', 'Night', 'Dawn', null, 'Dawn', null]) {
+      expect(await client.sync(), SyncResult.ok);
+      expect(store.item('i')!.displayTitle, expected);
+    }
+    expect(api.requests.every((r) => r.containsKey('titleRevision') && r['since'] == 17), isTrue);
+    expect(api.requests.map((r) => r['titleRevision']), [null, 'a', 'a', 'b', null, 'b']);
+    expect(positions, isEmpty);
+    expect(store.watchRevision, watch);
+  });
+
+  test('titles are scoped, atomic and offline even when the last bookmark disappears', () {
+    final dir = Directory.systemTemp.createTempSync('title-test');
+    addTearDown(() {
+      NativeWatchStore.closeAll();
+      dir.deleteSync(recursive: true);
+    });
+    WatchStore open() => NativeWatchStore.open(dir, server: Uri.https('media.example'), username: null);
+    store = open();
+    store.remember('i', episode('i'), place);
+    receive(titles('a', 'Night')..['bookmarks'] = [remote()]);
+    expect(store.bookmarks().single.item!.displayTitle, 'Night');
+    store.deleteBookmark(id);
+    receive({
+      ...page(bookmarks: [remote(deleted: true, at: 200)]),
+      'titleRevision': 'a',
+    }, store.unsent().ids);
+    expect(store.bookmarks(), isEmpty);
+    store.remember('zero', episode('zero', season: 0), place);
+    store.remember('two', episode('two', season: 2), place);
+    store.remember('other', episode('other', key: 'other'), place);
+    store.remember('stream', episode('stream'), const MediaPlace('r', '', kind: 'stream'));
+    final provisional = WatchStore.provisionalId('later');
+    store.remember(provisional, episode('later'), place);
+    expect(store.item('zero')!.displayTitle, 'Extras');
+    for (final other in ['two', 'other', 'stream']) {
+      expect(store.item(other)!.displayTitle, isNull);
+    }
+    expect(store.item(provisional)!.displayTitle, 'Night');
+    expect(store.seriesOf(provisional), isNull);
+    store.learn(place, [episode('later')]);
+    expect(store.item('later')!.displayTitle, 'Night');
+    final bad = titles('b', null, cursor: 8)..['items'] = [{}];
+    expect(() => receive(bad), throwsA(isA<TypeError>()));
+    NativeWatchStore.closeAll();
+    store = open();
+    expect(store.database.userVersion, 2);
+    expect(store.cursor, 1);
+    expect(store.titleRevision, 'a');
+    expect(store.item('i')!.displayTitle, 'Night');
+    // The previous app consumed a watch page during a clear, leaving title metadata untouched.
+    store.database.execute("UPDATE meta SET value=8 WHERE key='cursor'");
+    expect(receive(titles('b', null, cursor: 8)), isFalse);
+    store.remember('i', episode('i'), place);
+    NativeWatchStore.closeAll();
+    store = open();
+    store.addBookmark('i', positionMs: 4);
+    expect(store.bookmarks().single.item!.displayTitle, isNull);
+    expect(store.titleRevision, 'b');
+    expect(store.cursor, 8);
+  });
+
+  test('title replacement during paging preserves normal position, preference and delete acknowledgements', () {
+    receive(titles('a', 'Night')..['bookmarks'] = [remote()]);
+    store.remember('i', episode('i'), place);
+    store.saveProgress('i', position: const Duration(seconds: 3), duration: const Duration(minutes: 20));
+    store.saveTracks('r', 'Sky', TrackPreference()..audioLanguage = 'ja');
+    store.deleteBookmark(id);
+    expect(store.recent().single.displayTitle, 'Night');
+    final sent = store.unsent();
+    expect(sent.changes.map((c) => c['type']), containsAll(['position', 'trackPref', 'bookmark']));
+    receive(titles('b', 'Dawn', cursor: 2)..['more'] = true, sent.ids);
+    expect(store.bookmarks(), isEmpty);
+    expect(store.unsent().changes, isEmpty);
+    receive({
+      ...page(cursor: 3, bookmarks: [remote(deleted: true, at: 200)]),
+      'titleRevision': 'b',
+      'items': [
+        {
+          ...FakeServer.itemJson(FakeServer.newItem('i')),
+          'series': episode('i').series!.toJson(),
+          'position': {'positionMs': 3000, 'at': 100},
+        },
+      ],
+      'trackPrefs': [
+        {
+          'rootId': 'r',
+          'folder': 'Sky',
+          'at': 100,
+          'choice': {'audioLanguage': 'ja', 'subtitles': {}},
+        },
+      ],
+    });
+    expect(store.bookmarks(), isEmpty);
+    expect(store.recent().single.position!.ms, 3000);
+    expect(store.recent().single.displayTitle, 'Dawn');
+    expect(store.recent().single.file, isNull);
+    expect(store.tracks('r', 'Sky').audioLanguage, 'ja');
+  });
 
   test('offline CRUD, UTF-16 bounds, wire shape and provisional file adoption', () {
     const file = FileEntry('Recording.ts', fileId: 'f', itemId: 'i', sizeBytes: 1);

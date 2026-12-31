@@ -10422,6 +10422,11 @@
               "schema": {
                 "type": "object",
                 "properties": {
+                  "titleRevision": {
+                    "description": "Omit to skip anime titles. Send null initially, then the last committed title revision.",
+                    "nullable": true,
+                    "type": "string"
+                  },
                   "since": {
                     "type": "integer",
                     "minimum": 0,
@@ -10792,6 +10797,35 @@
                 "schema": {
                   "type": "object",
                   "properties": {
+                    "titleRevision": {
+                      "description": "Current revision on every opted-in page.",
+                      "type": "string"
+                    },
+                    "animeTitles": {
+                      "description": "Complete replacement on revision mismatch, including an empty list after the last clear. Null season means unknown.",
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "seriesKey": {
+                            "type": "string"
+                          },
+                          "season": {
+                            "nullable": true,
+                            "type": "number"
+                          },
+                          "title": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "seriesKey",
+                          "season",
+                          "title"
+                        ],
+                        "additionalProperties": false
+                      }
+                    },
                     "serverTime": {
                       "type": "number",
                       "description": "The server's clock. All times in the answer are in this clock."

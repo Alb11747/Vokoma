@@ -139,7 +139,8 @@ class BookmarksScreen extends StatelessWidget {
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           if (bookmark.name.isNotEmpty) Text(time),
-          if (item != null) Text(item.name, maxLines: 2, overflow: TextOverflow.ellipsis),
+          if (item?.displayTitle case final title?) Text(title, maxLines: 1, overflow: TextOverflow.ellipsis),
+          if (item != null) Text(item.identifyingName, maxLines: 2, overflow: TextOverflow.ellipsis),
           if (problem != null) Text(problem, style: TextStyle(color: colors.error)),
         ],
       ),

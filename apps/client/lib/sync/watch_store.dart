@@ -84,8 +84,18 @@ class WatchStore extends ChangeNotifier {
   // rows positionally and sends every non-bookmark row in change.
   static const _seriesSchema = '''
 CREATE TABLE IF NOT EXISTS item_series(item_id TEXT PRIMARY KEY, series TEXT NOT NULL) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS anime_title(
+  series_key TEXT NOT NULL, season INTEGER NOT NULL, title TEXT NOT NULL, PRIMARY KEY(series_key,season)
+) WITHOUT ROWID;
+-- A provisional file can have parsed details but cannot authorize a series preference.
+CREATE TABLE IF NOT EXISTS provisional_series(item_id TEXT PRIMARY KEY, series TEXT NOT NULL) WITHOUT ROWID;
 CREATE TEMP VIEW described_item AS
-  SELECT i.*,s.series FROM item i LEFT JOIN item_series s ON s.item_id=i.id;
+  SELECT i.*,s.series,p.series AS provisional,t.title AS display_title FROM item i
+  LEFT JOIN item_series s ON s.item_id=i.id
+  LEFT JOIN provisional_series p ON p.item_id=i.id
+  LEFT JOIN anime_title t ON i.kind='anime'
+    AND t.series_key=json_extract(coalesce(s.series,p.series),'\$.key')
+    AND t.season=coalesce(json_extract(coalesce(s.series,p.series),'\$.season'),-1);
 CREATE TABLE IF NOT EXISTS series_pref(
   series_key TEXT PRIMARY KEY, at INTEGER NOT NULL, choice TEXT NOT NULL
 ) WITHOUT ROWID;
@@ -206,6 +216,26 @@ CREATE TABLE known_file(
     }
   }
 
+  String? get titleRevision => _meta('titleRevision') as String?;
+
+  // The snapshot is authoritative even for items no longer published by the server.
+  // Never seed it from folder results, which may predate a clear.
+  void _applyTitles(Map<String, dynamic> answer) {
+    final revision = answer['titleRevision'] as String?;
+    if (revision == titleRevision) return;
+    _db.execute('DELETE FROM anime_title');
+    if (revision != null) {
+      for (final row in answer['animeTitles'] as List) {
+        _db.execute('INSERT INTO anime_title VALUES(?,?,?)', [
+          row['seriesKey'] as String,
+          (row['season'] as int?) ?? -1,
+          row['title'] as String,
+        ]);
+      }
+    }
+    _setMeta('titleRevision', revision);
+  }
+
   /// The last change number seen from the server.
   int get cursor => _meta('cursor') as int? ?? 0;
 
@@ -292,6 +322,7 @@ CREATE TABLE known_file(
         ])
         // Left over if the server's copy was here already.
         ..execute('DELETE FROM item WHERE id=?', [old])
+        ..execute('DELETE FROM provisional_series WHERE item_id=?', [old])
         ..execute('UPDATE change SET item_id=? WHERE item_id=?', [itemId, old]);
     }
     return hasState;
@@ -364,6 +395,8 @@ SELECT * FROM described_item WHERE id IN (
     final series = _series(row['series']);
     return WatchItem(
       series: series,
+      provisionalSeries: _series(row['provisional']),
+      displayTitle: row['display_title'] as String?,
       itemId: id,
       name: row['name'] as String,
       place: rootId == null ? null : MediaPlace(rootId, row['folder'] as String, kind: row['kind'] as String?),
@@ -514,12 +547,17 @@ UNION ALL SELECT choice FROM series_pref WHERE series_key=? LIMIT 1
   /// Makes a stand-in for an item the server has not sent, so that it can be
   /// shown and continued without a connection.
   void remember(String itemId, FileEntry file, MediaPlace? place) => _transaction(() {
-    _rememberSeries(resolve(itemId), file.series);
+    final id = resolve(itemId);
+    if (_isProvisional(id) && file.series != null) {
+      _db.execute('INSERT OR REPLACE INTO provisional_series VALUES(?,?)', [id, jsonEncode(file.series)]);
+    } else {
+      _rememberSeries(id, file.series);
+    }
     final dot = file.name.lastIndexOf('.');
     _db.execute(
       'INSERT OR IGNORE INTO item(id,name,root_id,folder,kind,file_id,file_name,file_size,duration) VALUES(?,?,?,?,?,?,?,?,?)',
       [
-        resolve(itemId),
+        id,
         dot > 0 ? file.name.substring(0, dot) : file.name,
         place?.rootId,
         place?.folder,
@@ -801,6 +839,7 @@ SELECT v.*,i.* FROM visible v LEFT JOIN described_item i ON i.id=v.item_id
   bool apply(Map<String, dynamic> answer, {required List<int> sent, required int clockOffset}) {
     var moved = false;
     _transaction(() {
+      _applyTitles(answer);
       final bookmarks = answer['bookmarks'] as List?;
       final supported = bookmarks != null;
       final seriesPrefs = answer['seriesTrackPrefs'] as List?;

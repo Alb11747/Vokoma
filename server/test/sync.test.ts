@@ -2168,3 +2168,62 @@ test("display title writes require authentication, current anime evidence and ex
   await phone.list("anime", "");
   assert.equal((await editTitle(phone, first, null)).statusCode, 404);
 });
+
+test("title snapshots converge on empty watch pages without moving the cursor", async () => {
+  const phone = await login();
+  const desktop = await login();
+  await writeFile(path.join(anime, "Sky - 01.mkv"), "x");
+  await writeFile(path.join(anime, "Sky S00E01.mkv"), "x");
+  const entries = await phone.list("anime", "");
+  const first = entries.find((e) => e.name === "Sky - 01.mkv")!;
+  const special = entries.find((e) => e.name === "Sky S00E01.mkv")!;
+  const legacy = await phone.sync([phone.position(first.itemId, 100)]);
+  assert.equal("titleRevision" in legacy, false);
+  assert.equal("animeTitles" in legacy, false);
+  async function fetch(device: Device, titleRevision: string | null) {
+    const res = await device.send({
+      since: legacy.cursor,
+      changes: [],
+      deviceTime: device.now(),
+      titleRevision,
+    });
+    assert.equal(res.statusCode, 200, res.body);
+    const page: Answer = res.json();
+    assert.equal(page.cursor, legacy.cursor);
+    assert.equal(page.more, false);
+    assert.deepEqual(page.items, []);
+    assert.ok(page.titleRevision);
+    return page;
+  }
+  const initial = await fetch(phone, null);
+  assert.deepEqual(initial.animeTitles, []);
+  let revision = initial.titleRevision!;
+  for (const title of ["Night Sky", "Blue Sky", null]) {
+    assert.equal((await editTitle(phone, first, title)).statusCode, 200);
+    const a = await fetch(phone, revision);
+    const b = await fetch(desktop, revision);
+    assert.deepEqual(
+      a.animeTitles,
+      title === null
+        ? []
+        : [{ seriesKey: first.series!.key, season: null, title }],
+    );
+    assert.deepEqual(b.animeTitles, a.animeTitles);
+    assert.equal(b.titleRevision, a.titleRevision);
+    assert.notEqual(a.titleRevision, revision);
+    revision = a.titleRevision!;
+    assert.equal((await editTitle(phone, first, title)).statusCode, 200);
+    assert.equal("animeTitles" in (await fetch(desktop, revision)), false);
+  }
+  assert.equal(revision, initial.titleRevision);
+  assert.equal((await editTitle(phone, special, "Sky Extras")).statusCode, 200);
+  const saved = await fetch(desktop, null);
+  assert.deepEqual(saved.animeTitles, [
+    { seriesKey: special.series!.key, season: 0, title: "Sky Extras" },
+  ]);
+  await restart();
+  assert.equal(
+    "animeTitles" in (await fetch(phone, saved.titleRevision!)),
+    false,
+  );
+});

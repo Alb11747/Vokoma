@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type { z } from "zod";
 import { transaction, type Database } from "../db.js";
 import type { Files } from "../library/files.js";
@@ -64,6 +65,9 @@ export class Sync {
     private pageSize = 200,
   ) {
     this.statements = {
+      titles: db.prepare(
+        "SELECT series_key AS seriesKey, NULLIF(season,-1) AS season, title FROM anime_title ORDER BY series_key, season",
+      ),
       counter: db.prepare("SELECT value FROM sync_counter"),
       itemsAfter: db.prepare(
         "SELECT id,seq,published FROM item WHERE seq>? ORDER BY seq LIMIT ?",
@@ -150,8 +154,27 @@ export class Sync {
       if (changes.length)
         this.apply(deviceId, request.deviceTime, receivedAt, changes, ignored);
       ignored.sort((a, b) => a.index - b.index);
-      return { serverTime: Date.now(), ...this.page(start), ignored };
+      return {
+        serverTime: Date.now(),
+        ...this.page(start),
+        ...this.titles(request.titleRevision),
+        ignored,
+      };
     });
+  }
+  // Hash the small set of manual edits independently of watch history.
+  // A restore or a final clear must converge even with no published items.
+  private titles(previous: Request["titleRevision"]) {
+    if (previous === undefined) return {};
+    const animeTitles = this.statements.titles.all() as NonNullable<
+      Response["animeTitles"]
+    >;
+    const titleRevision = createHash("sha256")
+      .update(JSON.stringify(animeTitles))
+      .digest("hex");
+    return previous === titleRevision
+      ? { titleRevision }
+      : { titleRevision, animeTitles };
   }
   private apply(
     deviceId: string,
