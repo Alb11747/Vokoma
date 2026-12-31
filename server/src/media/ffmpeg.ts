@@ -1,4 +1,5 @@
 import { spawn, type ChildProcess } from "node:child_process";
+import { readFileSync } from "node:fs";
 import type { FileHandle } from "node:fs/promises";
 import type { Config } from "../config.js";
 
@@ -95,6 +96,15 @@ export const spawnFfmpeg = (
     ],
     { stdio: ["ignore", "pipe", "pipe", source?.fd ?? "ignore"] },
   );
+
+/** Everything the process has read so far, to see that it still works. */
+export function bytesRead(pid: number | undefined): string | null {
+  try {
+    return /rchar: (\d+)/.exec(readFileSync(`/proc/${pid}/io`, "utf8"))![1]!;
+  } catch {
+    return null; // It has just ended.
+  }
+}
 
 /** A process that hangs in a driver or on a dead disk. */
 export class Unkillable extends Error {}

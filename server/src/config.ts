@@ -105,6 +105,13 @@ export const configSchema = z.object({
       minFreeGB: z.number().min(0).default(20),
     })
     .prefault({}),
+  // Styled subtitles with their fonts, for the web player.
+  subtitles: z
+    .object({
+      enabled: z.boolean().default(false),
+      maxTotalGB: z.number().positive().default(1),
+    })
+    .prefault({}),
   roots: z
     .array(
       rootSchema

@@ -1,6 +1,11 @@
 import { readFile, writeFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
-import { sharedReads, remuxRoute, passkeyPrefix } from "./browser.js";
+import {
+  sharedReads,
+  remuxRoute,
+  subtitlesRoute,
+  passkeyPrefix,
+} from "./browser.js";
 import { buildApp } from "./app.js";
 const app = await buildApp(
   {
@@ -20,6 +25,7 @@ const app = await buildApp(
     },
     previews: { maxTotalGB: 10, minFreeGB: 20 },
     conversion: { copy: false },
+    subtitles: { enabled: false, maxTotalGB: 1 },
     roots: [],
   },
   { contractOnly: true },
@@ -29,7 +35,7 @@ try {
   const login = doc.paths?.["/api/auth/login"]?.post;
   if (!login) throw new Error("Missing native login");
   login.description = "Apps only. Requests from a web page are refused.";
-  for (const route of [...sharedReads, remuxRoute]) {
+  for (const route of [...sharedReads, remuxRoute, subtitlesRoute]) {
     if (route === "/api/server" || route === "/api/auth/session") continue;
     const path = doc.paths?.[route.replace(/:(\w+)/g, "{$1}")];
     for (const method of [path?.get, path?.head])
@@ -136,6 +142,30 @@ try {
       ]),
     ),
     content: { "video/mp4": { schema: { type: "string", format: "binary" } } },
+  };
+  const subtitles = doc.paths?.["/api/files/{fileId}/subtitles"]?.get;
+  if (!subtitles) throw new Error("Missing subtitles operation");
+  subtitles.responses["200"] = {
+    description:
+      "A UTF-8 ASS track in the file's own times, or all fonts in one body, each preceded by its length as a big-endian 32-bit number.",
+    headers: {
+      "X-Vokoma-Container-Start-Ms": {
+        description:
+          "Tracks only. Start of the container in the file's own times. Can be negative or fractional.",
+        schema: { type: "number" },
+      },
+      "X-Vokoma-Omitted-Fonts": {
+        description:
+          "Fonts only. How many attachments were left out because they are too large or damaged.",
+        schema: { type: "integer" },
+      },
+    },
+    content: {
+      "text/x-ssa": { schema: { type: "string" } },
+      "application/octet-stream": {
+        schema: { type: "string", format: "binary" },
+      },
+    },
   };
   const direct = doc.paths?.["/api/files/{fileId}/content"];
   const contents = [
