@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { before, beforeEach, test } from "node:test";
 import assert from "node:assert/strict";
 import {
@@ -1582,6 +1583,10 @@ test("broadcast uses canonical archive, strict gap boundaries and stable members
     },
   ]);
   assert.equal(initial.durationMs, 3 * minute);
+  assert.equal(
+    initial.revision,
+    createHash("sha256").update(JSON.stringify(initial.parts)).digest("hex"),
+  );
   assert.deepEqual((await get(b.itemId)).json(), initial);
   const c = await add(13 * minute, minute);
   assert.equal((await get(c.itemId)).statusCode, 404);
@@ -1605,12 +1610,61 @@ test("broadcast uses canonical archive, strict gap boundaries and stable members
   assert.deepEqual((await get(a.itemId)).json(), current);
 });
 
-test("broadcast refuses overlaps, different titles, empty titles and unknown middle parts", async (t) => {
+test("broadcast plays both sides of a repeated segment in full and keeps local progress", async (t) => {
+  const { d, get, add, probe } = await broadcastFixture(t);
+  const a = await add(0, minute);
+  const start = minute - 2_125;
+  const b = await add(start, minute);
+  await d.sync([
+    d.position(b.itemId, 500, 0, minute),
+    d.range(a.itemId, 0, minute),
+    d.range(b.itemId, 25_000, minute),
+  ]);
+  const joined = (await get(a.itemId)).json();
+  assert.deepEqual(joined.parts, [
+    { itemId: a.itemId, fileId: a.fileId, durationMs: minute, offsetMs: 0 },
+    {
+      itemId: b.itemId,
+      fileId: b.fileId,
+      durationMs: minute,
+      offsetMs: minute,
+    },
+  ]);
+  assert.equal(joined.durationMs, 2 * minute);
+  // Missing 25 s exceeds 20% of two minutes. The repeated footage in
+  // the first part must not grant credit for the start of the second.
+  assert.equal(joined.watched, false);
+  await d.sync([d.range(b.itemId, 0, 1_000)]);
+  const after = (await get(b.itemId)).json();
+  assert.deepEqual(after, { ...joined, watched: true });
+  const saved = (await d.sync()).items.find((i) => i.itemId === b.itemId);
+  assert.equal(saved?.position?.positionMs, 500);
+
+  probe(a, start + 3_000);
+  assert.equal((await get(b.itemId)).statusCode, 200);
+  probe(a, start + 3_001);
+  for (const part of [a, b])
+    assert.equal((await get(part.itemId)).statusCode, 404);
+});
+
+test("broadcast refuses contained parts and overlapping title changes", async (t) => {
+  const { get, add } = await broadcastFixture(t);
+  const a = await add(0, minute);
+  await add(minute - 2_000, 2_000);
+  assert.equal((await get(a.itemId)).statusCode, 404);
+  const b = await add(0, minute, "other - Title");
+  await add(2 * minute, minute, "other - New");
+  const c = await add(minute - 2_000, minute, "other - New");
+  for (const part of [b, c])
+    assert.equal((await get(part.itemId)).statusCode, 404);
+});
+
+test("broadcast refuses large overlaps, different titles, empty titles and unknown middle parts", async (t) => {
   const { get, probe, add, db } = await broadcastFixture(t);
   const a = await add(0, minute);
   const b = await add(2 * minute, minute);
   const middle = await add(minute, minute);
-  probe(a, minute + 1);
+  probe(a, minute + 30_000);
   assert.equal((await get(b.itemId)).statusCode, 404);
   probe(a, minute);
   for (const duration of [null, 0, -1, 1.5]) {
