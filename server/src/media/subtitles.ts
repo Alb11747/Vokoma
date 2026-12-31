@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import {
   mkdir,
   open,
@@ -29,6 +29,8 @@ export const limits = {
   trackBytes: 32 * MiB,
   /** All attachments that are taken out of one video. */
   fontBytes: 64 * MiB,
+  /** For ffprobe to read the header. */
+  headerMs: 30_000,
   /** How long an extraction goes on after the last request for it was dropped. */
   graceMs: 30_000,
   /** Running and waiting extractions. */
@@ -102,11 +104,11 @@ const headerSchema = z.object({
   ),
 });
 /**
- * The start time and attachments, which stored probes lack. Embedded names are
- * not even read, so they can never reach a path or the log.
+ * Reads the start time and attachments, which stored probes lack. Embedded
+ * names are not even read, so they can never reach a path or the log.
  */
-async function readHeader(handle: FileHandle, signal: AbortSignal) {
-  const child = spawn(
+const spawnProbe = (handle: FileHandle) =>
+  spawn(
     "ffprobe",
     [
       ...["-v", "error", "-of", "json"],
@@ -116,24 +118,9 @@ async function readHeader(handle: FileHandle, signal: AbortSignal) {
       "format=start_time:stream=index,codec_type,codec_name,extradata_size",
       "/proc/self/fd/3",
     ],
-    {
-      stdio: ["ignore", "pipe", "ignore", handle.fd],
-      timeout: 30_000,
-      killSignal: "SIGKILL",
-    },
+    { stdio: ["ignore", "pipe", "ignore", handle.fd] },
   );
-  const kill = () => child.kill("SIGKILL");
-  signal.addEventListener("abort", kill);
-  let text = "";
-  child.stdout!.setEncoding("utf8").on("data", (chunk: string) => {
-    text += chunk;
-    if (text.length > 8 * MiB) kill();
-  });
-  const code = await new Promise<number | null>((resolve, reject) => {
-    child.on("error", reject);
-    child.on("close", resolve);
-  }).finally(() => signal.removeEventListener("abort", kill));
-  if (code !== 0) throw failed();
+function parseHeader(text: string) {
   const header = headerSchema.safeParse(JSON.parse(text));
   const start = Number(header.data?.format.start_time);
   if (!header.success || !Number.isFinite(start)) throw failed();
@@ -160,6 +147,10 @@ export const extractArguments = (
   folder: string,
 ) => [
   ...["-hide_banner", "-nostdin", "-y", "-loglevel", "error"],
+  // Otherwise ffmpeg calls it a success when the disk fails halfway, and the
+  // lines up to there would be kept as the whole track. Damage inside the file
+  // is no such error: ffmpeg skips it and goes on.
+  "-xerror",
   // Keep the file's own times, also when they start below zero.
   "-copyts",
   ...attachments.flatMap((index) => [
@@ -191,7 +182,7 @@ export class Subtitles {
   /** Settles after everything that was queued so far. */
   private last: Promise<unknown> = Promise.resolve();
   private closed = false;
-  /** Set until started, and for good when ffmpeg cannot be ended. */
+  /** Set until started, and for good when a process cannot be ended. */
   private broken = true;
 
   constructor(
@@ -374,7 +365,8 @@ export class Subtitles {
       try {
         info = await this.run(source.handle, tracks, signal);
       } catch (error) {
-        if (signal.aborted) throw unavailable();
+        // If a process cannot be ended, asking the disk again could hang, too.
+        if (signal.aborted || this.broken) throw unavailable();
         // A replaced file is the better explanation for a failure.
         await source.validate();
         throw error;
@@ -395,12 +387,55 @@ export class Subtitles {
     }
     await this.makeRoom();
   }
+  /** Waits for a process, but not for one that does not even end when killed. */
+  private async end(
+    child: ChildProcess,
+    { kill, done }: ReturnType<typeof supervise>,
+    signal: AbortSignal,
+  ) {
+    signal.addEventListener("abort", kill);
+    if (signal.aborted) kill();
+    try {
+      return await done;
+    } catch (error) {
+      if (!(error instanceof Unkillable)) throw error;
+      // Another one beside it would hang, too.
+      this.broken = true;
+      this.log.error("No more subtitles are extracted: a process hangs");
+      // The server must be able to stop without it.
+      child.unref();
+      child.stdout!.destroy();
+      child.stderr?.destroy();
+      throw unavailable();
+    } finally {
+      signal.removeEventListener("abort", kill);
+    }
+  }
+  private async readHeader(handle: FileHandle, signal: AbortSignal) {
+    const child = spawnProbe(handle);
+    // The timer below is stricter than waiting for a sign of life.
+    const supervised = supervise(child, () => null);
+    const timer = setTimeout(supervised.kill, limits.headerMs);
+    let text = "";
+    child.stdout!.setEncoding("utf8").on("data", (chunk: string) => {
+      text += chunk;
+      if (text.length > 8 * MiB) supervised.kill();
+    });
+    const { code } = await this.end(child, supervised, signal).finally(() =>
+      clearTimeout(timer),
+    );
+    if (code !== 0) throw failed();
+    return parseHeader(text);
+  }
   private async run(
     handle: FileHandle,
     tracks: number[],
     signal: AbortSignal,
   ): Promise<Info> {
-    const { containerStartMs, attachments } = await readHeader(handle, signal);
+    const { containerStartMs, attachments } = await this.readHeader(
+      handle,
+      signal,
+    );
     if (signal.aborted) throw unavailable();
     // ffmpeg writes an attachment whole, so large ones must be left out before.
     let budget = limits.fontBytes;
@@ -423,15 +458,11 @@ export class Subtitles {
     // Not logged, because it can quote the file.
     child.stderr!.resume();
     child.stdout!.resume();
-    const { kill, done } = supervise(child, () => bytesRead(child.pid));
-    signal.addEventListener("abort", kill);
-    const { code, stuck } = await done
-      .catch((error) => {
-        // Another one beside it would hang too.
-        if (error instanceof Unkillable) this.broken = true;
-        throw error;
-      })
-      .finally(() => signal.removeEventListener("abort", kill));
+    const { code, stuck } = await this.end(
+      child,
+      supervise(child, () => bytesRead(child.pid)),
+      signal,
+    );
     if (signal.aborted) throw unavailable();
     if (code !== 0) {
       this.log.error({ code, stuck }, "ffmpeg could not extract subtitles");

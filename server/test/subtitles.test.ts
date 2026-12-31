@@ -15,6 +15,7 @@ import {
   utimes,
   writeFile,
 } from "node:fs/promises";
+import { createServer, type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { after, before, test } from "node:test";
@@ -22,18 +23,24 @@ import { setTimeout as sleep } from "node:timers/promises";
 import argon2 from "argon2";
 import { buildApp } from "../src/app.js";
 import { configSchema } from "../src/config.js";
+import { patience } from "../src/media/ffmpeg.js";
 import { isFont, limits } from "../src/media/subtitles.js";
 import { Browser, TestKey, proxy, webConfig } from "./passkey-fixture.js";
 import { openDatabase } from "../src/db.js";
 
 const password = randomUUID();
 const defaults = { ...limits };
+const patient = { ...patience };
 let scratch: string;
 let media: string;
 let passwordHash: string;
 /** While it exists, ffmpeg waits before it starts. */
 let hold: string;
 let runs: string;
+/** While it exists, ffmpeg reads the video from the port that it holds. */
+let port: string;
+/** While it exists, ffprobe leaves a process behind that cannot be ended. */
+let hang: string;
 const environment = process.env.PATH;
 
 const ffmpeg = (...args: string[]) =>
@@ -170,17 +177,40 @@ before(async () => {
   hold = at("hold");
   runs = at("runs");
   await writeFile(runs, "");
-  const real = execFileSync("sh", ["-c", "command -v ffmpeg"]).toString();
+  port = at("port");
+  hang = at("hang");
+  const find = (name: string) =>
+    execFileSync("sh", ["-c", `command -v ${name}`])
+      .toString()
+      .trim();
   await mkdir(at("bin"));
   await writeFile(
     at("bin/ffmpeg"),
     `#!/bin/sh
 echo run >> '${runs}'
 while [ -e '${hold}' ]; do sleep 0.05; done
-exec '${real.trim()}' "$@"
+if [ -e '${port}' ]; then
+  for a; do
+    case "$a" in
+      /proc/self/fd/3) a="tcp://127.0.0.1:$(cat '${port}')" ;;
+      file,pipe) a=file,pipe,tcp ;;
+    esac
+    set -- "$@" "$a"
+    shift
+  done
+fi
+exec '${find("ffmpeg")}' "$@"
 `,
   );
-  await chmod(at("bin/ffmpeg"), 0o755);
+  await writeFile(
+    at("bin/ffprobe"),
+    `#!/bin/sh
+if [ -e '${hang}' ]; then sleep 8; exit; fi
+exec '${find("ffprobe")}' "$@"
+`,
+  );
+  for (const name of ["ffmpeg", "ffprobe"])
+    await chmod(at(`bin/${name}`), 0o755);
   process.env.PATH = `${at("bin")}:${environment}`;
 });
 after(async () => {
@@ -214,7 +244,8 @@ async function start(
   );
   t.after(async () => {
     Object.assign(limits, defaults);
-    await rm(hold, { force: true });
+    Object.assign(patience, patient);
+    for (const file of [hold, port, hang]) await rm(file, { force: true });
     await app.close();
   });
   const signIn = await app.inject({
@@ -453,6 +484,79 @@ test("a server that stops ends the extraction and answers", async (t) => {
   assert.equal((await waiting).status, 503);
   assert.equal(children(), 0);
   assert.deepEqual(await readdir(cache), []);
+});
+
+test("a read error halfway is a failure, not a shorter track", async (t) => {
+  const { get, styled, cache } = await start(t);
+  const { url } = await styled("episode.mkv");
+  // A broken connection stands for a bad disk: ffmpeg handles both alike.
+  const data = await readFile(path.join(media, "episode.mkv"));
+  const end = data.lastIndexOf("Line 9 of a longer track");
+  assert.ok(end > 0);
+  const server = createServer((socket) => {
+    socket.on("error", () => {});
+    socket.write(data.subarray(0, end));
+    // Long enough for ffmpeg to have read all of it.
+    setTimeout(() => socket.resetAndDestroy(), 500);
+  }).listen(0, "127.0.0.1");
+  t.after(async () => void server.close());
+  await until(() => server.listening);
+  await writeFile(port, String((server.address() as AddressInfo).port));
+  const response = await get(url(2));
+  assert.equal(response.statusCode, 422, response.body);
+  assert.equal(response.json().error.code, "subtitles_failed");
+  assert.deepEqual(await readdir(cache), []);
+  // The disk works again.
+  await rm(port);
+  assert.deepEqual(parse((await get(url(2))).body), full);
+});
+
+test("a slightly damaged file still gives its other lines", async (t) => {
+  const root = path.join(scratch, "damaged");
+  await mkdir(root);
+  const file = path.join(root, "episode.mkv");
+  const data = await readFile(path.join(media, "episode.mkv"));
+  const picture = execFileSync("ffprobe", [
+    ...["-v", "error", "-select_streams", "v", "-show_entries", "packet=pos"],
+    ...["-of", "csv=p=0", path.join(media, "episode.mkv")],
+  ]).toString();
+  const at = Number(picture.split("\n")[50]) + 20;
+  assert.ok(at > 20);
+  data.fill(0xff, at, at + 20);
+  // The order, layer and style before the text of one line, and its text.
+  const line = data.indexOf("Line 9 of a longer track");
+  assert.ok(line > 0);
+  data.fill(0xff, line - 12, line + 6);
+  await writeFile(file, data);
+  await old(file);
+  const { get, styled } = await start(t, { root });
+  const response = await get((await styled("episode.mkv")).url(2));
+  assert.equal(response.statusCode, 200, response.body);
+  assert.deepEqual(
+    parse(response.body),
+    full.filter(({ text }) => !text.startsWith("Line 9 ")),
+  );
+});
+
+test("a header that cannot be read blocks neither others nor the end", async (t) => {
+  assert.equal(defaults.headerMs, 30_000);
+  limits.headerMs = 200;
+  patience.killed = 200;
+  const { app, get, styled, cache } = await start(t);
+  const first = await styled("episode.mkv");
+  const second = await styled("late.mkv");
+  await writeFile(hang, "");
+  const startedAt = Date.now();
+  // The shell is killed, but its child keeps the output open for 8 s.
+  const answers = await Promise.all([get(first.url(2)), get(second.url(2))]);
+  await rm(hang);
+  for (const answer of [...answers, await get(second.url(2))]) {
+    assert.equal(answer.statusCode, 503, answer.body);
+    assert.equal(answer.json().error.code, "subtitles_unavailable");
+  }
+  assert.deepEqual(await readdir(cache), []);
+  await app.close();
+  assert.ok(Date.now() - startedAt < 4_000);
 });
 
 test("a file that is replaced during the extraction is not kept", async (t) => {
