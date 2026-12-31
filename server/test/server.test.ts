@@ -198,6 +198,7 @@ before(async () => {
     watched: { ignoreStartMinutes: 15, ignoreEndMinutes: 5 },
     copies: configSchema.shape.copies.parse(undefined),
     conversion: { copy: false },
+    subtitles: configSchema.shape.subtitles.parse(undefined),
     roots: [{ id: "media", name: "Media", kind: "anime", path: root }],
   };
   app = await buildApp(config);
