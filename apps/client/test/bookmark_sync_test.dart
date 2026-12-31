@@ -203,7 +203,7 @@ void main() {
         {
           'seriesKey': skyKey,
           'at': 200,
-          'choice': {'audioLanguage': 'fr', 'subtitles': {}},
+          'choice': {'audioLanguage': 'fr', 'subtitles': <String, Object?>{}},
         },
       ],
       'trackPrefs': [
@@ -211,7 +211,7 @@ void main() {
           'rootId': 'r',
           'folder': 'Sky',
           'at': 100,
-          'choice': {'audioLanguage': 'ja', 'subtitles': {}},
+          'choice': {'audioLanguage': 'ja', 'subtitles': <String, Object?>{}},
         },
       ],
     });
