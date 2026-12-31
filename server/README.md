@@ -337,6 +337,8 @@ Only the latest completed backup is retained. Keep enough free space for that co
 a backup failure prevents migration. Stop the server before restoring a backup,
 and preserve/remove any SQLite WAL/SHM sidecars together with the replaced database.
 
+Version 10 adds `anime_title`. Deploy the server first. Before starting, check free space on the data volume for another full database copy including committed WAL data, alongside any existing backup. Keep a fallback build with the version 10 migration alone. For routine rollback stop all database users and run that build against the upgraded database so later watch and bookmark writes survive. Version 9 refuses this database. Restoring the pre-upgrade backup is disaster recovery only and loses all later writes.
+
 Version 8 adds an empty `series_pref` table and leaves folder preferences intact. The version 7 binary refuses version 8. To roll back, stop all database users, set aside the upgraded database with its WAL and SHM files, copy the pre-upgrade version 7 backup to `vokoma.sqlite`, then start the previous binary. Restoring loses all writes since that snapshot, including watch history and bookmarks. Keep the upgraded copy for recovery.
 
 Published images set the runtime package version with the `VOKOMA_VERSION` build

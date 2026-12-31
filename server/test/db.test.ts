@@ -496,3 +496,48 @@ test("version 9 retires password cookies and keeps native devices", (t) => {
   assert.equal(version(backup), 8);
   backup.close();
 });
+
+test("version 10 keeps existing state and a migration-only rollback keeps later writes", (t) => {
+  const { path } = fixture(t);
+  const previous = migrations.slice(0, 9);
+  const compatible = migrations.slice(0, 10);
+  let db = openDatabase(path, previous);
+  db.exec(`INSERT INTO item(id,root_id,folder,name) VALUES('i','r','Sky','01');
+    INSERT INTO item_state(item_id,position_ms) VALUES('i',1200);
+    INSERT INTO series_pref VALUES('k','{}',1,'d',1);
+    UPDATE sync_counter SET value=1;`);
+  db.close();
+
+  db = openDatabase(path, compatible);
+  assert.equal(
+    db.prepare("SELECT position_ms FROM item_state").get()!.position_ms,
+    1200,
+  );
+  assert.equal(
+    db.prepare("SELECT series_key FROM series_pref").get()!.series_key,
+    "k",
+  );
+  db.exec(`INSERT INTO anime_title VALUES('k',0,'Sky');
+    INSERT INTO bookmark VALUES('b','i',2300,'Return',NULL,0,2,'d',2);
+    UPDATE sync_counter SET value=2;`);
+  db.close();
+
+  assert.throws(
+    () => openDatabase(path, previous),
+    /newer than supported version 9/,
+  );
+  db = openDatabase(path, compatible);
+  assert.equal(
+    db.prepare("SELECT position_ms FROM bookmark").get()!.position_ms,
+    2300,
+  );
+  assert.equal(db.prepare("SELECT value FROM sync_counter").get()!.value, 2);
+  db.close();
+  const backup = new DatabaseSync(path + ".bak", { readOnly: true });
+  assert.equal(version(backup), 9);
+  assert.equal(
+    backup.prepare("SELECT count(*) AS n FROM bookmark").get()!.n,
+    0,
+  );
+  backup.close();
+});

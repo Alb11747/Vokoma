@@ -111,6 +111,13 @@ export const migrations: readonly ((db: DatabaseSync) => void)[] = [
     ALTER TABLE device ADD COLUMN passkey_id TEXT REFERENCES passkey(id);
     UPDATE device SET revoked=1 WHERE refresh_hash GLOB 'web:*';
   `),
+  // Parsed seasons are nonnegative. All unknown seasons in a group share -1.
+  (db) =>
+    db.exec(`CREATE TABLE anime_title (
+      series_key TEXT NOT NULL, season INTEGER NOT NULL CHECK(season>=-1),
+      title TEXT NOT NULL CHECK(length(title) BETWEEN 1 AND 200),
+      PRIMARY KEY(series_key,season)
+    ) WITHOUT ROWID;`),
 ];
 
 export function openDatabase(path: string, steps = migrations) {
