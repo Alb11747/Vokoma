@@ -11,6 +11,7 @@ import '../../engine/player_engine.dart';
 import '../../format.dart';
 import '../../platform/web_page.dart';
 import '../../sync/watch_state.dart';
+import '../media_text.dart';
 import '../player/hotkeys.dart';
 import '../player/player_controller.dart';
 import '../player/tracks.dart';
@@ -405,7 +406,9 @@ class _WebPlayerScreenState extends State<WebPlayerScreen> {
                 children: [
                   _button(Icons.arrow_back, 'Back', () => unawaited(Navigator.of(context).maybePop())),
                   Expanded(
-                    child: IgnorePointer(child: Text(widget.file.name, maxLines: 1, overflow: TextOverflow.ellipsis)),
+                    child: IgnorePointer(
+                      child: mediaText(widget.file.name, maxLines: 1, overflow: TextOverflow.ellipsis),
+                    ),
                   ),
                 ],
               ),
@@ -554,7 +557,7 @@ class _WebPlayerScreenState extends State<WebPlayerScreen> {
         contentPadding: _menuPadding,
         enabled: canDraw,
         leading: Icon(_subtitles.isWanted(track) ? Icons.check : null),
-        title: Text(label, maxLines: 2, overflow: TextOverflow.ellipsis),
+        title: mediaText(label, maxLines: 2, overflow: TextOverflow.ellipsis),
         subtitle: canDraw ? null : const Text('Only in the app'),
       ),
     );

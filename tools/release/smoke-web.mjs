@@ -65,6 +65,7 @@ try {
     ['/', 'text/html'], ['/login.html', 'text/html'], ['/main.dart.js', 'text/javascript'],
     ['/login.js', 'text/javascript'], ['/passkeys.js', 'text/javascript'],
     ['/sqlite3.wasm', 'application/wasm'], ['/canvaskit/canvaskit.wasm', 'application/wasm'],
+    ['/assets/japanese/regular.woff2', 'font/woff2'], ['/assets/japanese/NOTICES', 'text/plain'],
     // The page loads these only for styled subtitles, so nothing else would miss them.
     ...['subtitles.js', 'worker.js', 'jassub-worker.js', 'jassub-worker-modern.js'].map(name => ['/subtitles/' + name, 'text/javascript']),
     ...['jassub-worker.wasm', 'jassub-worker-modern.wasm'].map(name => ['/subtitles/' + name, 'application/wasm']),
@@ -86,8 +87,18 @@ try {
   assert.equal(index.status, 200);
   assert.equal((await inspect('/')).text, index.text);
   const page = await context.newPage();
-  await page.route('**/*', route => new URL(route.request().url()).origin === origin
-    ? route.continue() : route.abort());
+  const outside = [];
+  const missingFonts = [];
+  const japanese = origin + '/assets/japanese/regular.woff2';
+  let fontRequests = 0;
+  await page.route('**/*', route => {
+    const url = new URL(route.request().url());
+    if (url.href === japanese) fontRequests++;
+    if (url.pathname.startsWith('/assets/fonts/fallback/') && url.pathname.endsWith('.woff2')) missingFonts.push(url.pathname);
+    if (url.origin === origin) return route.continue();
+    outside.push(url.origin);
+    return route.abort();
+  });
   const cdp = await context.newCDPSession(page);
   await cdp.send('WebAuthn.enable');
   await cdp.send('WebAuthn.addVirtualAuthenticator', { options: {
@@ -156,11 +167,18 @@ try {
 
   // Enable Flutter's accessibility tree to drive the real library and player.
   await page.locator('flt-semantics-placeholder').evaluate(element => element.click());
-  await page.getByRole('button', { name: /Smoke library/ }).click();
+  const library = page.getByRole('button', { name: /Smoke library/ });
+  await library.waitFor();
+  assert.equal(fontRequests, 0);
+  const [font] = await Promise.all([page.waitForResponse(japanese), library.click()]);
+  assert.equal(font.status(), 200);
   const [media] = await Promise.all([
     page.waitForResponse(response => response.url().endsWith('/content') && response.status() === 206),
-    page.getByRole('button', { name: /fixture/i }).click(),
+    page.getByRole('button', { name: /fixture-日本語/i }).click(),
   ]);
+  assert.equal(fontRequests, 1);
+  assert.deepEqual(outside, []);
+  assert.deepEqual(missingFonts, []);
   assert.equal(media.headers()['content-type'], 'video/webm');
   assert.match(media.headers()['content-range'], /^bytes 0-/);
   const video = page.locator('video');

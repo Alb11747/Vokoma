@@ -36,6 +36,10 @@ debug key; do not distribute it. Release builds use the existing CI keystore sec
 
 `lib/main.dart` selects `main_native.dart` on Windows and Android and `main_web.dart` in a browser. The web workflow checks the release build, storage and playback in Chrome. The build script uses local Flutter resources and verifies SQLite WASM against a pinned SHA-256 before staging it in both the build and test directories. Update that pin with the locked sqlite3 version.
 
+**Japanese text.** Wrap user-supplied titles, names and chat in `mediaText` or `mediaRichText`. On web it loads the local Noto Sans JP Regular subset once, when a label needs it. CanvasKit uses the normal UI font first. Keep the subset out of the startup font manifest and keep Flutter's lookup for other missing glyphs on this origin in `web/flutter_bootstrap.js`. A glyph outside the bundled fonts can still appear as a box.
+
+The subset covers kana, Japanese punctuation, full-width ASCII, half-width kana, JIS X 0208 kanji and all Jōyō kanji. Rare names, historic forms, emoji and other languages have no guaranteed coverage. Run `uv run tools/release/japanese.py` from the repository root to rebuild the WOFF2 and its [SIL Open Font License notice](web/assets/japanese/NOTICES) from the pinned source. The subtitle engines have their own fonts.
+
 - Import `engine/web_engine.dart` only in browser code. Pass `WebEngine()` to `PlayerController` and mount one bounded `engine.buildView()` per engine. Use `BoxFit.cover` for crop. Subscribe to `errorStream` and `failedStream` before opening a file. Dispose the engine on exit.
 - `api/web_api.dart` binds sync and logout to the first device ID returned by the session endpoint. Both requests include `X-Vokoma-Device`. The server must reject a different device with HTTP 401. The HttpOnly cookie remains the only credential. A 401 ends the tab's sync and returns to sign-in once.
 

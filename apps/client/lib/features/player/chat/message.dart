@@ -2,6 +2,8 @@ import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 
+import '../../media_text.dart';
+
 Color nameColor(String? hex) {
   final rgb = int.tryParse(hex?.replaceFirst('#', '') ?? '', radix: 16);
   if (rgb == null) return const Color(0xffb0bcff);
@@ -25,7 +27,7 @@ class ChatMessage extends StatelessWidget {
     var slot = 0;
     InlineSpan piece(String text, String? path) {
       if (path == null || deleted) return TextSpan(text: text);
-      final fallback = Text(text, style: style, textScaler: TextScaler.noScaling);
+      final fallback = mediaText(text, style: style, textScaler: TextScaler.noScaling);
       return WidgetSpan(
         alignment: PlaceholderAlignment.middle,
         child: FutureBuilder<Uint8List>(
@@ -58,7 +60,7 @@ class ChatMessage extends StatelessWidget {
                 const Icon(Icons.reply, size: 14, color: Colors.white54),
                 const SizedBox(width: 4),
                 Expanded(
-                  child: Text(
+                  child: mediaText(
                     '${parent['displayName']}  ${parent['text']}',
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
@@ -67,7 +69,7 @@ class ChatMessage extends StatelessWidget {
                 ),
               ],
             ),
-          Text.rich(
+          mediaRichText(
             TextSpan(
               children: [
                 for (final badge in message['badges'] as List) ...[
