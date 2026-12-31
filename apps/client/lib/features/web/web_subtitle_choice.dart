@@ -165,7 +165,10 @@ class WebSubtitleChoice extends ChangeNotifier {
 
   Future<void> _show(MediaTrack? track) async {
     _wanted = track;
-    if (_details?.subtitles != null) await engine.selectTrack(TrackKind.subtitle, track?.id);
+    // A menu can still be open when the video fails, which takes the tracks away.
+    if (engine.tracks.any((t) => t.kind == TrackKind.subtitle)) {
+      await engine.selectTrack(TrackKind.subtitle, track?.id);
+    }
     _changed();
   }
 

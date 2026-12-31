@@ -52,16 +52,38 @@ class _Engine extends FakeEngine implements BrowserEngine, SubtitlePlayback {
     Duration timeout = BrowserEngine.openTimeout,
   }) async {
     this.details = details;
+    failed = false;
     await super.open(uri, fileName: fileName, play: play, start: start);
     tracks = [...?details?.audioTracks(playing: pinned ? details.audio : null)];
   }
 
   @override
-  void offerSubtitles(SubtitleSource source) => this.source = source;
+  void offerSubtitles(SubtitleSource source) {
+    if (failed) return;
+    this.source = source;
+    tracks = [
+      for (final t in tracks)
+        if (t.kind != TrackKind.subtitle) t,
+      ...source.tracks,
+    ];
+  }
+
+  bool failed = false;
+  @override
+  EngineState get state => failed ? EngineState.idle : super.state;
+
+  /// The video breaks off after it was open.
+  void fail() {
+    failed = true;
+    source = null;
+    tracks = const [];
+    states.add(EngineState.idle);
+  }
 
   @override
   Future<void> selectTrack(TrackKind kind, String? id) async {
     expect(kind, TrackKind.subtitle);
+    if (id != null && source == null) throw UnsupportedError('No subtitles');
     calls.add('subtitle $id');
     _abort.complete();
     _abort = Completer();
@@ -464,6 +486,25 @@ void main() {
         'subtitles?revision=r&part=5',
         'subtitles?revision=r&part=fonts',
       ]);
+      expect(engines.single.shown, '5');
+    });
+
+    testWidgets('a menu that outlives the video does no harm', (tester) async {
+      answer = (_) => http.Response('', 404);
+      await start(tester);
+      await menu(tester);
+      engines.single.fail();
+      await tester.pump(const Duration(milliseconds: 200));
+      answer = (_) => null;
+      await tester.tap(find.descendant(of: find.byType(ListTile), matching: find.text('Try again')));
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+      expect(engines.single.shown, isNull);
+      // The panel over the failed video.
+      await tester.tap(find.text('Try again'));
+      for (var i = 0; i < 5; i++) {
+        await tester.pump(const Duration(milliseconds: 200));
+      }
       expect(engines.single.shown, '5');
     });
 

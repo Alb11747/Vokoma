@@ -121,6 +121,11 @@ class Subtitles {
     jassub._rvfcLoop++;
     jassub._removeListeners();
     jassub._worker.terminate();
+    // Its message library keeps the object for as long as the page is open. So
+    // let go of everything large that hangs on it: the video, the canvas and,
+    // through these two functions, the fonts and tracks.
+    delete jassub._handleRVFC;
+    jassub.renderer = jassub._video = jassub._canvas = undefined;
   }
 
   #start() {

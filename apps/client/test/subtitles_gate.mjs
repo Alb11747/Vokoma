@@ -3,7 +3,7 @@
 // README.md tells how to run it.
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { setTimeout as sleep } from 'node:timers/promises';
 
 const { DRIVER, BROWSER = 'chrome', OUT = '/tmp/subtitles', ORIGIN = 'http://127.0.0.1:8099', PROGRAM } = process.env;
@@ -20,15 +20,35 @@ function probe() {
   const pixels = canvas.getContext('2d', { willReadFrequently: true });
   const native = window.Worker;
   const workers = new Set();
+  /** Large ones that a worker was given. */
+  const fonts = [];
   window.Worker = class extends native {
     constructor(...args) {
       super(...args);
       if (args[1]?.name === 'jassub-worker') workers.add(this);
     }
+    postMessage(message, ...rest) {
+      const find = (value) => {
+        if (value instanceof Uint8Array) {
+          if (value.length > 2 ** 20) fonts.push(new WeakRef(value));
+        } else if (value && Object.getPrototypeOf(value) === Object.prototype) Object.values(value).forEach(find);
+        else if (Array.isArray(value)) value.forEach(find);
+      };
+      find(message);
+      super.postMessage(message, ...rest);
+    }
     terminate() {
       workers.delete(this);
       super.terminate();
     }
+  };
+  // Without keeping them.
+  const create = document.createElement.bind(document);
+  const videos = [];
+  document.createElement = (...args) => {
+    const element = create(...args);
+    if (element instanceof HTMLVideoElement) videos.push(new WeakRef(element));
+    return element;
   };
   const alpha = (x, y) => pixels.getImageData((x / 1920) * 320, (y / 1080) * 180, 1, 1).data[3] > 100;
   // The middle and a corner: only the square of the test font fills both.
@@ -36,6 +56,10 @@ function probe() {
   const kind = (place) => ({ '1,1': 'yes', '0,0': 'no' })[square(place).map(Number)] ?? 'wrong font';
   window.gate = {
     workers,
+    /** What is still in memory, whether in use or not. */
+    kept: () => [videos, fonts].map((all) => all.filter((one) => one.deref()).length),
+    /** How many there were. */
+    seen: () => [videos, fonts].map((all) => all.length),
     get video() {
       return document.querySelector('video');
     },
@@ -819,6 +843,62 @@ Dialogue: 0,0:00:00.00,0:01:00.00,Default,HHHH
     await sleep(8000);
     check(ask(await requests()).filter((u) => u.includes('part=2')).length === 1, 'asked again too soon');
     await p.shows('full', 'after the pause');
+    await p.close();
+  },
+  /** 10: closed videos leave nothing in memory. Every one has a font of 16 MiB. */
+  async memory() {
+    const p = await Player.start();
+    const MiB = 2 ** 20;
+    await gate('fault', [{ match: 'part=fonts', status: 200, font: 16 * MiB, times: 99 }]);
+    const cdp = chrome && (await p.page.createCDPSession());
+    const kept = () => p.page.evaluate(() => window.gate.kept());
+    const collect = async () => {
+      for (let i = 0; i < 4 && chrome; i++) {
+        await cdp.send('HeapProfiler.collectGarbage');
+        await sleep(200);
+      }
+      // Firefox cannot be told to, but does it when a page makes a lot of garbage.
+      for (let i = 0; i < 60 && !chrome && (await kept()).some(Boolean); i++) {
+        await p.page.evaluate(() => void new Uint8Array(32 * 2 ** 20).fill(1));
+        await sleep(200);
+      }
+    };
+    const memory = async () => {
+      if (chrome) {
+        const { backingStorageSize } = await cdp.send('Runtime.getHeapUsage');
+        return `${Math.round(backingStorageSize / MiB)} MiB in buffers`;
+      }
+      // All processes, which includes what Firefox has not given back yet.
+      const parents = new Map();
+      for (const pid of readdirSync('/proc').filter((pid) => /^\d+$/.test(pid))) {
+        try {
+          parents.set(pid, /^PPid:\s*(\d+)/m.exec(readFileSync(`/proc/${pid}/status`, 'utf8'))[1]);
+        } catch {} // Gone.
+      }
+      const ours = (pid) => pid && (pid === `${browser.process().pid}` || ours(parents.get(pid)));
+      let kB = 0;
+      for (const pid of [...parents.keys()].filter(ours)) {
+        try {
+          kB += Number(/^Pss:\s*(\d+)/m.exec(readFileSync(`/proc/${pid}/smaps_rollup`, 'utf8'))[1]);
+        } catch {} // Gone.
+      }
+      return `${Math.round(kB / 1024)} MiB in all processes`;
+    };
+    for (let n = 1; n <= 8; n++) {
+      await p.open(n % 2 ? 'both' : 'japanese');
+      await p.until(() => window.gate.lines?.style.visibility === 'visible');
+      await p.wake();
+      await p.tap('Back');
+      await p.until(() => !window.gate.video);
+      if (n % 4) continue;
+      await collect();
+      const [videos, fonts] = await kept();
+      const seen = await p.page.evaluate(() => window.gate.seen());
+      const text = `after ${n} closed files: ${videos} of ${seen[0]} videos and ${fonts} of ${seen[1]} fonts left, ${await memory()}`;
+      console.log('  ' + text);
+      check(!videos && !fonts && seen[0] >= n && seen[1] === n, text);
+    }
+    await gate('fault', []);
     await p.close();
   },
   /** 9: a worker that stops later, and a drawing that fails. */

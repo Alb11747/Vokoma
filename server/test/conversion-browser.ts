@@ -77,6 +77,8 @@ let faults: {
   status: number;
   code?: string;
   body?: string;
+  /** Answers with one font of that many bytes, which no renderer can use. */
+  font?: number;
   times: number;
 }[] = [];
 /** Until the next change of the faults. */
@@ -133,6 +135,11 @@ const server = createServer(async (req, res) => {
       "content-type": "application/json",
       "x-vokoma-container-start-ms": "0",
     });
+    if (fault.font) {
+      const length = Buffer.alloc(4);
+      length.writeUInt32BE(fault.font);
+      return res.end(Buffer.concat([length, Buffer.alloc(fault.font)]));
+    }
     return res.end(
       fault.body ?? JSON.stringify({ error: { code: fault.code ?? "x" } }),
     );
