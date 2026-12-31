@@ -23,10 +23,12 @@ import '../../platform/player_host.dart';
 import '../../sync/sync_client.dart';
 import '../../sync/watch_state.dart';
 import '../../sync/watch_store.dart';
+import '../media_text.dart';
+import 'anime_title_dialog.dart';
 import 'continue_watching.dart';
 import 'watch_marks.dart';
 
-enum _FileAction { markWatched, markUnwatched, benchmark }
+enum _FileAction { markWatched, markUnwatched, editTitle, benchmark }
 
 /// The start screen with what to continue, downloads and the media roots, then
 /// folders inside a root. Folders first, as the server sorts. All but the roots
@@ -458,11 +460,24 @@ class _BrowserScreenState extends State<BrowserScreen> {
           if (item != null && (item.watched || item.ranges.isNotEmpty))
             const PopupMenuItem(value: _FileAction.markUnwatched, child: Text('Mark unwatched')),
         ],
+        if (root.kind == 'anime' && itemId != null && file.series?.key != null && file.canEditTitle)
+          const PopupMenuItem(value: _FileAction.editTitle, child: Text('Edit display title')),
         const PopupMenuItem(value: _FileAction.benchmark, child: Text('Run engine benchmark')),
       ],
     );
     if (action == null || !mounted) return;
     switch (action) {
+      case _FileAction.editTitle:
+        final saved = await showDialog<bool>(
+          context: context,
+          barrierDismissible: false,
+          builder: (_) => AnimeTitleDialog(
+            folder: [root.name, if (folder.isNotEmpty) folder].join(' / '),
+            file: file,
+            save: (title) => widget.api.setAnimeTitle(file, title),
+          ),
+        );
+        if (mounted && saved == true) _reload();
       case _FileAction.benchmark:
         startBenchmark(context, widget.api, [BenchFile.of(root.id, folder, file)]);
       case _FileAction.markWatched || _FileAction.markUnwatched:
@@ -667,7 +682,7 @@ class _BrowserScreenState extends State<BrowserScreen> {
     final series = file.series;
     return ListTile(
       leading: WatchedIcon(watch, otherwise: Icons.movie_outlined),
-      title: Text(series?.title ?? file.name),
+      title: mediaText(file.displayTitle ?? series?.title ?? file.name),
       subtitle: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
@@ -675,7 +690,7 @@ class _BrowserScreenState extends State<BrowserScreen> {
             if (series.details case final details?)
               Text(details, style: TextStyle(color: Theme.of(context).colorScheme.onSurface)),
             // Versions of one episode differ only here.
-            Text(file.name),
+            mediaText(file.name),
           ],
           Text([formatSize(file.sizeBytes), if (file.duration != null) formatDuration(file.duration!)].join(' · ')),
           if (watch != null) WatchProgress(watch),

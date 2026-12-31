@@ -1,5 +1,6 @@
 import 'dart:convert';
 
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
@@ -47,7 +48,13 @@ void main() {
     expect(details({'special': 'from a newer server'}), 'Special');
   });
 
-  Future<SyncClient> openFolder(WidgetTester tester, String kind, List<Map<String, Object?>> entries) async {
+  Future<SyncClient> openFolder(
+    WidgetTester tester,
+    String kind,
+    List<Map<String, Object?>> entries, {
+    http.Response Function(http.Request)? edit,
+    String folder = '',
+  }) async {
     SharedPreferences.setMockInitialValues({});
     PlayerSettings.reset();
     final messenger = tester.binding.defaultBinaryMessenger;
@@ -63,15 +70,20 @@ void main() {
           {'id': 'r1', 'name': 'Media', 'kind': kind},
         ],
       },
-      '/api/roots/r1/entries': {'path': '', 'entries': entries},
+      '/api/roots/r1/entries': {'path': folder, 'entries': entries},
     };
     final api = await Api.restore(
       MemoryTokenStore()
         ..session = StoredSession(server: Uri.https('media.example'), refreshToken: 'r', deviceId: 'd', username: null),
       client: MockClient((request) async {
+        if (request.url.path == '/api/anime-title' && edit != null) return edit(request);
         final answer = answers[request.url.path];
         if (answer == null) throw http.ClientException('offline');
-        return http.Response.bytes(utf8.encode(jsonEncode(answer)), 200);
+        return http.Response.bytes(
+          utf8.encode(jsonEncode(answer)),
+          200,
+          headers: {'content-type': 'application/json; charset=utf-8'},
+        );
       }),
     );
     final sync = SyncClient(api!, NativeWatchStore.inMemory());
@@ -141,6 +153,7 @@ void main() {
     ]);
     await tester.longPress(find.text('Season 1 · Episode 1'));
     await tester.pumpAndSettle();
+    expect(find.text('Edit display title'), findsNothing);
     await tester.tap(find.text('Mark watched'));
     await tester.pumpAndSettle();
     expect(sync.store.item('i-a.mkv')!.watched, isTrue);
@@ -149,6 +162,108 @@ void main() {
     await tester.pumpAndSettle();
     expect(tester.widget<PlayerScreen>(find.byType(PlayerScreen)).file.name, 'a.mkv');
     expect(engines, hasLength(1));
+    await leave(tester, sync);
+  });
+
+  Future<void> editTitle(WidgetTester tester, String name, {bool desktop = false}) async {
+    if (desktop) {
+      await tester.tap(find.text(name), kind: PointerDeviceKind.mouse, buttons: kSecondaryMouseButton);
+    } else {
+      await tester.longPress(find.text(name));
+    }
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Edit display title'));
+    await tester.pumpAndSettle();
+  }
+
+  testWidgets('unknown seasons share the correction, with explicit scope and no optimistic update', (tester) async {
+    tester.view.physicalSize = const Size(390, 844);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    const name = 'Sky [S01] - 01.mkv';
+    final entries = [
+      for (final season in ['S01', 'S02'])
+        {
+          ...file('Sky [$season] - 01.mkv', {'title': 'Sky', 'episode': 1}),
+          'displayTitle': null,
+        },
+    ];
+    var attempts = 0;
+    final sync = await openFolder(
+      tester,
+      'anime',
+      entries,
+      folder: 'Winter',
+      edit: (request) {
+        expect(request.method, 'PUT');
+        expect(request.headers['Authorization'], 'Bearer a');
+        expect(request.url.hasQuery, isFalse);
+        final body = jsonDecode(utf8.decode(request.bodyBytes)) as Map<String, dynamic>;
+        expect(body, {
+          'itemId': 'i-$name',
+          'seriesKey': 'opaque',
+          'season': null,
+          'title': attempts == 2 ? null : '夜空',
+        });
+        if (attempts++ == 0) throw http.ClientException('offline');
+        for (final entry in entries) {
+          entry['displayTitle'] = body['title'];
+        }
+        return http.Response('{}', 200);
+      },
+    );
+    await editTitle(tester, name);
+    expect(find.text('Media / Winter'), findsOneWidget);
+    expect(find.text('Parsed as Sky'), findsOneWidget);
+    expect(find.text('Season unknown'), findsOneWidget);
+    expect(find.textContaining('without a detected season'), findsOneWidget);
+    expect(find.textContaining('specials and future additions'), findsOneWidget);
+    await tester.enterText(find.byType(TextField), '  ');
+    await tester.tap(find.text('Save'));
+    await tester.pumpAndSettle();
+    expect(attempts, 0);
+    await tester.enterText(find.byType(TextField), '  夜空  ');
+    await tester.tap(find.text('Save'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('Check your connection'), findsOneWidget);
+    expect(find.byType(AlertDialog), findsOneWidget);
+    await tester.tap(find.text('Save'));
+    await tester.pumpAndSettle();
+    expect(find.text('夜空'), findsNWidgets(2));
+    expect(find.text(name), findsOneWidget);
+    await editTitle(tester, name);
+    expect(find.text('Saved title: 夜空'), findsOneWidget);
+    await tester.tap(find.text('Clear'));
+    await tester.pumpAndSettle();
+    expect(find.text('Sky'), findsNWidgets(2));
+    expect(attempts, 3);
+    await leave(tester, sync);
+  });
+
+  testWidgets('right-click replaces a saved season zero title and keeps episode details', (tester) async {
+    const name = 'Sky S00E03.mkv';
+    final entry = {
+      ...file(name, {'title': 'Sky', 'season': 0, 'episode': 3}),
+      'displayTitle': 'Night Sky',
+    };
+    final sync = await openFolder(
+      tester,
+      'anime',
+      [entry],
+      edit: (request) {
+        final body = jsonDecode(request.body) as Map<String, dynamic>;
+        expect(body['season'], 0);
+        entry['displayTitle'] = body['title'];
+        return http.Response('{}', 200);
+      },
+    );
+    await editTitle(tester, name, desktop: true);
+    expect(find.text('Season 0'), findsOneWidget);
+    expect(find.text('Saved title: Night Sky'), findsOneWidget);
+    await tester.enterText(find.byType(TextField), 'Sky at Dusk');
+    await tester.tap(find.text('Save'));
+    await tester.pumpAndSettle();
+    expect(rows(tester).single, ['Sky at Dusk', 'Special 3', name, '100 B']);
     await leave(tester, sync);
   });
 }

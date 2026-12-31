@@ -36,6 +36,8 @@ sealed class Entry {
       itemId: json['itemId'] as String?,
       duration: json['durationMs'] == null ? null : Duration(milliseconds: (json['durationMs'] as num).round()),
       smallerCopyBytes: (json['smallerCopyBytes'] as num?)?.toInt(),
+      displayTitle: json['displayTitle'] as String?,
+      canEditTitle: json.containsKey('displayTitle'),
       series: json['series'] == null ? null : SeriesInfo.fromJson(json['series'] as Map<String, dynamic>),
     ),
     final type => throw FormatException('Unknown entry type: $type'),
@@ -57,6 +59,8 @@ class FileEntry extends Entry {
     this.itemId,
     this.smallerCopyBytes,
     this.series,
+    this.displayTitle,
+    this.canEditTitle = false,
   });
 
   final String fileId;
@@ -75,6 +79,11 @@ class FileEntry extends Entry {
   /// What the server read from the file and folder names. Null if it found no
   /// series, or if it is an older server.
   final SeriesInfo? series;
+
+  /// Folder display only. Older servers omit the field, newer ones send
+  /// null when there is no correction yet.
+  final String? displayTitle;
+  final bool canEditTitle;
 }
 
 /// The server identifies a series independently of its display title.

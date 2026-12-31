@@ -257,6 +257,30 @@ class Api implements SyncApi {
     return response.statusCode == 401 ? send(accessTokenAfterRejection(await token)) : response;
   }
 
+  /// Null restores the parsed title. Never queue a title change offline.
+  Future<void> setAnimeTitle(FileEntry file, String? title) async {
+    final abort = Completer<void>();
+    final timer = Timer(const Duration(seconds: 20), abort.complete);
+    try {
+      _decode(
+        await _abortable(
+          'PUT',
+          ['anime-title'],
+          headers: _jsonHeaders,
+          body: jsonEncode({
+            'itemId': file.itemId!,
+            'seriesKey': file.series!.key!,
+            'season': file.series!.season,
+            'title': title,
+          }),
+          abort: abort.future,
+        ),
+      );
+    } finally {
+      timer.cancel();
+    }
+  }
+
   /// `POST /api/diagnostics/benchmark`: stores the engine benchmark results
   /// file ([content], JSON Lines) on the server. Returns the server's file name.
   Future<String> uploadBenchmark({required String content, required String device, required String appVersion}) async {
