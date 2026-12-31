@@ -236,7 +236,7 @@ test("lost reply followed by restart rereads without repeating the write", async
       return response;
     },
   });
-  assert.deepEqual(result, { kind: "retry", retryMs: 1000, lastCount: 0 });
+  assert.deepEqual(result, { kind: "retry", retryMs: 1000, lastCount: 2 });
   assert.deepEqual(await run({ lastCount: result.lastCount }), {
     kind: "unchanged",
     lastCount: 2,
@@ -281,6 +281,7 @@ test("preview discloses historical watches after a gap even with nothing to send
     kind: "preview",
     malId: 42,
     lastCount: 0,
+    remote: 0,
     priorWatches: [2, 3],
     change: null,
   });
@@ -297,4 +298,106 @@ test("expired verification credentials retain the sent count", async () => {
     reason: "authorization",
     lastCount: 2,
   });
+});
+
+test("a manual reduction after a lost reply survives the next run", async () => {
+  const { run, request, entry, calls } = fake();
+  const result = await run({
+    request: async (req) => {
+      const response = await request(req);
+      if (req.method === "PATCH") throw Error("lost reply");
+      return response;
+    },
+  });
+  assert.equal(result.kind, "retry");
+  entry.num_episodes_watched = 1;
+  assert.deepEqual(await run({ lastCount: result.lastCount }), {
+    kind: "blocked",
+    reason: "decreased",
+    lastCount: 2,
+  });
+  assert.equal(calls.length, 3);
+});
+
+test("an uncertain write that never landed needs a new preview and approval", async () => {
+  for (const status of [408, 503, 429, 403]) {
+    const { run, request, calls } = fake();
+    const result = await run({
+      request: async (req) =>
+        req.method === "PATCH" ? { status } : request(req),
+    });
+    assert.ok(result.kind === "retry" || result.kind === "blocked");
+    if (status === 429 || status === 403) {
+      assert.equal(result.lastCount, 0);
+      continue;
+    }
+    assert.deepEqual(await run({ lastCount: result.lastCount }), {
+      kind: "blocked",
+      reason: "decreased",
+      lastCount: 2,
+    });
+    const preview = await run({ approved: false, lastCount: result.lastCount });
+    assert.equal(preview.kind, "preview");
+    assert.equal(preview.lastCount, 2);
+    assert.ok(preview.change);
+    assert.equal(preview.change.remote, 0);
+    assert.equal(calls.length, 3);
+    assert.equal(
+      (await run({ approved: true, lastCount: preview.remote })).kind,
+      "sent",
+    );
+  }
+});
+
+test("overlapping season destinations cannot fill a gap or finish a series", async () => {
+  const { run, data, calls } = fake();
+  const seasonOne = { ...mapping, season: 1, first: 1, last: 2, offset: 0 };
+  const seasonTwo = { ...mapping, first: 1, last: 1, offset: 1 };
+  const items = [item("[A] Orbit/S01/01.mkv"), item("[A] Orbit/S02/01.mkv")];
+  data.num_episodes = 2;
+  assert.deepEqual(await run({ items, mappings: [seasonOne, seasonTwo] }), {
+    kind: "blocked",
+    reason: "overlap",
+    lastCount: undefined,
+  });
+  assert.equal(calls.length, 0);
+  data.num_episodes = 3;
+  assert.equal(
+    (await run({ items, mappings: [seasonOne, { ...seasonTwo, offset: 2 }] }))
+      .kind,
+    "sent",
+  );
+  assert.equal(calls[1]?.body, "num_watched_episodes=1");
+});
+
+test("preserve planned status with existing progress", async () => {
+  const { entry, run, calls } = fake();
+  entry.status = "plan_to_watch";
+  entry.num_episodes_watched = 1;
+  assert.deepEqual(await run(), {
+    kind: "blocked",
+    reason: "plan_to_watch",
+    lastCount: 1,
+  });
+  assert.equal(calls.length, 1);
+  const single = fake();
+  single.entry.status = "plan_to_watch";
+  single.data.num_episodes = 1;
+  await single.run({ items: [first] });
+  assert.equal(
+    single.calls[1]?.body,
+    "num_watched_episodes=1&status=completed",
+  );
+});
+
+test("loader failures expose no details or replacement count", async () => {
+  assert.deepEqual(
+    await animeProgress({
+      enabled: true,
+      load: () => {
+        throw Error("invented private marker");
+      },
+    }),
+    { kind: "blocked", reason: "load-failed" },
+  );
 });

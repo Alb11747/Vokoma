@@ -17,7 +17,10 @@ export interface ProgressInput {
   mappings: readonly EpisodeMapping[];
   items: readonly { series?: Series; watched: boolean }[];
   // Caller scopes both values to this account and entry, and clears approval
-  // on remapping. Serialize runs and retain lastCount even on failure.
+  // on remapping or removal. Serialize runs and save each result before
+  // the next run. Preserve the saved count when a result omits lastCount.
+  // After a decrease, preview with approved=false. Only on explicit renewed
+  // approval replace lastCount with that preview's remote count.
   approved: boolean;
   lastCount?: number;
   failures?: number;
@@ -36,8 +39,7 @@ function positive(n: number) {
 
 function localProgress({ mappings, malId, items }: ProgressInput) {
   if (!positive(malId)) return "invalid-mapping";
-  const ranges = mappings.filter((m) => m.malId === malId);
-  if (!ranges.length) return "missing-mapping";
+  if (!mappings.some((m) => m.malId === malId)) return "missing-mapping";
   const watched = new Set<number>();
   for (const [index, m] of mappings.entries()) {
     if (
@@ -59,8 +61,9 @@ function localProgress({ mappings, malId, items }: ProgressInput) {
         (other, i) =>
           i !== index &&
           other.seriesKey === m.seriesKey &&
-          other.season === m.season &&
-          ((other.first <= m.last && m.first <= other.last) ||
+          ((other.season === m.season &&
+            other.first <= m.last &&
+            m.first <= other.last) ||
             (other.malId === malId &&
               other.first + other.offset <= m.last + m.offset &&
               m.first + m.offset <= other.last + other.offset)),
@@ -131,7 +134,12 @@ export async function animeProgress(options: {
   load: () => ProgressInput;
 }) {
   if (options.enabled !== true) return { kind: "disabled" } as const;
-  const input = options.load();
+  let input: ProgressInput;
+  try {
+    input = options.load();
+  } catch {
+    return { kind: "blocked", reason: "load-failed" } as const;
+  }
   const { malId, approved, token, request, failures = 0 } = input;
   let { lastCount } = input;
   const stop = (reason: string) =>
@@ -182,8 +190,11 @@ export async function animeProgress(options: {
   if (!entry) return stop(lastCount === undefined ? "not-listed" : "removed");
   const remote = entry.num_episodes_watched;
   const total = data.num_episodes;
-  if (lastCount !== undefined && remote < lastCount) return stop("decreased");
-  lastCount = remote;
+  if (lastCount !== undefined && remote < lastCount) {
+    if (approved !== false) return stop("decreased");
+  } else lastCount = remote;
+  if (entry.status === "plan_to_watch" && remote > 0)
+    return stop("plan_to_watch");
   if (entry.is_rewatching) return stop("rewatching");
   if (entry.status !== "watching" && entry.status !== "plan_to_watch")
     return stop(entry.status);
@@ -192,7 +203,8 @@ export async function animeProgress(options: {
     ({
       kind: "preview",
       malId,
-      lastCount: remote,
+      lastCount,
+      remote,
       priorWatches: [...watched].sort((a, b) => a - b),
     }) as const;
   if (count <= remote)
@@ -223,6 +235,9 @@ export async function animeProgress(options: {
     },
     body: change.body,
   });
+  // A timeout or server failure may follow a committed update. Remember
+  // the attempt so a later manual reduction cannot look like new progress.
+  if (write.status === 408 || write.status >= 500) lastCount = count;
   if (write.status < 200 || write.status >= 300)
     return failure(write.status, write.retryAfter);
   lastCount = count;
