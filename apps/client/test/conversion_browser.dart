@@ -81,7 +81,7 @@ class Player {
     MediaDetails Function(MediaDetails)? change,
   }) async {
     this.name = name;
-    final json = await api.conversion(files[name]!, abort: Completer<void>().future);
+    final json = await api.details(files[name]!, conversion: true, abort: Completer<void>().future);
     var d = MediaDetails.fromJson(json!);
     final preference = TrackPreference()..audioLanguage = language;
     d = d.withAudio(chooseTracks(d.tracks, preference: preference).audio?.id);

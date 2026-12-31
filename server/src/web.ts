@@ -9,6 +9,7 @@ const types = new Map([
   [".json", "application/json"],
   [".otf", "font/otf"],
   [".ttf", "font/ttf"],
+  [".woff2", "font/woff2"],
   [".bin", "application/octet-stream"],
   [".frag", "application/octet-stream"],
 ]);
@@ -26,7 +27,9 @@ export async function indexWeb(root: string) {
       if (entry.isDirectory()) await visit(file, url + "/");
       if (!entry.isFile()) continue;
       const type =
-        name === "NOTICES" ? "text/plain" : types.get(path.extname(name));
+        name === "NOTICES"
+          ? "text/plain; charset=utf-8"
+          : types.get(path.extname(name));
       if (type) files.set(url, { file, type, size: (await lstat(file)).size });
     }
   }

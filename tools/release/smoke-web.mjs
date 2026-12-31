@@ -65,6 +65,10 @@ try {
     ['/', 'text/html'], ['/login.html', 'text/html'], ['/main.dart.js', 'text/javascript'],
     ['/login.js', 'text/javascript'], ['/passkeys.js', 'text/javascript'],
     ['/sqlite3.wasm', 'application/wasm'], ['/canvaskit/canvaskit.wasm', 'application/wasm'],
+    // The page loads these only for styled subtitles, so nothing else would miss them.
+    ...['subtitles.js', 'worker.js', 'jassub-worker.js', 'jassub-worker-modern.js'].map(name => ['/subtitles/' + name, 'text/javascript']),
+    ...['jassub-worker.wasm', 'jassub-worker-modern.wasm'].map(name => ['/subtitles/' + name, 'application/wasm']),
+    ['/subtitles/default.woff2', 'font/woff2'], ['/subtitles/NOTICES', 'text/plain'],
   ]) {
     const response = await inspect(path, 'HEAD');
     assert.equal(response.status, 200, path);
@@ -161,6 +165,41 @@ try {
   assert.match(media.headers()['content-range'], /^bytes 0-/);
   const video = page.locator('video');
   await page.waitForFunction(() => document.querySelector('video')?.readyState >= 2);
+  // Draw a line with the packaged renderer over the actual video.
+  await page.evaluate(async () => {
+    const { create } = await import('/subtitles/subtitles.js');
+    const track = `[Script Info]
+ScriptType: v4.00+
+PlayResX: 320
+PlayResY: 180
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, Alignment
+Style: Default,Missing,80,&H00FFFFFF,5
+[Events]
+Format: Layer, Start, End, Style, Text
+Dialogue: 0,0:00:00.00,0:01:00.00,Default,Text
+`;
+    const video = document.querySelector('video');
+    let lines;
+    await new Promise((shown, failed) => {
+      void create(track, [], 0, 0, shown, failed).then(created => {
+        lines = created;
+        lines.attach(video.parentElement, video, 0);
+      }, failed);
+    });
+    const copy = document.createElement('canvas');
+    copy.width = 32;
+    copy.height = 18;
+    const context = copy.getContext('2d');
+    // The browser can need a few more pictures to show what the worker drew.
+    const end = performance.now() + 5000;
+    do {
+      if (performance.now() > end) throw new Error('Nothing was drawn');
+      await new Promise(requestAnimationFrame);
+      context.drawImage(video.parentElement.querySelector('canvas'), 0, 0, 32, 18);
+    } while (!context.getImageData(8, 5, 16, 8).data.some(value => value > 100));
+    lines.close();
+  });
   // Leave an actual playback edit unsent before replacing the session.
   await page.route('**/api/sync', route => route.fulfill({ status: 503 }));
   await page.keyboard.press('Space');

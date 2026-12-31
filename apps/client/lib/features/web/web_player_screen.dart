@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -13,6 +14,7 @@ import '../../sync/watch_state.dart';
 import '../player/hotkeys.dart';
 import '../player/player_controller.dart';
 import '../player/tracks.dart';
+import 'web_subtitle_choice.dart';
 import 'web_watch.dart';
 
 /// Why there is no picture.
@@ -22,8 +24,8 @@ enum _Failure { checking, unsupported, tooLarge, unavailable, connection, timeou
 /// It opens paused, because a browser refuses to start sound without a click
 /// or a key press.
 ///
-/// The web engine cannot switch tracks, knows no chapters and cannot change the
-/// loudness, so there are no controls for them.
+/// The web engine cannot switch the audio, knows no chapters and cannot change
+/// the loudness, so there are no controls for them.
 class WebPlayerScreen extends StatefulWidget {
   const WebPlayerScreen({
     super.key,
@@ -63,6 +65,21 @@ class _WebPlayerScreenState extends State<WebPlayerScreen> {
   late final Widget _view = _engine.buildView(fit: BoxFit.contain);
   late final Uri _uri = widget.api.contentUri(widget.file.fileId);
   final _subscriptions = <StreamSubscription<Object?>>[];
+  late final WebSubtitleChoice _subtitles = WebSubtitleChoice(
+    engine: _engine,
+    load: (abort) async {
+      final json = await widget.api.details(widget.file.fileId, subtitles: true, abort: abort);
+      return json == null ? null : MediaDetails.fromJson(json);
+    },
+    source: (details, onOmittedFonts) =>
+        ServerSubtitles(widget.api, widget.file.fileId, details, onOmittedFonts: onOmittedFonts),
+    preference: () => widget.watch.tracks(widget.file, widget.place),
+    save: (edit) => widget.watch.editTracks(widget.file, widget.place, edit),
+    report: _tell,
+  );
+
+  /// The message about the subtitles that is on screen.
+  ScaffoldFeatureController<SnackBar, SnackBarClosedReason>? _told;
 
   /// Counts the times the file was opened, to drop answers for earlier ones.
   int _attempt = 0;
@@ -106,6 +123,7 @@ class _WebPlayerScreenState extends State<WebPlayerScreen> {
       for (final changes in [_engine.durationStream, _engine.mutedStream, _engine.speedStream])
         changes.listen((_) => _update()),
     ]);
+    _subtitles.addListener(_update);
     unawaited(_open());
   }
 
@@ -118,6 +136,8 @@ class _WebPlayerScreenState extends State<WebPlayerScreen> {
       unawaited(s.cancel());
     }
     _closeWatch?.call();
+    _subtitles.dispose();
+    _told?.close();
     _controller.dispose();
     unawaited(_engine.dispose());
     unawaited(widget.page.leaveFullscreen().catchError(_logFullscreen));
@@ -132,14 +152,21 @@ class _WebPlayerScreenState extends State<WebPlayerScreen> {
   bool get _mayConvert =>
       widget.api.offersConversion && RegExp(r'\.(mkv|mp4|m4v)$', caseSensitive: false).hasMatch(widget.file.name);
 
+  /// Files whose subtitles the server can extract, if it can.
+  bool get _maySubtitle => widget.api.offersSubtitles && widget.file.name.toLowerCase().endsWith('.mkv');
+
   Future<void> _open() async {
     final attempt = ++_attempt;
     // Pictures must come within one time limit, however many steps it takes.
     final waited = Stopwatch()..start();
     _check?.complete();
     final check = _check = _mayConvert ? Completer<void>() : null;
-    final answer = check == null ? null : widget.api.conversion(widget.file.fileId, abort: check.future)
-      ?..ignore();
+    final answer =
+        check == null
+              ? null
+              : widget.api.details(widget.file.fileId, conversion: true, subtitles: _maySubtitle, abort: check.future)
+          ?..ignore();
+    MediaDetails? details;
     _playWhenReady = false;
     var start = _resumeAt ?? Duration.zero;
     if (_resumeAt == null) {
@@ -159,8 +186,8 @@ class _WebPlayerScreenState extends State<WebPlayerScreen> {
       } else {
         final json = await answer.timeout(BrowserEngine.openTimeout - waited.elapsed);
         if (attempt != _attempt) return;
-        var details = json == null ? null : MediaDetails.fromJson(json);
-        if (details != null) {
+        if (json != null) {
+          details = MediaDetails.fromJson(json);
           final preference = widget.watch.tracks(widget.file, widget.place);
           details = details.withAudio(chooseTracks(details.tracks, preference: preference).audio?.id);
         }
@@ -191,6 +218,8 @@ class _WebPlayerScreenState extends State<WebPlayerScreen> {
     if (_engine.state == EngineState.idle) return _failed(attempt);
     _closeWatch = widget.watch.opened(_controller, widget.file, widget.place);
     setState(() => _opened = true);
+    // Without details the server could not help above, and cannot now.
+    if (_maySubtitle && (answer == null || details != null)) unawaited(_subtitles.opened(details));
   }
 
   Future<void> _failed(int attempt) async {
@@ -198,6 +227,7 @@ class _WebPlayerScreenState extends State<WebPlayerScreen> {
     ScaffoldMessenger.of(context).clearSnackBars();
     _closeWatch?.call();
     _closeWatch = null;
+    _subtitles.stopped();
     final reason = _engine.failure;
     setState(() {
       _opened = false;
@@ -236,6 +266,26 @@ class _WebPlayerScreenState extends State<WebPlayerScreen> {
     ScaffoldMessenger.of(context)
       ..clearSnackBars()
       ..showSnackBar(SnackBar(content: Text(message)));
+  }
+
+  /// Like [_report], but the video goes on. So it leaves the controls free, and
+  /// goes away with the player.
+  void _tell(String message) {
+    if (!mounted || _failure != null) return;
+    final side = math.max(16.0, (MediaQuery.sizeOf(context).width - 480) / 2);
+    final messenger = ScaffoldMessenger.of(context)..clearSnackBars();
+    final told = _told = messenger.showSnackBar(
+      SnackBar(
+        content: Text(message),
+        behavior: SnackBarBehavior.floating,
+        margin: EdgeInsets.fromLTRB(side, 0, side, 112),
+      ),
+    );
+    unawaited(
+      told.closed.then((_) {
+        if (_told == told) _told = null;
+      }),
+    );
   }
 
   static void _logFullscreen(Object error) => debugPrint('Could not change fullscreen: ${error.runtimeType}');
@@ -428,6 +478,7 @@ class _WebPlayerScreenState extends State<WebPlayerScreen> {
           _button(Icons.chevron_left, 'Previous frame', () => unawaited(_perform(const StepFrame(forward: false)))),
           _button(Icons.chevron_right, 'Next frame', () => unawaited(_perform(const StepFrame(forward: true)))),
         ],
+        if (_subtitles.tracks.isNotEmpty || _subtitles.failed) _subtitleMenu(),
         PopupMenuButton<double>(
           tooltip: 'Speed',
           enabled: _opened,
@@ -441,6 +492,71 @@ class _WebPlayerScreenState extends State<WebPlayerScreen> {
         ),
         if (widget.page.canFullscreen) _button(Icons.fullscreen, 'Fullscreen', _toggleFullscreen),
       ],
+    );
+  }
+
+  Widget _subtitleMenu() => PopupMenuButton<VoidCallback>(
+    tooltip: 'Subtitles',
+    enabled: _opened,
+    onSelected: (choose) => choose(),
+    constraints: const BoxConstraints(minWidth: 200, maxWidth: 360),
+    itemBuilder: (_) => [
+      if (_subtitles.tracks.isNotEmpty) _subtitleItem('Off', null),
+      for (final track in _subtitles.tracks) _subtitleItem(trackLabel(track), track),
+      // Follows what happens while the menu is open.
+      PopupMenuItem(
+        enabled: false,
+        height: 0,
+        padding: EdgeInsets.zero,
+        child: ListenableBuilder(
+          listenable: _subtitles,
+          builder: (context, _) => _subtitles.loading
+              ? const ListTile(
+                  contentPadding: _menuPadding,
+                  leading: SizedBox.square(dimension: 20, child: CircularProgressIndicator(strokeWidth: 2)),
+                  title: Text('Loading subtitles…'),
+                )
+              : _subtitles.failed
+              ? ListTile(
+                  contentPadding: _menuPadding,
+                  // Not the colors of the disabled item around it.
+                  iconColor: Theme.of(context).colorScheme.onSurface,
+                  textColor: Theme.of(context).colorScheme.onSurface,
+                  leading: const Icon(Icons.refresh),
+                  title: const Text('Try again'),
+                  subtitle: const Text('Subtitles could not be loaded'),
+                  onTap: () {
+                    Navigator.pop(context);
+                    unawaited(_subtitles.retry());
+                  },
+                )
+              : const SizedBox.shrink(),
+        ),
+      ),
+    ],
+    icon: Badge(
+      isLabelVisible: _subtitles.loading || _subtitles.failed,
+      backgroundColor: _subtitles.failed ? Theme.of(context).colorScheme.error : null,
+      child: Icon(_subtitles.shown ? Icons.closed_caption : Icons.closed_caption_outlined),
+    ),
+    iconColor: Colors.white,
+  );
+
+  static const _menuPadding = EdgeInsets.symmetric(horizontal: 12);
+
+  PopupMenuItem<VoidCallback> _subtitleItem(String label, MediaTrack? track) {
+    final canDraw = track == null || _subtitles.canDraw(track);
+    return PopupMenuItem(
+      value: () => unawaited(_subtitles.pick(track)),
+      enabled: canDraw,
+      padding: EdgeInsets.zero,
+      child: ListTile(
+        contentPadding: _menuPadding,
+        enabled: canDraw,
+        leading: Icon(_subtitles.isWanted(track) ? Icons.check : null),
+        title: Text(label, maxLines: 2, overflow: TextOverflow.ellipsis),
+        subtitle: canDraw ? null : const Text('Only in the app'),
+      ),
     );
   }
 
