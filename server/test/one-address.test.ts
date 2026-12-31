@@ -52,6 +52,7 @@ const access: Record<string, [website: Access, apps: Access]> = {
   "HEAD /api/files/:fileId/content": ["signedIn", "signedIn"],
   "GET /api/files/:fileId/remux": ["signedIn", "signedIn"],
   "GET /api/files/:fileId/subtitles": ["signedIn", "signedIn"],
+  "PUT /api/anime-title": ["never", "signedIn"],
   "POST /api/sync": ["signedIn", "signedIn"],
   "GET /api/items/:itemId/download-candidates": ["never", "signedIn"],
   "HEAD /api/items/:itemId/download-candidates": ["never", "signedIn"],

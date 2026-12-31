@@ -206,6 +206,30 @@ const seriesSchema = z.object({
     .optional(),
 });
 export type Series = z.infer<typeof seriesSchema>;
+const seriesKey = z
+  .string()
+  .regex(/^[A-Za-z0-9_-]{43}$/)
+  .describe(
+    "Opaque series.key from a listing or sync item. The indexed itemId must belong to that series.",
+  );
+export const animeTitleSchema = z.strictObject({
+  itemId: z.string().min(1).max(64),
+  seriesKey,
+  season: z
+    .int()
+    .nonnegative()
+    .nullable()
+    .describe("Null for an unknown season, distinct from zero."),
+  title: z
+    .string()
+    .max(200)
+    .regex(/^[^\p{Cc}\p{Cs}\p{Zl}\p{Zp}]+$/u)
+    .trim()
+    .min(1)
+    .nullable()
+    .describe("Single line, trimmed on save. Null clears the display title."),
+});
+export type AnimeTitle = z.infer<typeof animeTitleSchema>;
 export const listingSchema = z.object({
   path: z.string(),
   entries: z.array(
@@ -219,6 +243,13 @@ export const listingSchema = z.object({
         sizeBytes: z.number(),
         durationMs: z.number().optional(),
         series: seriesSchema.optional(),
+        displayTitle: z
+          .string()
+          .nullable()
+          .optional()
+          .describe(
+            "Manual anime title for this parsed group and season. Null if unset, absent if editing is unsupported.",
+          ),
         smallerCopyBytes: z
           .number()
           .optional()
@@ -255,12 +286,6 @@ export const trackChoiceSchema = z.object({
     )
     .describe("The subtitle choice for each audio language."),
 });
-const seriesKey = z
-  .string()
-  .regex(/^[A-Za-z0-9_-]{43}$/)
-  .describe(
-    "Opaque series.key from a listing or sync item. The indexed itemId must belong to that series.",
-  );
 const itemChange = { itemId: z.string().max(64), at: time };
 // SQLite text must round-trip exactly for the final conflict tie-break.
 const bookmarkText = z

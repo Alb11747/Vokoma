@@ -110,7 +110,9 @@ changed rows in one transaction. Stable opaque file IDs persist in SQLite. Renam
 create new IDs. Entries whose name starts with a dot or is not valid UTF-8 are not
 listed; an entry that cannot be opened is skipped with a warning in the log.
 
-Anime, TV and movie listing files may include a best-effort `series` hint from their relative path. Its key groups titles within a root and release path across recognized season and special folders. Bracketed release tags anywhere in the filename distinguish editions in a shared folder. A tag repeated from the release folder keeps the same key. Use `fileId` and `itemId` for playback and saved state.
+Anime, TV and movie listing files may include a best-effort `series` hint from their relative path. Its key groups titles within a root and release path across recognized season and special folders. Recognized release tags can distinguish editions in a shared folder. Technical tags and bracketed season numbers can still collapse into the same group. A tag repeated from the release folder keeps the same key. Use `fileId` and `itemId` for playback and saved state.
+
+Parsed anime files include `displayTitle` in folder listings. Null means unset and absence means unsupported. Native apps can send an authenticated `PUT /api/anime-title` with `itemId`, `seriesKey`, explicit `season` (null for unknown) and `title` (one line up to 200 UTF-16 units or null to clear). The server checks a nonmissing indexed file and its current root, then updates the parsed group and exact season. Specials and future files share the choice across folders. A move or parser change that changes the key requires a new choice. Sync, track preferences and downloads still use the parsed series.
 
 Symlinks are followed when the file they resolve to is inside the root; anything that
 resolves outside is refused (and omitted from listings). Containment is checked on

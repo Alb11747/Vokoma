@@ -10,7 +10,12 @@ import { concurrencyLimit } from "../concurrency.js";
 import { HttpError } from "../errors.js";
 import { isMedia, type Items } from "./items.js";
 import { parseSeries } from "./series.js";
-import { metadataSchema, type Metadata, type Series } from "../schemas.js";
+import {
+  metadataSchema,
+  type Metadata,
+  type AnimeTitle,
+  type Series,
+} from "../schemas.js";
 import { smallerCopyBytes } from "../media/copies.js";
 import { inventory, type Inventory, type Recording } from "./overflow.js";
 
@@ -52,8 +57,10 @@ type Entry =
       durationMs?: number;
       smallerCopyBytes?: number;
       series?: Series;
+      displayTitle?: string | null;
     };
 export class Files {
+  private findTitle;
   private find;
   private findPath;
   private save;
@@ -68,6 +75,9 @@ export class Files {
     private items: Items,
     private log: FastifyBaseLogger,
   ) {
+    this.findTitle = db.prepare(
+      "SELECT title FROM anime_title WHERE series_key=? AND season=?",
+    );
     this.find = db.prepare("SELECT * FROM media_file WHERE id=?");
     this.findPath = db.prepare(
       "SELECT * FROM media_file WHERE root_id=? AND path=?",
@@ -80,6 +90,41 @@ export class Files {
     );
     this.setMissing = db.prepare("UPDATE media_file SET missing=? WHERE id=?");
   }
+
+  setAnimeTitle({ itemId, seriesKey, season, title }: AnimeTitle) {
+    transaction(this.db, () => {
+      // Indexed variants of one item share the folder and filename stem.
+      const file = this.db
+        .prepare(
+          "SELECT root_id,path FROM media_file WHERE item_id=? AND missing=0 LIMIT 1",
+        )
+        .get(itemId) as Pick<FileRow, "root_id" | "path"> | undefined;
+      const root = this.config.roots.find((r) => r.id === file?.root_id);
+      const series =
+        file &&
+        root?.kind === "anime" &&
+        parseSeries(root.id, root.kind, file.path);
+      if (!series)
+        throw new HttpError(404, "not_found", "No eligible anime item");
+      if (series.key !== seriesKey || (series.season ?? null) !== season)
+        throw new HttpError(
+          409,
+          "scope_changed",
+          "Reload the folder before editing",
+        );
+      if (title === null)
+        this.db
+          .prepare("DELETE FROM anime_title WHERE series_key=? AND season=?")
+          .run(seriesKey, season ?? -1);
+      else
+        this.db
+          .prepare(
+            "INSERT INTO anime_title(series_key,season,title) VALUES(?,?,?) ON CONFLICT(series_key,season) DO UPDATE SET title=excluded.title",
+          )
+          .run(seriesKey, season ?? -1, title);
+    });
+  }
+
   /**
    * Opens a path inside a root. Symlinks are followed; containment is enforced on
    * the real path of the opened descriptor, so links that stay inside the root work
@@ -287,6 +332,12 @@ export class Files {
         const series = parseSeries(rootId, kind, file.path);
         entries.push({
           ...(series && { series }),
+          ...(series &&
+            kind === "anime" && {
+              displayTitle:
+                (this.findTitle.get(series.key, series.season ?? -1)?.title as
+                  string | undefined) ?? null,
+            }),
           name: file.name,
           type: "file",
           fileId: id,
