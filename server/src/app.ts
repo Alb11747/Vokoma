@@ -55,6 +55,7 @@ import {
   copySchema,
   previewsSchema,
   streamChapterSchema,
+  animeTitleSchema,
   listingSchema,
   benchmarkUploadSchema,
   syncRequestSchema,
@@ -585,6 +586,22 @@ export async function buildApp(
       },
     },
     async (req) => files.list(req.params.rootId, req.query.path),
+  );
+  app.put(
+    "/api/anime-title",
+    {
+      preHandler: secured,
+      schema: {
+        description:
+          "Apps only. Replace or clear the display title across folders for every current and future member of the parsed group and season, including specials. Returns 409 if the group or season changed.",
+        body: animeTitleSchema,
+        response: { 200: z.object({}), 409: errorSchema, ...errors },
+      },
+    },
+    async (req) => {
+      files.setAnimeTitle(req.body);
+      return {};
+    },
   );
   app.get(
     "/api/items/:itemId/download-candidates",

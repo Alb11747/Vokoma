@@ -38,6 +38,7 @@ type Answer = z.infer<typeof syncResponseSchema>;
 type Item = z.infer<typeof syncItemSchema>;
 type Entry = {
   series?: Item["series"];
+  displayTitle?: string | null;
   name: string;
   fileId: string;
   itemId: string;
@@ -184,6 +185,7 @@ test("series hints leave folder and stream entries, file IDs and order intact", 
       fileId: file.fileId,
       itemId: file.itemId,
       sizeBytes: 1,
+      displayTitle: null,
       series: { key, title: "Show", episode: i === 0 ? 2 : 10 },
     });
   }
@@ -2000,4 +2002,169 @@ test("candidate copy estimates require known local eligible video", async (t) =>
     inventoryFile: path.join(scratch, "absent.json"),
   };
   assert.equal(estimate(), undefined);
+});
+
+function editTitle(
+  device: Device,
+  file: Entry,
+  title: string | null,
+  overrides: object = {},
+) {
+  return app.inject({
+    method: "PUT",
+    url: "/api/anime-title",
+    headers: device.headers(),
+    payload: {
+      itemId: file.itemId,
+      seriesKey: file.series?.key ?? "x".repeat(43),
+      season: file.series?.season ?? null,
+      title,
+      ...overrides,
+    },
+  });
+}
+
+test("display titles follow parsed groups, including unknown-season collisions and specials", async () => {
+  const other = path.join(scratch, "other");
+  await mkdir(other);
+  await restart({
+    roots: [
+      ...config.roots,
+      { id: "other", name: "Other", kind: "anime", path: other },
+    ],
+  });
+  const phone = await login();
+  const desktop = await login();
+  const names = [
+    "Sky [S01] - 01.mkv",
+    "Sky [S02] - 01.mkv",
+    "Sky S00E01.mkv",
+    "Sky S02E01.mkv",
+    "[East] Sky - 01.mkv",
+  ];
+  for (const name of names) await writeFile(path.join(anime, name), "x");
+  await writeFile(path.join(other, names[0]!), "x");
+  const list = () => desktop.list("anime", "");
+  const find = async (name: string) =>
+    (await list()).find((e) => e.name === name)!;
+  const first = await find(names[0]!);
+  assert.equal(first.series!.season, undefined);
+  const candidates = async () => {
+    const res = await app.inject({
+      url: `/api/items/${first.itemId}/download-candidates`,
+      headers: phone.headers(),
+    });
+    assert.equal(res.statusCode, 200);
+    return res.json();
+  };
+  const before = stable(
+    await phone.sync([
+      phone.position(first.itemId, 200),
+      {
+        type: "seriesTrackPref",
+        itemId: first.itemId,
+        seriesKey: first.series!.key,
+        at: phone.now(),
+        choice: { audioLanguage: "ja", subtitles: {} },
+      },
+    ]),
+  );
+  assert.equal(before.seriesTrackPrefs.length, 1);
+  const downloads = await candidates();
+  assert.equal(
+    (await editTitle(phone, first, "  Night Sky  ")).statusCode,
+    200,
+  );
+  assert.deepEqual(stable(await phone.sync()), before);
+  assert.deepEqual(await candidates(), downloads);
+  for (const [i, name] of names.entries()) {
+    const entry = await find(name);
+    assert.equal(entry.displayTitle, i < 2 ? "Night Sky" : null, name);
+    if (i < 4) assert.equal(entry.series!.key, first.series!.key);
+  }
+  assert.equal((await desktop.list("other", ""))[0]!.displayTitle, null);
+  const zero = await find(names[2]!);
+  assert.equal(zero.series!.season, 0);
+  assert.equal((await editTitle(phone, zero, "Zero")).statusCode, 200);
+  assert.equal((await editTitle(phone, first, "星空")).statusCode, 200);
+  await restart();
+  assert.equal((await find(names[2]!)).displayTitle, "Zero");
+  assert.deepEqual(await find(names[0]!), { ...first, displayTitle: "星空" });
+  for (let n = 0; n < 2; n++)
+    assert.equal((await editTitle(phone, first, null)).statusCode, 200);
+  assert.deepEqual(await find(names[0]!), first);
+
+  const folder = "Sky/S01";
+  await mkdir(path.join(anime, folder, "OVAs"), { recursive: true });
+  const episodes = async () =>
+    (await desktop.list("anime", folder)).filter((e) => e.itemId);
+  for (const name of ["01.mkv", "02.mkv"])
+    await writeFile(path.join(anime, folder, name), "x");
+  const anchor = (await episodes())[0]!;
+  assert.equal((await editTitle(phone, anchor, "New Sky")).statusCode, 200);
+  for (const name of ["03.mkv", "OVAs/01.mkv"])
+    await writeFile(path.join(anime, folder, name), "x");
+  await restart();
+  assert.deepEqual(
+    (await episodes()).map((e) => e.displayTitle),
+    Array(3).fill("New Sky"),
+  );
+  const special = (await desktop.list("anime", folder + "/OVAs"))[0]!;
+  assert.equal(special.series!.special, "ova");
+  assert.equal(special.displayTitle, "New Sky");
+});
+
+test("display title writes require authentication, current anime evidence and exact scope", async () => {
+  const phone = await login();
+  await writeFile(path.join(anime, "01.mkv"), "x");
+  await writeFile(path.join(anime, "Sky - 01.mkv"), "x");
+  const entries = await phone.list("anime", "");
+  const first = entries.find((e) => e.name.startsWith("Sky"))!;
+  const unparsed = entries.find((e) => e.name === "01.mkv")!;
+  const payload = {
+    itemId: first.itemId,
+    seriesKey: first.series!.key,
+    season: null,
+    title: "Sky",
+  };
+  assert.equal(
+    (await app.inject({ method: "PUT", url: "/api/anime-title", payload }))
+      .statusCode,
+    401,
+  );
+  assert.equal((await editTitle(phone, first, "Saved")).statusCode, 200);
+  for (const change of [
+    { title: " " },
+    { title: "a\nb" },
+    { title: "a\u2028b" },
+    { title: "\0" },
+    { title: "\ud800" },
+    { title: "x".repeat(201) },
+    { title: 3 },
+    { title: undefined },
+    { season: undefined },
+    { season: -1 },
+    { extra: 1 },
+  ])
+    assert.equal((await editTitle(phone, first, null, change)).statusCode, 400);
+  for (const change of [{ seriesKey: "x".repeat(43) }, { season: 0 }])
+    assert.equal((await editTitle(phone, first, null, change)).statusCode, 409);
+  for (const file of [
+    unparsed,
+    await addStream(phone),
+    { ...first, itemId: "missing" },
+  ])
+    assert.equal((await editTitle(phone, file, "Invalid")).statusCode, 404);
+  const roots = config.roots;
+  await restart({ roots: roots.filter((r) => r.id !== "anime") });
+  assert.equal((await editTitle(phone, first, null)).statusCode, 404);
+  await restart({ roots });
+  assert.equal(
+    (await phone.list("anime", "")).find((e) => e.itemId === first.itemId)!
+      .displayTitle,
+    "Saved",
+  );
+  await unlink(path.join(anime, first.name));
+  await phone.list("anime", "");
+  assert.equal((await editTitle(phone, first, null)).statusCode, 404);
 });
