@@ -380,7 +380,7 @@ While it is on, `GET /api/roots` answers `conversion: true`. A client may then a
 
 Request parts as for a bounded transport stream, with the `revision` from `conversion` and `convert=copy.<audio stream index>.<copy or aac>`. Use `copy` only if the track says so. `aac` works for every track and gives stereo AAC-LC with silence where the file has no sound, up to the end of the picture.
 
-ffmpeg reads the file twice at once, once for the picture and once for the sound, and lets neither get ahead. So it needs no more memory where the sound is missing, for however long. To find the next sound in an MKV file it has to read up to it, so a start inside a very long silence takes as long as the disk needs for that. After 30 s it fails.
+ffmpeg reads the file twice at once, once for the picture and once for the sound, and lets neither get ahead. So it needs no more memory where the sound is missing, for however long. To find the next sound in an MKV file it has to read up to it, so a start inside a very long silence takes as long as the disk needs for that. After 30 s it fails. Playback that runs into a very long silence in an MKV file, rather than starting inside it, can pause or break off on a slow disk, because a later part may take at most 12 seconds.
 
 | 422 code            | Meaning                                                                                                       |
 | ------------------- | ------------------------------------------------------------------------------------------------------------- |
