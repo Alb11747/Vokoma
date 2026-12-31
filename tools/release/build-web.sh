@@ -14,3 +14,7 @@ curl --fail --silent --show-error --location --proto '=https' \
 echo 'fec1762150ee9d59a31c164b3b045fdf03f21e11420cb23c6ab174170e7918ca  build/sqlite3.wasm' | sha256sum --check
 cp build/sqlite3.wasm build/web/
 cp build/sqlite3.wasm test/
+
+# The renderer for styled subtitles, which the page loads only when it needs it.
+npm ci --prefix ../../tools/release/subtitles --ignore-scripts --no-audit --no-fund
+node ../../tools/release/subtitles/build.mjs build/web/subtitles

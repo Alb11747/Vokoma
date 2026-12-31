@@ -291,6 +291,8 @@ The lines are spread over the whole file, so the first request reads all of it, 
 
 If the disk fails while the file is read, the answer is `subtitles_failed` and nothing is kept, so a later request can succeed. Do not repeat it by itself, because each one reads the whole file again. Damage in the file itself is different: ffmpeg skips the damaged places and the answer has all other lines, without a sign that some are missing. Usually that is a line or a few seconds. A file that is cut off gives the lines up to there. If ffmpeg or ffprobe hangs and cannot be ended, no more files are read until a restart.
 
+A proxy in front of the server has to let through `GET /api/files/{fileId}/subtitles` with its query, the query `subtitles=1` on `GET /api/files/{fileId}`, and the website's own files in `/subtitles/`.
+
 The results are in `subtitles/` in the data directory. `subtitles.maxTotalGB` (default 1) limits them, and the longest unused are deleted first. No file is read with less than `previews.minFreeGB` free. Leave the folder out of backups. It can be deleted while the server is stopped.
 
 ## Web image
@@ -302,6 +304,8 @@ bash tools/release/build-web.sh
 docker build --target web -f server/Dockerfile -t vokoma:web .
 bash tools/release/smoke-web.sh vokoma:web
 ```
+
+The image has `/subtitles/` with the renderer for styled subtitles. Its source code must be public as long as the image is ([how](../tools/release/subtitles/README.md)).
 
 The smoke test uses Chrome, Node, npm, OpenSSL, curl and FFmpeg with libvpx. It creates an isolated account and temporary media, proxies HTTPS on loopback and checks the packaged player before CI saves the release image.
 

@@ -26,6 +26,9 @@ class WebWatch {
   /// waits for the first sync.
   TrackPreference tracks(FileEntry file, MediaPlace place) => TrackPreference();
 
+  /// Changes the user's track choices for the series of this file, or its folder.
+  void editTracks(FileEntry file, MediaPlace place, void Function(TrackPreference) edit) {}
+
   /// Tells when [recent] and [folder] can have changed.
   Listenable? get changes => null;
 
@@ -177,6 +180,17 @@ class SyncedWebWatch extends WebWatch {
   @override
   TrackPreference tracks(FileEntry file, MediaPlace place) =>
       _read(() => _store.tracks(place.rootId, place.folder, itemId: _id(file))) ?? TrackPreference();
+
+  @override
+  void editTracks(FileEntry file, MediaPlace place, void Function(TrackPreference) edit) {
+    if (_closed) return;
+    try {
+      _store.editTracks(place, _id(file), edit);
+      unawaited(_sync.sync());
+    } catch (error) {
+      _storageError(error);
+    }
+  }
 
   @override
   VoidCallback? opened(PlayerController controller, FileEntry file, MediaPlace place) {

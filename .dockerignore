@@ -24,6 +24,10 @@
 !apps/client/build/web/canvaskit/chromium/*.wasm
 !apps/client/build/web/canvaskit/webparagraph/*.js
 !apps/client/build/web/canvaskit/webparagraph/*.wasm
+!apps/client/build/web/subtitles/*.js
+!apps/client/build/web/subtitles/*.wasm
+!apps/client/build/web/subtitles/default.woff2
+!apps/client/build/web/subtitles/NOTICES
 !apps/client/build/web/assets/AssetManifest.bin
 !apps/client/build/web/assets/AssetManifest.bin.json
 !apps/client/build/web/assets/AssetManifest.json

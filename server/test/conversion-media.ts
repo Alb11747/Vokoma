@@ -15,21 +15,25 @@ import path from "node:path";
 // for 1, lowest bit first. The rest is light for the first 0.1 s of a second.
 // The sound beeps at that time, over a tone that tells the tracks apart.
 
-const ffmpeg = (...args: string[]) =>
+export const ffmpeg = (...args: string[]) =>
   execFileSync("ffmpeg", ["-nostdin", "-v", "error", "-y", ...args], {
     maxBuffer: 1e8,
   });
-const lavfi = (graph: string) => ["-f", "lavfi", "-i", graph];
+export const lavfi = (graph: string) => ["-f", "lavfi", "-i", graph];
 
-const picture = (seconds: number, format = "yuv420p") =>
+export const picture = (
+  seconds: number,
+  format = "yuv420p",
+  size = "320:180",
+) =>
   "color=black:size=16x9:rate=24000/1001:duration=" +
   seconds +
   ",geq=lum='if(lt(Y,2),if(mod(floor(N/pow(2,X)),2),235,16)," +
   "if(lt(mod(T,1),0.1),200,40+4*mod(X+Y+N,7)))':cb=128:cr=128," +
-  "scale=320:180:flags=neighbor,format=" +
+  `scale=${size}:flags=neighbor,format=` +
   format;
 export const tones = { main: 440, second: 660, commentary: 880 };
-const sound = (tone: number, seconds: number) =>
+export const sound = (tone: number, seconds: number) =>
   `aevalsrc='0.15*sin(2*PI*${tone}*t)+0.5*lt(mod(t,1),0.1)*sin(2*PI*3000*t)'` +
   `:sample_rate=48000:duration=${seconds}`;
 
@@ -39,13 +43,13 @@ const sound = (tone: number, seconds: number) =>
  * in the file itself (H.264 "mmco: unref short failure", about 1 in 16). See
  * `pyramid.mkv`.
  */
-const h264 = [
+export const h264 = [
   ...["-c:v", "libx264", "-preset", "veryfast", "-threads", "2"],
   ...["-g", "240", "-keyint_min", "240", "-bf", "3"],
   ...["-x264-params", "open-gop=1:scenecut=0:b-pyramid=none"],
 ];
 const copy = ["-c:v", "copy"];
-const encoders: Record<string, string[]> = {
+export const encoders: Record<string, string[]> = {
   aac: ["-c:a", "aac"],
   flac: ["-c:a", "flac"],
   opus: ["-c:a", "libopus"],
@@ -55,13 +59,18 @@ const encoders: Record<string, string[]> = {
   eac3: ["-c:a", "eac3"],
   dts: ["-c:a", "dca", "-strict", "-2"],
 };
-const track = (n: number, language: string, title: string, main = false) => [
+export const track = (
+  n: number,
+  language: string,
+  title: string,
+  main = false,
+) => [
   ...[`-metadata:s:a:${n}`, `language=${language}`],
   ...[`-metadata:s:a:${n}`, `title=${title}`],
   ...[`-disposition:a:${n}`, main ? "default" : "0"],
 ];
 
-type Make = (out: string, use: (name: string) => string) => void;
+export type Make = (out: string, use: (name: string) => string) => void;
 /** One audio track beside the shared picture. */
 const single =
   (codec: string, seconds = 90, filter?: string, ...more: string[]): Make =>
@@ -90,13 +99,13 @@ const without = (...breaks: [from: number, to: number][]) => {
   ].join(";");
 };
 /** 12 s without sound at 20.5 s, and 30 s at 45.5 s. */
-const holes = without([20.5, 32.5], [45.5, 75.5]);
+export const holes = without([20.5, 32.5], [45.5, 75.5]);
 const remuxed =
   (from: string, ...args: string[]): Make =>
   (out, use) =>
     ffmpeg("-i", use(from), "-map", "0", "-c", "copy", ...args, out);
 
-const unmoved = ["-avoid_negative_ts", "disabled"];
+export const unmoved = ["-avoid_negative_ts", "disabled"];
 /** The sound starts 0.25 s below zero. */
 const early =
   (codec: string): Make =>
@@ -107,7 +116,7 @@ const early =
       ...[...copy, ...encoders[codec]!, ...unmoved, out],
     );
 
-const make: Record<string, Make> = {
+const conversionMedia: Record<string, Make> = {
   "picture.mkv": (out) => ffmpeg(...lavfi(picture(90)), ...h264, out),
   // (a) As anime usually is. The clock starts at 5.3 s, the picture 0.2 s later.
   "anime.mkv": tracks(
@@ -277,7 +286,7 @@ function quiet(codec: string, hole: [from: number, to: number]): Make {
     );
 }
 /** Always that bit rate, or little. */
-function filled(megabits?: number) {
+export function filled(megabits?: number) {
   const bits = `${megabits}M`;
   return [
     ...["-c:v", "libx264", "-preset", "veryfast", "-threads", "2"],
@@ -321,7 +330,11 @@ function rate(megabits: number, from = 0, to = 90, filter = "anull"): Make {
 }
 
 /** Creates the files in `folder` that are not there yet. */
-export function generate(folder: string, names: string[]) {
+export function generate(
+  folder: string,
+  names: string[],
+  make: Record<string, Make> = conversionMedia,
+) {
   const use = (name: string) => {
     const file = path.join(folder, name);
     if (!existsSync(file)) make[name]!(file, use);

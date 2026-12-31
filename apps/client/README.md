@@ -21,7 +21,7 @@ flutter analyze
 flutter test
 flutter build apk --release     # Local/PR builds are debug-signed; never distribute
 flutter build windows --release # Windows (needs Windows and Visual Studio)
-bash ../../tools/release/build-web.sh  # Linux, with curl and sha256sum
+bash ../../tools/release/build-web.sh  # Linux, with curl, sha256sum, Node and npm
 flutter test --platform chrome test/web_watch_chrome.dart
 flutter test --platform chrome test/player_controller_test.dart test/watch_state_test.dart test/watch_tracker_test.dart test/web_app_test.dart test/web_library_test.dart
 ```
@@ -81,7 +81,34 @@ Limits of this:
 
 `tracks` lists every audio track of such a file. One is selected only if it is certain which one plays. `fileTimeOffset` leads from the clock of the element to the file's own timestamps.
 
-There is no picture transcoding or track picker. Chapters, audio filters and demuxer settings are unavailable. All seek modes use the browser's time seek. A step pauses and seeks by 1/30 second in either direction, so it can repeat or skip a frame.
+#### Styled subtitles
+
+When the server offers it, the player draws the ASS tracks of MKV files with the fonts in the file. [`tools/release/subtitles`](../../tools/release/subtitles/README.md) has the renderer, `engine/web_subtitles.dart` loads it and `features/web/web_subtitle_choice.dart` decides what is shown.
+
+- The question for the tracks is part of the one for conversion, or comes after the first picture. The files are asked for only after the first picture and if a track is to be shown, because the server may have to read the whole video for them.
+- The track is the one that the native app would choose with the same audio. If that track is not ASS, only one of the same kind and language takes its place. Otherwise nothing is shown, with a message.
+- If the browser plays a file with several audio tracks itself, nobody knows which one it plays. Then the choice follows the language that they share, or is full English, and nothing that the user picks is stored.
+- One renderer serves the file until another one is opened, over every video element that shows it. Lines of an earlier element are never shown on a new one.
+- The renderer may take 15 s to start and 5 s to draw. After that it is ended, the video goes on and the menu offers "Try again". The player asks again by itself only if the server is busy (503), every 15 s and four times. Any other new request would make the server read the whole file again.
+- A line follows the time of the picture that the browser reports, or the clock of the element while a picture stays for long or the browser reports none. Firefox 152 reports pictures too far ahead after the page was busy, so those times are not used.
+- At most 1080 lines are drawn, one thread draws, and Chrome and Firefox are the only browsers whose clock is known. In others, a file that does not start at zero shows no subtitles.
+
+The browser gate plays generated files in the finished website, in Chrome or Firefox. It compares the lines with the frame number in the picture, and goes through choices, sizes and failures. It needs `puppeteer-core` in a folder of its own. The first command stays open. Cases are named in `test/subtitles_gate.mjs`. `unknown` needs `CONVERSION=0` and `absent` needs `SUBTITLES=0`.
+
+```sh
+bash tools/release/build-web.sh
+npm install --prefix /tmp/driver puppeteer-core@26.3.0
+cd server
+SUBTITLES=1 FIXTURES=both.mkv,japanese.mkv,held.mkv pnpm exec tsx test/conversion-browser.ts ../apps/client/build/web /tmp/vokoma-subtitles 8099
+# In another terminal, from the repository root. PROGRAM is the path of the browser.
+DRIVER=/tmp/driver OUT=/tmp/subtitles BROWSER=firefox PROGRAM=/path/to/firefox node apps/client/test/subtitles_gate.mjs timing paused held
+```
+
+After the case `reference`, `pnpm exec tsx test/subtitle-reference.ts /tmp/vokoma-subtitles /tmp/subtitles/firefox` compares what was drawn with the libass of FFmpeg, and writes both beside each other.
+
+#### Limits
+
+There is no picture transcoding and no choice of the audio track. Chapters, audio filters and demuxer settings are unavailable. All seek modes use the browser's time seek. A step pauses and seeks by 1/30 second in either direction, so it can repeat or skip a frame.
 
 The Chrome suite runs explicitly because it imports browser bindings. Generate its two fixtures from `apps/client` in a clean checkout with FFmpeg and libvpx. Flutter's test server serves them from `test/`.
 

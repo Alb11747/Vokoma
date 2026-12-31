@@ -1,11 +1,21 @@
+import 'dart:ui' show Size;
+
 import 'player_engine.dart';
 
 /// What the server knows about a file, for [BrowserEngine.open]: a browser
 /// does not list the tracks and cannot play every format.
 class MediaDetails {
-  const MediaDetails({required this.tracks, this.matroska = false, this.duration, this.conversion, this.audio});
+  const MediaDetails({
+    required this.tracks,
+    this.matroska = false,
+    this.duration,
+    this.conversion,
+    this.subtitles,
+    this.codedSize,
+    this.audio,
+  });
 
-  /// From `GET /api/files/{id}?conversion=1`.
+  /// From `GET /api/files/{id}`. `conversion=1` and `subtitles=1` add their parts.
   factory MediaDetails.fromJson(Map<String, dynamic> json) {
     MediaTrack track(Object? value, TrackKind kind) {
       final json = value as Map<String, dynamic>;
@@ -30,6 +40,17 @@ class MediaDetails {
       conversion: json['conversion'] == null
           ? null
           : ConversionDetails.fromJson(json['conversion'] as Map<String, dynamic>),
+      subtitles: switch (json['subtitles']) {
+        {'revision': final String revision, 'tracks': final List<dynamic> tracks} => (
+          revision: revision,
+          tracks: [for (final index in tracks) '$index'],
+        ),
+        _ => null,
+      },
+      codedSize: switch (json['video']) {
+        {'width': final int width, 'height': final int height} => Size(width.toDouble(), height.toDouble()),
+        _ => null,
+      },
     );
   }
 
@@ -44,28 +65,45 @@ class MediaDetails {
   /// Null if the server cannot help with this file.
   final ConversionDetails? conversion;
 
+  /// The ids of the subtitle tracks that the server can extract, all of them
+  /// ASS. Null if there are none.
+  final ({String revision, List<String> tracks})? subtitles;
+
+  /// The size of the picture in the file, before its pixels are made square.
+  final Size? codedSize;
+
   /// The id of the audio track to play. A browser that opens the file itself
   /// may choose another one.
   final String? audio;
 
-  MediaDetails withAudio(String? id) =>
-      MediaDetails(tracks: tracks, matroska: matroska, duration: duration, conversion: conversion, audio: id);
+  MediaDetails withAudio(String? id) => MediaDetails(
+    tracks: tracks,
+    matroska: matroska,
+    duration: duration,
+    conversion: conversion,
+    subtitles: subtitles,
+    codedSize: codedSize,
+    audio: id,
+  );
 
   /// The audio tracks, with [playing] as the selected one.
   List<MediaTrack> audioTracks({required String? playing}) => List.unmodifiable([
     for (final t in tracks)
-      if (t.kind == TrackKind.audio)
-        MediaTrack(
-          id: t.id,
-          kind: t.kind,
-          title: t.title,
-          language: t.language,
-          codec: t.codec,
-          isDefault: t.isDefault,
-          isForced: t.isForced,
-          isSelected: t.id == playing,
-        ),
+      if (t.kind == TrackKind.audio) t.selected(t.id == playing),
   ]);
+}
+
+extension SelectedTrack on MediaTrack {
+  MediaTrack selected(bool isSelected) => MediaTrack(
+    id: id,
+    kind: kind,
+    title: title,
+    language: language,
+    codec: codec,
+    isDefault: isDefault,
+    isForced: isForced,
+    isSelected: isSelected,
+  );
 }
 
 /// How the server can copy the picture of a file for MediaSource

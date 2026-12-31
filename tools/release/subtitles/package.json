@@ -1,0 +1,14 @@
+{
+  "name": "vokoma-web-subtitles",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "node build.mjs"
+  },
+  "dependencies": {
+    "jassub": "2.5.41"
+  },
+  "devDependencies": {
+    "esbuild": "0.27.2"
+  }
+}

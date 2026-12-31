@@ -73,20 +73,57 @@ class WebApi implements SyncApi {
   Future<List<MediaRoot>> roots() async {
     final json = await _getJson(['roots']);
     offersConversion = json['conversion'] == true;
+    offersSubtitles = json['subtitles'] == true;
     return [for (final r in json['roots'] as List) MediaRoot.fromJson(r as Map<String, dynamic>)];
   }
 
-  /// Whether [conversion] is worth asking, as of the last [roots].
+  /// What [details] is worth asking for, as of the last [roots].
   bool offersConversion = false;
+  bool offersSubtitles = false;
 
-  /// What the server knows about a file and how it can help the browser play
-  /// it. Null if the file is not on its disk or cannot be read. Completing
-  /// [abort] ends the request.
-  Future<Map<String, dynamic>?> conversion(String fileId, {required Future<void> abort}) async {
-    final uri = _uri(['files', fileId], query: {'conversion': '1'});
+  /// What the server knows about a file, with how it can help the browser play
+  /// it and which subtitles it can extract, if asked for. Null if the file is
+  /// not on its disk or cannot be read. Completing [abort] ends the request.
+  Future<Map<String, dynamic>?> details(
+    String fileId, {
+    bool conversion = false,
+    bool subtitles = false,
+    required Future<void> abort,
+  }) async {
+    final uri = _uri(['files', fileId], query: {if (conversion) 'conversion': '1', if (subtitles) 'subtitles': '1'});
     final response = await _send(http.AbortableRequest('GET', uri, abortTrigger: abort));
     if (response.statusCode == 404 || response.statusCode == 422) return null;
     return decodeResponse(response);
+  }
+
+  /// How often and how long to wait when the server is busy. A video that was
+  /// just closed still counts there for up to 30 s.
+  static const _busyPause = Duration(seconds: 15);
+  static const _busyPauses = 4;
+
+  /// A subtitle track or, as [part] `fonts`, the fonts in a file. The first
+  /// request for a file takes as long as the server needs to read all of it.
+  /// Any other failure than a busy server is final: a new request would make
+  /// the server read the whole file again.
+  Future<http.Response> subtitles(
+    String fileId, {
+    required String revision,
+    required String part,
+    required Future<void> abort,
+  }) async {
+    final uri = _uri(['files', fileId, 'subtitles'], query: {'revision': revision, 'part': part});
+    var aborted = false;
+    unawaited(abort.then((_) => aborted = true));
+    for (var pauses = 0; ; pauses++) {
+      final response = await _send(http.AbortableRequest('GET', uri, abortTrigger: abort));
+      if (response.statusCode == 200) return response;
+      if (response.statusCode != 503 || pauses == _busyPauses) decodeResponse(response);
+      final pause = Completer<void>();
+      final timer = Timer(_busyPause, pause.complete);
+      await Future.any([abort, pause.future]);
+      timer.cancel();
+      if (aborted) throw http.RequestAbortedException(uri);
+    }
   }
 
   /// An empty [path] means the root.

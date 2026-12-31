@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:js_interop';
 import 'dart:math' as math;
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/rendering.dart' show PlatformViewHitTestBehavior;
 import 'package:flutter/widgets.dart';
 import 'package:web/web.dart' as web;
@@ -10,15 +11,20 @@ import 'browser_engine.dart';
 import 'media_details.dart';
 import 'player_engine.dart';
 import 'remux.dart';
+import 'web_subtitles.dart';
 
 /// Browser playback of direct files, remuxed recordings and copies of files that
 /// the browser cannot open itself. The server must accept the same-origin session
 /// cookie on every range request. No script reads it.
-class WebEngine implements BrowserEngine, TransportPlayback {
+class WebEngine implements BrowserEngine, SubtitlePlayback, TransportPlayback {
+  /// What holds the current element on the page.
+  ({web.HTMLDivElement element, web.HTMLVideoElement video})? _host;
   final _surface = ValueNotifier<web.HTMLVideoElement?>(null);
   final _events = StreamController<_Snapshot>.broadcast();
   final _errors = StreamController<({int generation, Uri? failed, String message})>.broadcast();
   _Source? _source;
+  WebSubtitles? _subtitles;
+  final _subtitleState = ValueNotifier(SubtitleState.off);
   int _generation = 0;
   bool _disposed = false;
   double _speed = 1;
@@ -51,6 +57,7 @@ class WebEngine implements BrowserEngine, TransportPlayback {
       throw ArgumentError('The media must be on the same origin as the player.');
     }
 
+    _dropSubtitles();
     final transport = RegExp(r'\.(ts|m2ts|mts)$', caseSensitive: false).hasMatch(fileName ?? '');
     final route = transport ? const _Transport() : _firstRoute(details);
     return _load(uri, url.href, start, play, route, timeout: timeout);
@@ -285,6 +292,7 @@ class WebEngine implements BrowserEngine, TransportPlayback {
     if (!opened && otherwise != null && (failure == PlaybackFailure.format || failure == PlaybackFailure.tooLarge)) {
       return _attach(source.opening, source.uri, source.href, source.start, otherwise);
     }
+    _dropSubtitles();
     _failure = failure;
     final failed = opened ? null : source.uri;
     _generation++;
@@ -433,9 +441,32 @@ class WebEngine implements BrowserEngine, TransportPlayback {
   }
 
   @override
+  ValueListenable<SubtitleState> get subtitleState => _subtitleState;
+
+  @override
+  void offerSubtitles(SubtitleSource source) {
+    _dropSubtitles();
+    if (_source == null) return;
+    final subtitles = _subtitles = WebSubtitles(source, state: _subtitleState, offset: _fileTimeOffset);
+    if (_host case (:final element, :final video) when video == _source?.video) subtitles.surface(element, video);
+    _emit();
+  }
+
+  void _dropSubtitles() {
+    _subtitles?.close();
+    _subtitles = null;
+  }
+
+  /// Completes before the subtitles are there, see [subtitleState].
+  @override
   Future<void> selectTrack(TrackKind kind, String? id) async {
-    if (kind == TrackKind.subtitle && id == null) return;
-    throw UnsupportedError('The browser chooses the media tracks.');
+    final subtitles = _subtitles;
+    if (kind != TrackKind.subtitle || id != null && !(subtitles?.source.tracks.any((t) => t.id == id) ?? false)) {
+      throw UnsupportedError('The browser chooses the audio track and cannot show every subtitle track.');
+    }
+    if (subtitles == null) return;
+    unawaited(subtitles.select(id));
+    _emit();
   }
 
   @override
@@ -473,12 +504,19 @@ class WebEngine implements BrowserEngine, TransportPlayback {
 
   @override
   Duration? get fileTimeOffset {
-    final source = _source;
-    final conversion = source?.route.details?.conversion;
-    if (conversion == null) return null;
-    if (source!.route is _Copy) return -conversion.mediaOffset;
-    return conversion.containerStart - _time(source.zero);
+    final start = _source?.route.details?.conversion?.containerStart;
+    return start == null ? null : _fileTimeOffset(start);
   }
+
+  Duration? _fileTimeOffset(Duration containerStart) => switch (_source?.route) {
+    _Copy(:final details?) => -details.conversion!.mediaOffset,
+    // Proven for these browsers only. A small start is less than a picture.
+    _Direct() when _knownClock => containerStart - _time(_directZero(containerStart)),
+    _Direct() when containerStart.abs() <= const Duration(milliseconds: 40) => Duration.zero,
+    _ => null,
+  };
+
+  static final _knownClock = isFirefox || web.window.navigator.userAgent.contains('Chrome/');
 
   @override
   bool get playing {
@@ -504,7 +542,14 @@ class WebEngine implements BrowserEngine, TransportPlayback {
   @override
   bool get muted => _muted;
   @override
-  List<MediaTrack> get tracks => _source?.tracks ?? const [];
+  List<MediaTrack> get tracks {
+    final audio = _source?.tracks ?? const <MediaTrack>[];
+    final subtitles = _subtitles;
+    if (subtitles == null) return audio;
+    final shown = _subtitleState.value == SubtitleState.shown ? subtitles.selected : null;
+    return [...audio, for (final t in subtitles.source.tracks) t.selected(t.id == shown)];
+  }
+
   @override
   List<Chapter> get chapters => const [];
   @override
@@ -572,8 +617,12 @@ class WebEngine implements BrowserEngine, TransportPlayback {
         onElementCreated: (element) {
           if (_disposed || video != _surface.value) return;
           final host = element as web.HTMLDivElement;
-          host.style.pointerEvents = 'none';
+          host.style
+            ..pointerEvents = 'none'
+            ..position = 'relative';
           host.appendChild(video);
+          _host = (element: host, video: video);
+          _subtitles?.surface(host, video);
         },
       );
     },
@@ -584,8 +633,10 @@ class WebEngine implements BrowserEngine, TransportPlayback {
     if (_disposed) return;
     _disposed = true;
     _generation++;
+    _dropSubtitles();
     _close();
     _surface.dispose();
+    _subtitleState.dispose();
     await Future.wait([_events.close(), _errors.close()]);
   }
 }
@@ -601,6 +652,12 @@ typedef _Snapshot = ({
   bool muted,
   Size? size,
 });
+
+/// The start of a file on the clock of an element that opened it itself, in
+/// seconds. Chrome keeps the file's timestamps. Firefox counts from the first
+/// picture or sound, but not if that is below zero.
+double _directZero(Duration containerStart) =>
+    !isFirefox || containerStart.isNegative ? containerStart.inMicroseconds / 1e6 : 0;
 
 /// Where the element gets the file from.
 sealed class _Route {
@@ -672,11 +729,9 @@ class _Source {
   };
 
   /// Where position 0 is on the clock of an element that opened the file
-  /// itself, in seconds. Chrome keeps the file's timestamps. Firefox counts from
-  /// the first picture or sound, but not if that is below zero.
+  /// itself, in seconds.
   late final double zero = switch (route.details?.conversion) {
-    final conversion? when !isFirefox || conversion.containerStart.isNegative =>
-      conversion.containerStart.inMicroseconds / 1e6,
+    final conversion? => _directZero(conversion.containerStart),
     _ => 0,
   };
 
