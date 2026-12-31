@@ -29,7 +29,12 @@ import {
 import { buildApp } from "../src/app.js";
 import { configSchema } from "../src/config.js";
 import { patience } from "../src/media/ffmpeg.js";
-import { remuxArgs, revision, startupBudget } from "../src/media/remux.js";
+import {
+  remuxArgs,
+  readsOver,
+  revision,
+  startupBudget,
+} from "../src/media/remux.js";
 import { RemuxParts } from "../src/media/parts.js";
 import Fastify from "fastify";
 import { boxes } from "../src/media/fragment.js";
@@ -567,4 +572,53 @@ test("part leases isolate devices and scopes, bound capacity and reap abandoned 
   assert.equal(closed, 4);
   assert.equal(await status("/a/media/one/1"), 410);
   assert.equal(opens, 4);
+});
+
+test("the read limit ignores a process that is ending, and only that", async (t) => {
+  const proc = await mkdtemp(path.join(tmpdir(), "proc-"));
+  t.after(() => rm(proc, { recursive: true, force: true }));
+  const folder = path.join(proc, "7");
+  const errors: unknown[] = [];
+  const over = () => {
+    errors.length = 0;
+    return readsOver(7, 1000, (error) => errors.push(error), proc);
+  };
+  assert.equal(over(), false, "gone");
+  assert.equal(errors.length, 0);
+
+  await mkdir(folder, { recursive: true });
+  const io = path.join(folder, "io");
+  const status = (text: string) => writeFile(path.join(folder, "status"), text);
+  const running = "Name:\tffmpeg\nState:\tR (running)\nVmSize:\t  9000 kB\n";
+  await status(running);
+  await writeFile(io, "rchar: 1000\nwchar: 5000\n");
+  assert.equal(over(), false, "at the limit");
+  await writeFile(io, "rchar: 1001\nwchar: 0\n");
+  assert.equal(over(), true, "over the limit");
+  assert.equal(errors.length, 0);
+
+  // A folder cannot be read either, also not by root. The real refusal is
+  // EACCES, which depends on the user who runs the test.
+  await rm(io);
+  await mkdir(io);
+  assert.equal(over(), true, "alive, but not measurable");
+  assert.equal(errors.length, 1);
+  // Memory is gone, but the state still says running.
+  await status("Name:\tffmpeg\nState:\tR (running)\nThreads:\t1\n");
+  assert.equal(over(), false, "ending");
+  await status("Name:\tffmpeg\nState:\tZ (zombie)\nThreads:\t1\n");
+  assert.equal(over(), false, "ended");
+  assert.equal(errors.length, 0);
+  await status("");
+  assert.equal(over(), true, "unknown state");
+  assert.equal(errors.length, 1);
+
+  await rm(io, { recursive: true });
+  await writeFile(io, "");
+  await status(running);
+  assert.equal(over(), true, "alive, but without a counter");
+  assert.equal(errors.length, 1);
+  // The real kernel: this process is alive and has read something.
+  assert.equal(readsOver(process.pid, 0, assert.fail), true);
+  assert.equal(readsOver(process.pid, Infinity, assert.fail), false);
 });
