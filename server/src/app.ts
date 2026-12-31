@@ -22,6 +22,7 @@ import {
   ingress,
   browserToken,
   passkeyPrefix,
+  subtitlesRoute,
   cookieName,
   sessionCookie,
 } from "./browser.js";
@@ -38,6 +39,7 @@ import { Copies, settled, smallerCopyBytes } from "./media/copies.js";
 import { Previews } from "./media/previews.js";
 import { Archives } from "./streams/archives.js";
 import type { Encoder } from "./media/ffmpeg.js";
+import { Subtitles, styledTracks } from "./media/subtitles.js";
 import { RemuxParts } from "./media/parts.js";
 import { revision, remux, sourceRevision } from "./media/remux.js";
 import { conversion, requestedAudio } from "./media/conversion.js";
@@ -274,6 +276,14 @@ export async function buildApp(
     archives,
   );
   const parts = new RemuxParts();
+  const subtitles = new Subtitles(
+    config,
+    // Any stored probe has the tracks, so none has to be made again.
+    (id, revision) => readFile(id, true, revision, false),
+    app.log,
+  );
+  // Before the server waits for open requests, which may wait for a whole file.
+  app.addHook("preClose", () => subtitles.close());
   app.addHook("onClose", async () => {
     await parts.close();
     await Promise.all([
@@ -547,6 +557,12 @@ export async function buildApp(
               .literal(true)
               .optional()
               .describe("A browser may ask for `conversion` of MKV and MP4."),
+            subtitles: z
+              .literal(true)
+              .optional()
+              .describe(
+                "Present when file metadata can be asked for styled subtitles.",
+              ),
           }),
           ...errors,
         },
@@ -555,6 +571,7 @@ export async function buildApp(
     async () => ({
       roots: config.roots.map(({ id, name, kind }) => ({ id, name, kind })),
       ...(config.conversion.copy && { conversion: true as const }),
+      ...(config.subtitles.enabled && { subtitles: true as const }),
     }),
   );
   app.get(
@@ -631,15 +648,24 @@ export async function buildApp(
             .literal("1")
             .optional()
             .describe("Adds `conversion`. Only finds files on the local disk."),
+          subtitles: z
+            .literal("1")
+            .optional()
+            .describe(
+              "Add the styled subtitles. Then only local files are read, and an archived one returns 404. Ignored unless `/api/roots` has `subtitles`.",
+            ),
         }),
         response: { 200: fileSchema, ...errors },
       },
     },
     async (req, reply) => {
       reply.header("X-Vokoma-Parts", "1");
-      const local = req.query.conversion
-        ? await readFile(req.params.fileId, true, undefined, true)
-        : undefined;
+      const styled = config.subtitles.enabled && !!req.query.subtitles;
+      const convert = !!req.query.conversion;
+      const local =
+        convert || styled
+          ? await readFile(req.params.fileId, true, undefined, convert)
+          : undefined;
       const file =
         local ??
         (await files.cachedOverflow(req.params.fileId)) ??
@@ -647,10 +673,17 @@ export async function buildApp(
       if ("handle" in file) await file.handle.close();
       const { metadata, row, remote } = file;
       const item = items.get(row.item_id)!;
+      const tracks = styled && local ? styledTracks(local) : undefined;
       return {
         ...metadata,
+        ...(tracks && {
+          subtitles: {
+            revision: sourceRevision(req.params.fileId, file.identity),
+            tracks,
+          },
+        }),
         remuxRevision: revision(metadata, file.identity),
-        conversion: local && conversionOf(local),
+        conversion: convert && local ? conversionOf(local) : undefined,
         itemId: item.id,
         rootId: item.root_id,
         folder: item.folder,
@@ -796,6 +829,30 @@ export async function buildApp(
       } finally {
         await file.handle.close();
       }
+      return reply;
+    },
+  );
+  app.get(
+    subtitlesRoute,
+    {
+      exposeHeadRoute: false,
+      preHandler: secured,
+      schema: {
+        description:
+          "One ASS track by its stream index, or `fonts`. The first request for a file makes the server read all of it and stays open until then; others join it, also after a dropped request. 409 means the file changed, 422 that this cannot be extracted, 503 to try again.",
+        params: z.object({ fileId: z.string() }),
+        querystring: z.object({
+          revision: z.string().regex(/^[a-f0-9]{64}$/),
+          part: z.string().regex(/^(fonts|0|[1-9]\d{0,4})$/),
+        }),
+        response: { ...errors, 409: errorSchema, 503: errorSchema },
+      },
+    },
+    async (req, reply) => {
+      if (!config.subtitles.enabled)
+        throw new HttpError(404, "not_found", "Subtitles disabled");
+      const { revision, part } = req.query;
+      await subtitles.send(reply, req.params.fileId, revision, part);
       return reply;
     },
   );
@@ -1059,6 +1116,9 @@ export async function buildApp(
       previews
         .start()
         .catch((err) => app.log.error({ err }, "Previews are not made")),
+      subtitles
+        .start()
+        .catch((err) => app.log.error({ err }, "Subtitles are not extracted")),
     ]);
   return app;
 }

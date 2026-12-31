@@ -46,6 +46,7 @@ export const sharedReads = new Set([
   "/api/files/:fileId/content",
 ]);
 export const remuxRoute = "/api/files/:fileId/remux";
+export const subtitlesRoute = "/api/files/:fileId/subtitles";
 export const passkeyPrefix = "/api/auth/passkeys/";
 const proofHeader = "x-vokoma-web-ingress";
 const deny = (): never => {
@@ -127,7 +128,10 @@ export async function ingress(config: Config, packaged: boolean) {
     }
     if (
       !(read && sharedReads.has(route)) &&
-      !(request.method === "GET" && route === remuxRoute) &&
+      !(
+        request.method === "GET" &&
+        (route === remuxRoute || route === subtitlesRoute)
+      ) &&
       !(
         request.method === "POST" &&
         (ceremony || route === "/api/auth/logout" || route === "/api/sync")

@@ -64,6 +64,7 @@ beforeEach(async (t) => {
     watched: { ignoreStartMinutes: 15, ignoreEndMinutes: 5 },
     copies: configSchema.shape.copies.parse(undefined),
     conversion: { copy: false },
+    subtitles: configSchema.shape.subtitles.parse(undefined),
     roots: [
       { id: "streams", name: "Streams", kind: "stream", path: streams },
       { id: "anime", name: "Anime", kind: "anime", path: anime },

@@ -109,6 +109,12 @@ export const fileSchema = metadataSchema.omit({ copySource: true }).extend({
     .describe(
       "Eligible MPEG-TS source. Pass this revision on each remux request.",
     ),
+  subtitles: z
+    .object({ revision: z.string(), tracks: z.array(z.number().int()) })
+    .optional()
+    .describe(
+      "Only with `subtitles=1`: the stream indexes of the ASS tracks that the server can extract, and the revision to pass on each subtitles request.",
+    ),
   itemId: z.string(),
   rootId: z.string(),
   folder: z.string(),

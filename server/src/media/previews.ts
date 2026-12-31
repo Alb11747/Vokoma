@@ -1,5 +1,4 @@
 import { randomUUID } from "node:crypto";
-import { readFileSync } from "node:fs";
 import type { FastifyBaseLogger } from "fastify";
 import {
   access,
@@ -24,6 +23,7 @@ import type { Files } from "../library/files.js";
 import type { Metadata, PreviewsStatus } from "../schemas.js";
 import { settled } from "./copies.js";
 import {
+  bytesRead,
   imageCount,
   jpegOffsets,
   loudness,
@@ -378,11 +378,3 @@ const exists = (file: string) =>
     () => true,
     () => false,
   );
-/** Everything the process has read so far, to see that it still works. */
-function bytesRead(pid: number | undefined): string | null {
-  try {
-    return /rchar: (\d+)/.exec(readFileSync(`/proc/${pid}/io`, "utf8"))![1]!;
-  } catch {
-    return null; // It has just ended.
-  }
-}

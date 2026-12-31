@@ -58,6 +58,7 @@ Preserve Set-Cookie, X-Vokoma-Device, Range, If-Range, Content-Range, ETag, medi
 - GET and HEAD for packaged assets, `/api/server`, `/api/auth/session`, `/api/roots`, `/api/roots/:rootId/entries`, `/api/files/:fileId` and `/api/files/:fileId/content`. Only assets and liveness are public.
 - Authenticated GET only for `/api/files/:fileId/remux`. Preserve the seek, revision and part query parameters and the X-Vokoma-Parts and X-Vokoma-Part response headers.
 - POST for `/api/auth/passkeys/register/options`, `/api/auth/passkeys/register/verify`, `/api/auth/passkeys/login/options` and `/api/auth/passkeys/login/verify`. Registration requires a private invitation and confirmation with the exact newly created key. Both registration and sign-in require user verification. Challenges last two minutes. Pending confirmation lasts up to ten minutes within the original invitation deadline.
+- Authenticated GET only for `/api/files/:fileId/subtitles`, while `subtitles.enabled` is on. Preserve the revision and part query parameters and the X-Vokoma-Container-Start-Ms and X-Vokoma-Omitted-Fonts response headers. The first answer can take as long as reading the whole file, and no byte is sent before that. Allow for this in the response timeout.
 - Authenticated POST for `/api/sync` and `/api/auth/logout`. Password login, refresh, copies and other native operations are for the apps only. `test/one-address.test.ts` lists who may use each route, and a new route fails it until it is added there.
 
 ### Private enrollment and recovery
@@ -270,6 +271,28 @@ Twitch deletes archives after about two months. What it said about them stays in
 }
 ```
 
+## Styled subtitles for browsers
+
+Set `subtitles.enabled` to `true` to give the web player the ASS subtitles of local MKV files, with the fonts inside the file. It is off by default. Turning it off and restarting is the rollback. The other apps do not need it.
+
+While it is on, `GET /api/roots` answers `subtitles: true`. A client may then ask `GET /api/files/{fileId}?subtitles=1`, also together with `conversion=1`. That question only looks at the local disk. `subtitles` is in the answer for a Matroska file with ASS tracks that has not changed for five minutes. It holds a `revision` and the stream indexes of those tracks.
+
+`GET /api/files/{fileId}/subtitles?revision=…&part=<stream index>` returns a track as ASS. Its times are those of the file, and `X-Vokoma-Container-Start-Ms` is where the file starts in them, which can be below zero. `part=fonts` returns all TTF, OTF and TTC fonts, each after its length as a 32-bit big-endian number. `X-Vokoma-Omitted-Fonts` says how many could not be used. Names of fonts are never sent, used or logged.
+
+| Status and code             | Meaning                                                                                |
+| --------------------------- | -------------------------------------------------------------------------------------- |
+| 409 `source_changed`        | The file has changed. Ask for its metadata again                                       |
+| 422 `unsupported_subtitles` | Not an ASS track of a finished local MKV file                                          |
+| 422 `subtitles_failed`      | The file cannot be read, or the track has over 32 MiB. The other tracks may still work |
+| 503 `subtitles_busy`        | Four files are being read or waiting. Try again later                                  |
+| 503 `subtitles_unavailable` | The disk is too full, the server is stopping, or ffmpeg hung and cannot be ended. Same |
+
+The lines are spread over the whole file, so the first request reads all of it, for all tracks and fonts at once. The request stays open meanwhile, and others for the same file join it. When the last one is dropped, the server goes on for 30 seconds in case the client returns. One file is read at a time. Fonts are left out beyond 64 MiB in one file.
+
+If the disk fails while the file is read, the answer is `subtitles_failed` and nothing is kept, so a later request can succeed. Do not repeat it by itself, because each one reads the whole file again. Damage in the file itself is different: ffmpeg skips the damaged places and the answer has all other lines, without a sign that some are missing. Usually that is a line or a few seconds. A file that is cut off gives the lines up to there. If ffmpeg or ffprobe hangs and cannot be ended, no more files are read until a restart.
+
+The results are in `subtitles/` in the data directory. `subtitles.maxTotalGB` (default 1) limits them, and the longest unused are deleted first. No file is read with less than `previews.minFreeGB` free. Leave the folder out of backups. It can be deleted while the server is stopped.
+
 ## Web image
 
 Published images include the Flutter web build. Follow Browser access above to enable the website. The standalone build remains the default and has no web files. To reproduce the packaged image on Linux from the repository root with the Flutter version pinned in the client pubspec, run the following commands.
@@ -359,7 +382,7 @@ While it is on, `GET /api/roots` answers `conversion: true`. A client may then a
 
 Request parts as for a bounded transport stream, with the `revision` from `conversion` and `convert=copy.<audio stream index>.<copy or aac>`. Use `copy` only if the track says so. `aac` works for every track and gives stereo AAC-LC with silence where the file has no sound, up to the end of the picture.
 
-ffmpeg reads the file twice at once, once for the picture and once for the sound, and lets neither get ahead. So it needs no more memory where the sound is missing, for however long. To find the next sound in an MKV file it has to read up to it, so a start inside a very long silence takes as long as the disk needs for that. After 30 s it fails.
+ffmpeg reads the file twice at once, once for the picture and once for the sound, and lets neither get ahead. So it needs no more memory where the sound is missing, for however long. To find the next sound in an MKV file it has to read up to it, so a start inside a very long silence takes as long as the disk needs for that. After 30 s it fails. Playback that runs into a very long silence in an MKV file, rather than starting inside it, can pause or break off on a slow disk, because a later part may take at most 12 seconds.
 
 | 422 code            | Meaning                                                                                                       |
 | ------------------- | ------------------------------------------------------------------------------------------------------------- |
