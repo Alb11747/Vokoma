@@ -68,21 +68,22 @@ void main() {
       store.apply(answer, sent: sent, clockOffset: 0);
 
   const place = MediaPlace('r', 'Sky', kind: 'anime');
-  FileEntry episode(String id, {int? season, String key = 'sky'}) => FileEntry(
+  final skyKey = 's' * 43;
+  FileEntry episode(String id, {int? season, String? key}) => FileEntry(
     'Sky $id.mkv',
     fileId: id,
     itemId: id,
     sizeBytes: 100,
     displayTitle: 'Stale listing',
-    series: SeriesInfo(key: key, title: 'Sky', season: season, episode: 1),
+    series: SeriesInfo(key: key ?? skyKey, title: 'Sky', season: season, episode: 1),
   );
   Map<String, dynamic> titles(String revision, String? title, {int cursor = 1}) => {
     ...page(cursor: cursor),
     'titleRevision': revision,
     'animeTitles': [
       if (title != null) ...[
-        {'seriesKey': 'sky', 'season': null, 'title': title},
-        {'seriesKey': 'sky', 'season': 0, 'title': 'Extras'},
+        {'seriesKey': skyKey, 'season': null, 'title': title},
+        {'seriesKey': skyKey, 'season': 0, 'title': 'Extras'},
       ],
     ],
   };
@@ -166,15 +167,26 @@ void main() {
   });
 
   test('title replacement during paging preserves normal position, preference and delete acknowledgements', () {
-    receive(titles('a', 'Night')..['bookmarks'] = [remote()]);
+    receive({
+      ...titles('a', 'Night'),
+      'bookmarks': [remote()],
+      'seriesTrackPrefs': [],
+    });
     store.remember('i', episode('i'), place);
     store.saveProgress('i', position: const Duration(seconds: 3), duration: const Duration(minutes: 20));
     store.saveTracks('r', 'Sky', TrackPreference()..audioLanguage = 'ja');
+    store.saveTracks('r', 'Sky', TrackPreference()..audioLanguage = 'en', itemId: 'i');
     store.deleteBookmark(id);
     expect(store.recent().single.displayTitle, 'Night');
     final sent = store.unsent();
-    expect(sent.changes.map((c) => c['type']), containsAll(['position', 'trackPref', 'bookmark']));
-    receive(titles('b', 'Dawn', cursor: 2)..['more'] = true, sent.ids);
+    expect(
+      sent.changes.map((c) => c['type']),
+      unorderedEquals(['position', 'trackPref', 'seriesTrackPref', 'bookmark']),
+    );
+    expect(sent.changes.singleWhere((c) => c['type'] == 'seriesTrackPref')['seriesKey'], skyKey);
+    receive({...titles('b', 'Dawn', cursor: 2), 'more': true, 'seriesTrackPrefs': []}, sent.ids);
+    expect(store.item('i')!.displayTitle, 'Dawn');
+    expect(store.tracks('r', 'Sky', itemId: 'i').audioLanguage, 'en');
     expect(store.bookmarks(), isEmpty);
     expect(store.unsent().changes, isEmpty);
     receive({
@@ -185,6 +197,13 @@ void main() {
           ...FakeServer.itemJson(FakeServer.newItem('i')),
           'series': episode('i').series!.toJson(),
           'position': {'positionMs': 3000, 'at': 100},
+        },
+      ],
+      'seriesTrackPrefs': [
+        {
+          'seriesKey': skyKey,
+          'at': 200,
+          'choice': {'audioLanguage': 'fr', 'subtitles': {}},
         },
       ],
       'trackPrefs': [
@@ -201,6 +220,9 @@ void main() {
     expect(store.recent().single.displayTitle, 'Dawn');
     expect(store.recent().single.file, isNull);
     expect(store.tracks('r', 'Sky').audioLanguage, 'ja');
+    // The pending choice must give way to the newer server winner on the last page.
+    expect(store.tracks('r', 'Sky', itemId: 'i').audioLanguage, 'fr');
+    expect(store.hasUnsent, isFalse);
   });
 
   test('offline CRUD, UTF-16 bounds, wire shape and provisional file adoption', () {
