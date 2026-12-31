@@ -81,13 +81,35 @@ export const startupBudget = { bytes: 64 * 1024 * 1024 };
 const copyBudget = 128 * 1024 * 1024;
 
 /**
- * If the process is gone, or only waits for this one to notice its end. Then
- * the kernel refuses to say what it read.
+ * Whether a process has read more than `limit` bytes. One whose reads cannot be
+ * measured counts as over it, unless it is ending: from then on the kernel
+ * refuses to say what it read. A process gives up its memory first, when its
+ * state can still be "running", and is a zombie only later.
  */
-function ended(pid: number) {
+export function readsOver(
+  pid: number,
+  limit: number,
+  onError: (error: unknown) => void,
+  /** Changed only by tests. */
+  proc = "/proc",
+) {
   try {
-    return /^State:\s+[ZX]/m.test(readFileSync(`/proc/${pid}/status`, "utf8"));
-  } catch {
+    const io = readFileSync(`${proc}/${pid}/io`, "utf8");
+    const used = /^rchar: (\d+)$/m.exec(io)?.[1];
+    if (used === undefined) throw new Error("No rchar");
+    return Number(used) > limit;
+  } catch (error) {
+    let status: string;
+    try {
+      status = readFileSync(`${proc}/${pid}/status`, "utf8");
+    } catch (gone) {
+      const { code } = gone as NodeJS.ErrnoException;
+      if (code === "ENOENT" || code === "ESRCH") return false;
+      onError(gone);
+      return true;
+    }
+    if (/^State:\s+\S/m.test(status) && !/^VmSize:/m.test(status)) return false;
+    onError(error);
     return true;
   }
 }
@@ -206,14 +228,10 @@ export async function remux(
         child.signalCode !== null
       )
         return;
-      try {
-        const io = readFileSync(`/proc/${child.pid}/io`, "utf8");
-        const used = Number(/^rchar: (\d+)/m.exec(io)?.[1]);
-        if (used <= budget) return;
-      } catch (error) {
-        if (ended(child.pid)) return;
-        reply.log.error({ error }, "Cannot measure remux reads");
-      }
+      const over = readsOver(child.pid, budget, (error) =>
+        reply.log.error({ error }, "Cannot measure remux reads"),
+      );
+      if (!over) return;
       overBudget = true;
       cancel();
     }
