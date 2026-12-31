@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import '../../api/web_api.dart';
 import '../../engine/browser_engine.dart';
@@ -94,6 +95,10 @@ class _WebAppState extends State<WebApp> with WidgetsBindingObserver {
     theme: ThemeData(
       colorScheme: ColorScheme.fromSeed(seedColor: Colors.teal, brightness: Brightness.dark),
     ),
+    // Let the focused menu dismiss itself before WidgetsApp handles Escape.
+    // A tooltip on the library behind the player can still consume the key.
+    builder: (context, child) =>
+        Shortcuts(shortcuts: const {SingleActivator(LogicalKeyboardKey.escape): DismissIntent()}, child: child!),
     home: FutureBuilder<WebWatch>(
       future: _watch,
       builder: (context, snapshot) {

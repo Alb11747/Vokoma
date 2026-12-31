@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -289,6 +290,27 @@ void main() {
     expect(watch.calls.last, 'closed false');
     expect(engine.disposed, isTrue);
     expect(find.text('Episode 1'), findsOneWidget);
+  });
+
+  testWidgets('Escape closes Speed even when its tooltip was showing', (tester) async {
+    final engine = await openVideo(tester);
+    final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+    addTearDown(mouse.removePointer);
+    final speed = tester.getCenter(find.byTooltip('Speed'));
+    await mouse.addPointer(location: speed);
+    await tester.pumpAndSettle();
+    expect(find.text('Speed'), findsOneWidget);
+
+    await mouse.down(speed);
+    await mouse.up();
+    await tester.pump();
+    expect(find.text('1.50×'), findsOneWidget);
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await tester.pumpAndSettle();
+    expect(find.text('1.50×'), findsNothing);
+    await tester.sendKeyEvent(LogicalKeyboardKey.space);
+    await tester.pump();
+    expect(engine.playing, isTrue);
   });
 
   testWidgets('keys, speed and fullscreen', (tester) async {
