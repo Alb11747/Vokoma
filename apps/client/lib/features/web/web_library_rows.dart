@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import '../../api/library.dart';
 import '../../format.dart';
 import '../../sync/watch_state.dart';
+import '../media_text.dart';
 
 /// How a file is named in the library: what tells it apart first.
 typedef MediaLabel = ({String title, String? detail});
@@ -163,12 +164,12 @@ class FileRow extends StatelessWidget {
       crossAxisAlignment: CrossAxisAlignment.start,
       mainAxisSize: MainAxisSize.min,
       children: [
-        Text(
+        mediaText(
           label.title,
           style: theme.textTheme.titleMedium?.copyWith(color: watched ? colors.onSurfaceVariant : null),
         ),
         if (label.detail case final detail?)
-          Text(detail, style: theme.textTheme.bodyMedium?.copyWith(color: colors.onSurfaceVariant)),
+          mediaText(detail, style: theme.textTheme.bodyMedium?.copyWith(color: colors.onSurfaceVariant)),
       ],
     );
     return MergeSemantics(
@@ -275,9 +276,9 @@ class _ContinueCard extends StatelessWidget {
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Text(label.title, style: theme.textTheme.titleMedium),
+                    mediaText(label.title, style: theme.textTheme.titleMedium),
                     if (label.detail case final detail?)
-                      Text(detail, style: theme.textTheme.bodySmall?.copyWith(color: colors.onSurfaceVariant)),
+                      mediaText(detail, style: theme.textTheme.bodySmall?.copyWith(color: colors.onSurfaceVariant)),
                   ],
                 ),
               ),

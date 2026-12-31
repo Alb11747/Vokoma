@@ -9,6 +9,7 @@ import '../../engine/browser_engine.dart';
 import '../../platform/web_page.dart';
 import '../../sync/watch_state.dart';
 import '../../sync/watch_store.dart';
+import '../media_text.dart';
 import 'web_library_rows.dart';
 import 'web_player_screen.dart';
 import 'web_watch.dart';
@@ -172,7 +173,7 @@ class _WebLibraryScreenState extends State<WebLibraryScreen> {
           // The rows leave out the series or channel because it is here. Two
           // lines and no name of the library keep it readable on a phone.
           toolbarHeight: 68,
-          title: Text(
+          title: mediaText(
             root == null
                 ? 'Vokoma'
                 : _folders.isEmpty
@@ -246,7 +247,7 @@ class _WebLibraryScreenState extends State<WebLibraryScreen> {
     const _Heading('Library'),
     if (roots.isEmpty) const ListTile(title: Text('The server has no media folders.')),
     for (final r in roots)
-      ListTile(leading: const Icon(Icons.video_library_outlined), title: Text(r.name), onTap: () => _openRoot(r)),
+      ListTile(leading: const Icon(Icons.video_library_outlined), title: mediaText(r.name), onTap: () => _openRoot(r)),
   ]);
 
   Widget _entryList(MediaRoot root, Listing listing) {
@@ -265,7 +266,7 @@ class _WebLibraryScreenState extends State<WebLibraryScreen> {
             itemBuilder: (context, i) => switch (listing.entries[i]) {
               FolderEntry(:final name) => ListTile(
                 leading: const Icon(Icons.folder_outlined),
-                title: Text(name),
+                title: mediaText(name),
                 onTap: () => _openFolder(name),
               ),
               final FileEntry file => FileRow(

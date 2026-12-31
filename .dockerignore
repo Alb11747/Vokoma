@@ -34,6 +34,8 @@
 !apps/client/build/web/assets/FontManifest.json
 !apps/client/build/web/assets/fonts/*.otf
 !apps/client/build/web/assets/fonts/fallback/Roboto-Regular.ttf
+!apps/client/build/web/assets/japanese/regular.woff2
+!apps/client/build/web/assets/japanese/NOTICES
 !apps/client/build/web/assets/packages/media_kit/assets/web/hls*.js
 !apps/client/build/web/assets/packages/wakelock_plus/assets/no_sleep.js
 !apps/client/build/web/assets/shaders/*.frag
