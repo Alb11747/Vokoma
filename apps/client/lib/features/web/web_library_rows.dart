@@ -17,11 +17,15 @@ final _recording = RegExp(r'^\[(\d{4}-\d\d-\d\dT\d\d)-(\d\d)-(\d\d\.\d{3}Z)\] ([
 
 /// [full] keeps everything that tells two files of the same video apart: the
 /// whole name of an episode, the second and the file type of a recording.
-MediaLabel labelOf(String name, {SeriesInfo? series, bool withSeries = true, bool full = false}) {
+MediaLabel labelOf(String name, {SeriesInfo? series, String? displayTitle, bool withSeries = true, bool full = false}) {
   final stem = name.replaceFirst(_extension, '');
   if (series != null) {
     return (
-      title: [if (withSeries || series.details == null) series.title, ?series.details].join(' · '),
+      // A correction can disagree with the folder. The filename still uses the parsed title.
+      title: [
+        if (displayTitle != null || withSeries || series.details == null) displayTitle ?? series.title,
+        ?series.details,
+      ].join(' · '),
       detail: full ? name : _withoutSeries(stem, series),
     );
   }
@@ -67,7 +71,7 @@ String? _withoutSeries(String stem, SeriesInfo series) {
 List<MediaLabel> folderLabels(List<FileEntry> files, {required bool isRoot}) {
   final withSeries = isRoot || {for (final f in files) ?f.series?.title}.length > 1;
   MediaLabel label(FileEntry f, {bool full = false}) =>
-      labelOf(f.name, series: f.series, withSeries: withSeries, full: full);
+      labelOf(f.name, series: f.series, displayTitle: f.displayTitle, withSeries: withSeries, full: full);
   // Versions of an episode are the same one even if the rest of the name differs.
   Object identity(FileEntry f) => f.series == null ? label(f) : label(f).title;
   final counts = <Object, int>{};

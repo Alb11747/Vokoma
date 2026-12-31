@@ -19,13 +19,14 @@ const longTitle = 'Coastal railway megaproject with viewers: rebuilding the harb
 SeriesInfo series(num? episode, {String title = 'Azure Line', int? season = 1, String? special}) =>
     SeriesInfo(title: title, season: season, episode: episode, special: special);
 
-FileEntry file(String name, {SeriesInfo? series, String? id}) => FileEntry(
+FileEntry file(String name, {SeriesInfo? series, String? id, String? displayTitle}) => FileEntry(
   name,
   fileId: 'f-${id ?? name}',
   itemId: id ?? name,
   sizeBytes: 1200000000,
   duration: const Duration(minutes: 24),
   series: series,
+  displayTitle: displayTitle,
 );
 
 WatchItem state(
@@ -115,6 +116,20 @@ void main() {
       expect(text(labelOf('Part 2.5')), 'Part 2.5');
     });
 
+    test('different parsed series with the same corrected episode label keep full filenames', () {
+      final files = [
+        file('[North] Azure Line - 04.mkv', series: series(4), displayTitle: 'The Tidewater Express'),
+        file(
+          '[South] Blue Rail - 04.mp4',
+          series: series(4, title: 'Blue Rail'),
+          displayTitle: 'The Tidewater Express',
+        ),
+      ];
+      expect(folderLabels(files, isRoot: false).map(text), [
+        for (final f in files) 'The Tidewater Express · Season 1 · Episode 4 | ${f.name}',
+      ]);
+    });
+
     test('files of one folder never look the same', () {
       List<String> labels(List<FileEntry> files, {bool isRoot = false}) =>
           folderLabels(files, isRoot: isRoot).map(text).toList();
@@ -157,6 +172,7 @@ void main() {
     engines = [];
   });
 
+  String? savedTitle;
   Map<String, Object?> entry(FileEntry f) => {
     'type': 'file',
     'name': f.name,
@@ -165,6 +181,7 @@ void main() {
     'sizeBytes': f.sizeBytes,
     'durationMs': f.duration!.inMilliseconds,
     if (f.series != null) 'series': f.series,
+    'displayTitle': ?savedTitle,
   };
 
   Future<void> start(
@@ -232,6 +249,18 @@ void main() {
       await tester.pumpAndSettle();
     }
   }
+
+  testWidgets('reload shows a correction even in a single-series folder and strips the parsed prefix', (tester) async {
+    await start(tester);
+    await openEpisodes(tester);
+    expect(find.text('Season 1 · Episode 4'), findsOneWidget);
+    savedTitle = 'The Tidewater Express';
+    addTearDown(() => savedTitle = null);
+    await tester.tap(find.byTooltip('Reload'));
+    await tester.pumpAndSettle();
+    expect(find.text('The Tidewater Express · Season 1 · Episode 4'), findsOneWidget);
+    expect(find.text('Summer Freight (BD 1080p HEVC 10bit FLAC) [A1B2C3D4]'), findsOneWidget);
+  });
 
   testWidgets('continues the right version in the right folder', (tester) async {
     watch.items.value = [
