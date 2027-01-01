@@ -127,9 +127,11 @@ class _Card extends StatelessWidget {
                 ],
               ),
               const SizedBox(height: 6),
+              if (item.displayTitle case final title?)
+                Text(title, maxLines: 1, overflow: TextOverflow.ellipsis, style: theme.textTheme.titleSmall),
               Text(
-                item.name,
-                maxLines: 3,
+                item.identifyingName,
+                maxLines: item.displayTitle == null ? 3 : 2,
                 overflow: TextOverflow.ellipsis,
                 style: theme.textTheme.titleSmall?.copyWith(color: missing ? faded : null),
               ),

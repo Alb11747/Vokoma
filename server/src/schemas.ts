@@ -341,6 +341,13 @@ export const changeSchema = z
   );
 export type Change = z.infer<typeof changeSchema>;
 export const syncRequestSchema = z.object({
+  titleRevision: z
+    .string()
+    .nullable()
+    .optional()
+    .describe(
+      "Omit to skip anime titles. Send null initially, then the last committed title revision.",
+    ),
   since: z
     .int()
     .min(0)
@@ -397,6 +404,22 @@ export const syncItemSchema = z.object({
 });
 export type SyncItem = z.infer<typeof syncItemSchema>;
 export const syncResponseSchema = z.object({
+  titleRevision: z
+    .string()
+    .optional()
+    .describe("Current revision on every opted-in page."),
+  animeTitles: z
+    .array(
+      z.object({
+        seriesKey: z.string(),
+        season: z.number().nullable(),
+        title: z.string(),
+      }),
+    )
+    .optional()
+    .describe(
+      "Complete replacement on revision mismatch, including an empty list after the last clear. Null season means unknown.",
+    ),
   serverTime: z
     .number()
     .describe("The server's clock. All times in the answer are in this clock."),

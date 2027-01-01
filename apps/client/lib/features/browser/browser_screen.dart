@@ -477,7 +477,7 @@ class _BrowserScreenState extends State<BrowserScreen> {
             save: (title) => widget.api.setAnimeTitle(file, title),
           ),
         );
-        if (mounted && saved == true) _reload();
+        if (mounted && saved == true) _retry();
       case _FileAction.benchmark:
         startBenchmark(context, widget.api, [BenchFile.of(root.id, folder, file)]);
       case _FileAction.markWatched || _FileAction.markUnwatched:

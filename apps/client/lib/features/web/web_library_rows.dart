@@ -263,7 +263,12 @@ class _ContinueCard extends StatelessWidget {
     final colors = theme.colorScheme;
     final missing = item.file == null;
     // Nothing around a card shows which version of a video this is.
-    final label = labelOf(item.file?.name ?? item.name, series: item.series, full: true);
+    final label = labelOf(
+      item.file?.name ?? item.name,
+      series: item.labelSeries,
+      displayTitle: item.displayTitle,
+      full: true,
+    );
     return Card.filled(
       margin: EdgeInsets.zero,
       clipBehavior: Clip.antiAlias,

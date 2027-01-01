@@ -53,6 +53,7 @@ void main() {
     String kind,
     List<Map<String, Object?>> entries, {
     http.Response Function(http.Request)? edit,
+    VoidCallback? onSync,
     String folder = '',
   }) async {
     SharedPreferences.setMockInitialValues({});
@@ -77,6 +78,7 @@ void main() {
         ..session = StoredSession(server: Uri.https('media.example'), refreshToken: 'r', deviceId: 'd', username: null),
       client: MockClient((request) async {
         if (request.url.path == '/api/anime-title' && edit != null) return edit(request);
+        if (request.url.path == '/api/sync') onSync?.call();
         final answer = answers[request.url.path];
         if (answer == null) throw http.ClientException('offline');
         return http.Response.bytes(
@@ -189,11 +191,13 @@ void main() {
         },
     ];
     var attempts = 0;
+    final syncAttempts = <int>[];
     final sync = await openFolder(
       tester,
       'anime',
       entries,
       folder: 'Winter',
+      onSync: () => syncAttempts.add(attempts),
       edit: (request) {
         expect(request.method, 'PUT');
         expect(request.headers['Authorization'], 'Bearer a');
@@ -237,6 +241,7 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('Sky'), findsNWidgets(2));
     expect(attempts, 3);
+    expect(syncAttempts, containsAllInOrder([2, 3]));
     await leave(tester, sync);
   });
 

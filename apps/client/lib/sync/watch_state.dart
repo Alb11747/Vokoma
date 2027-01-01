@@ -56,6 +56,8 @@ class WatchItem {
     this.place,
     this.file,
     this.series,
+    this.provisionalSeries,
+    this.displayTitle,
     this.durationMs,
     this.position,
     this.watched = false,
@@ -103,6 +105,11 @@ class WatchItem {
   /// The file on the server. Null when it is deleted or its disk is away.
   final FileEntry? file;
   final SeriesInfo? series;
+  final SeriesInfo? provisionalSeries;
+  final String? displayTitle;
+
+  SeriesInfo? get labelSeries => displayTitle == null ? series : series ?? provisionalSeries;
+  String get identifyingName => displayTitle == null ? name : [?labelSeries?.details, name].join(' · ');
   final int? durationMs;
   final ({int ms, int at})? position;
   final bool watched;
@@ -211,6 +218,8 @@ WatchItem applyChanges(WatchItem item, Iterable<Change> changes, {int clockOffse
     place: item.place,
     file: item.file,
     series: item.series,
+    provisionalSeries: item.provisionalSeries,
+    displayTitle: item.displayTitle,
     durationMs: duration,
     position: position,
     watched: marked != null || (item.watched && !newReset),
