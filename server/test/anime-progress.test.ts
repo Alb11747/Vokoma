@@ -577,3 +577,34 @@ test("a 2xx write with a stale verification read blocks without replaying and co
     ["GET", "PATCH", "GET", "GET", "GET"],
   );
 });
+
+test("entry missing on verification after a successful write blocks without replaying", async () => {
+  const { run, request, data, calls } = fake();
+  const result = await run({
+    request: async (req) => {
+      const response = await request(req);
+      if (req.method === "PATCH") data.my_list_status = null;
+      return response;
+    },
+  });
+  assert.deepEqual(result, {
+    kind: "blocked",
+    reason: "removed",
+    lastCount: 2,
+  });
+  assert.ok("lastCount" in result);
+  assert.deepEqual(
+    calls.map((c) => c.method),
+    ["GET", "PATCH", "GET"],
+  );
+
+  assert.deepEqual(await run({ lastCount: result.lastCount }), {
+    kind: "blocked",
+    reason: "removed",
+    lastCount: 2,
+  });
+  assert.deepEqual(
+    calls.map((c) => c.method),
+    ["GET", "PATCH", "GET", "GET"],
+  );
+});
