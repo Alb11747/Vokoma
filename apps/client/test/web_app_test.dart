@@ -44,6 +44,7 @@ class FailingEngine extends FakeEngine implements BrowserEngine {
   Duration? fileTimeOffset;
   MediaDetails? details;
   bool expectedPlay = false;
+  int openAttempts = 0;
 
   @override
   EngineState get state => failed ? EngineState.idle : super.state;
@@ -58,6 +59,7 @@ class FailingEngine extends FakeEngine implements BrowserEngine {
     MediaDetails? details,
     Duration timeout = BrowserEngine.openTimeout,
   }) {
+    openAttempts++;
     expect(httpHeaders, isEmpty);
     expect(play, expectedPlay);
     this.details = details;
@@ -288,11 +290,14 @@ void main() {
     final engine = await openVideo(tester);
     await tester.tap(find.byTooltip('Play'));
     await tester.tap(find.byTooltip('Back'));
-    await tester.pumpAndSettle();
+    await tester.pump();
     start.complete(const Duration(seconds: 42));
     await tester.pump();
+    expect(engine.disposed, isFalse, reason: 'the route is still animating out');
+    expect(engine.openAttempts, 0);
+    await tester.pumpAndSettle();
     expect(engine.disposed, isTrue);
-    expect(engine.calls, isEmpty);
+    expect(engine.openAttempts, 0);
   });
 
   testWidgets('browses to a file and plays it on a click', (tester) async {

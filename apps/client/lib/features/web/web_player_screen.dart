@@ -128,10 +128,16 @@ class _WebPlayerScreenState extends State<WebPlayerScreen> {
     unawaited(_open());
   }
 
-  @override
-  void dispose() {
+  void _cancelOpen() {
     _attempt++;
     _check?.complete();
+    _check = null;
+    _playWhenReady = false;
+  }
+
+  @override
+  void dispose() {
+    _cancelOpen();
     _hideTimer?.cancel();
     for (final s in _subscriptions) {
       unawaited(s.cancel());
@@ -348,7 +354,18 @@ class _WebPlayerScreenState extends State<WebPlayerScreen> {
   }
 
   @override
-  Widget build(BuildContext context) => Scaffold(
+  Widget build(BuildContext context) => PopScope(
+    onPopInvokedWithResult: (didPop, _) {
+      // The route stays mounted during the reverse animation. Cancel both
+      // the lookup and any Play already handed to a loading engine.
+      if (!didPop) return;
+      _cancelOpen();
+      if (!_opened) unawaited(_engine.pause());
+    },
+    child: _player(),
+  );
+
+  Widget _player() => Scaffold(
     backgroundColor: Colors.black,
     body: Focus(
       autofocus: true,

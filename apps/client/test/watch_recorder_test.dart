@@ -52,6 +52,36 @@ void main() {
     });
   });
 
+  test('a successful stationary back step creates no history or sync', () {
+    withVideo((async, video) {
+      video.controller.step(forward: false);
+      video.engine.finishStep();
+      async.flushMicrotasks();
+      video.engine.positions.add(video.engine.position);
+      async.elapse(WatchRecorder.settleTime);
+      video.recorder.saveAndSend();
+      expect(video.item, isNull);
+      expect(video.sync.calls, 0);
+    });
+  });
+
+  test('a delayed paused step sample saves only after the position moves', () {
+    withVideo((async, video) {
+      video.controller.step(forward: false);
+      video.engine.finishStep();
+      async.elapse(WatchRecorder.settleTime);
+      expect(video.item, isNull);
+      expect(video.sync.calls, 0);
+      video.engine
+        ..position = const Duration(milliseconds: 59960)
+        ..positions.add(const Duration(milliseconds: 59960));
+      async.elapse(WatchRecorder.settleTime);
+      expect(video.item!.position!.ms, 59960);
+      expect(video.item!.ranges, isEmpty);
+      expect(video.sync.calls, 1);
+    });
+  });
+
   test('playing saves every 5 s and sends every 30 s', () {
     withVideo((async, video) {
       video.play(seconds: 14);
