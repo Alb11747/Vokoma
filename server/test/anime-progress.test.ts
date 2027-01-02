@@ -608,3 +608,112 @@ test("entry missing on verification after a successful write blocks without repl
     ["GET", "PATCH", "GET", "GET"],
   );
 });
+
+test("omitted list status blocks without writing and retains count on verification", async () => {
+  for (const [lastCount, reason] of [
+    [undefined, "not-listed"],
+    [1, "removed"],
+  ] as const) {
+    const { run, request, calls } = fake();
+    const result = await run({
+      lastCount,
+      request: async (req) => {
+        await request(req);
+        return { status: 200, data: { id: 42, num_episodes: 3 } };
+      },
+    });
+    assert.deepEqual(result, { kind: "blocked", reason, lastCount });
+    assert.deepEqual(
+      calls.map((c) => c.method),
+      ["GET"],
+    );
+  }
+
+  const { run, request, calls } = fake();
+  let wrote = false;
+  const verified = await run({
+    request: async (req) => {
+      const response = await request(req);
+      if (req.method === "PATCH") {
+        wrote = true;
+        return response;
+      }
+      if (wrote) return { status: 200, data: { id: 42, num_episodes: 3 } };
+      return response;
+    },
+  });
+  assert.deepEqual(verified, {
+    kind: "blocked",
+    reason: "removed",
+    lastCount: 2,
+  });
+  assert.deepEqual(
+    calls.map((c) => c.method),
+    ["GET", "PATCH", "GET"],
+  );
+});
+
+test("null list status is rejected without writing and retains count on verification", async () => {
+  const initial = fake();
+  assert.deepEqual(
+    await initial.run({
+      lastCount: 1,
+      request: async (req) => {
+        await initial.request(req);
+        return {
+          status: 200,
+          data: {
+            id: 42,
+            num_episodes: 3,
+            my_list_status: {
+              status: null,
+              num_episodes_watched: 0,
+              is_rewatching: false,
+            },
+          },
+        };
+      },
+    }),
+    { kind: "blocked", reason: "invalid-response", lastCount: 1 },
+  );
+  assert.deepEqual(
+    initial.calls.map((c) => c.method),
+    ["GET"],
+  );
+
+  const { run, request, calls } = fake();
+  let wrote = false;
+  const verified = await run({
+    request: async (req) => {
+      const response = await request(req);
+      if (req.method === "PATCH") {
+        wrote = true;
+        return response;
+      }
+      if (wrote) {
+        return {
+          status: 200,
+          data: {
+            id: 42,
+            num_episodes: 3,
+            my_list_status: {
+              status: null,
+              num_episodes_watched: 2,
+              is_rewatching: false,
+            },
+          },
+        };
+      }
+      return response;
+    },
+  });
+  assert.deepEqual(verified, {
+    kind: "blocked",
+    reason: "invalid-response",
+    lastCount: 2,
+  });
+  assert.deepEqual(
+    calls.map((c) => c.method),
+    ["GET", "PATCH", "GET"],
+  );
+});
