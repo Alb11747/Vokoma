@@ -18,6 +18,7 @@ class WatchRecorder {
     // Read before subscribing so a storage error cannot strand listeners.
     _showRanges();
     _controller.onSeek = _onSeek;
+    _controller.onStep = _onStep;
     _controller.seekTarget.addListener(_landed);
     _subscriptions = [
       engine.positionStream.listen((position) {
@@ -127,6 +128,13 @@ class WatchRecorder {
 
   void _landed() {
     if (_transport != null && _controller.seekTarget.value == null) save();
+  }
+
+  void _onStep() {
+    if (!_live) return;
+    _touched = true;
+    // The position sample may already have arrived before the step completed.
+    _saveSoon();
   }
 
   void _onSeek(Duration from, Duration to, {required bool scrubbing}) {
@@ -245,6 +253,7 @@ class WatchRecorder {
     _recording = false;
     _controller.seekTarget.removeListener(_landed);
     _controller.onSeek = null;
+    _controller.onStep = null;
     _settle?.cancel();
     _stopTimers();
     for (final s in _subscriptions) {

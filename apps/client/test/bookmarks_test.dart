@@ -56,6 +56,7 @@ void main() {
     WidgetTester tester, {
     Size size = const Size(800, 600),
     bool stream = false,
+    bool play = false,
     MediaPlace? place,
   }) async {
     tester.view
@@ -75,7 +76,7 @@ void main() {
           itemId: 'i1',
           place: place,
           start: const Duration(minutes: 5),
-          play: false,
+          play: play,
         ),
       ),
     );
@@ -83,6 +84,26 @@ void main() {
     await tester.pump(const Duration(seconds: 1));
     // Leaves no timers behind.
     addTearDown(sync.close);
+  }
+
+  for (final play in [true, false]) {
+    testWidgets('offline open failure offers Back and retries at the requested position with play=$play', (
+      tester,
+    ) async {
+      engine.throwOnOpen = true;
+      await open(tester, play: play);
+      expect(find.byType(CannotPlayPanel), findsOneWidget);
+      expect(find.text('Back'), findsOneWidget);
+      expect(find.byType(SnackBar), findsNothing);
+      engine.throwOnOpen = false;
+      await tester.tap(find.text('Try again'));
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 1));
+      expect(find.byType(CannotPlayPanel), findsNothing);
+      expect(engine.calls.where((c) => c == 'open Episode 1.mkv 300'), hasLength(2));
+      expect(engine.playing, play);
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
   }
 
   Future<void> openPanel(WidgetTester tester) async {

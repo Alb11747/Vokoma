@@ -523,7 +523,7 @@ class WebEngine implements BrowserEngine, SubtitlePlayback, TransportPlayback {
     final source = _source;
     final video = source?.video;
     // So that a second press takes the first one back.
-    if (source != null && source.route is _Copy && !source.opening.done.isCompleted) return source.opening.play;
+    if (source != null && source.route is! _Direct && !source.opening.done.isCompleted) return source.opening.play;
     return video != null && !video.paused && !video.ended;
   }
 

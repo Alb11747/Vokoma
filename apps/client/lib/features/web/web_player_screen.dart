@@ -92,8 +92,8 @@ class _WebPlayerScreenState extends State<WebPlayerScreen> {
   Duration? _resumeAt;
   VoidCallback? _closeWatch;
 
-  /// Ends the question to the server that comes before opening. Null once the
-  /// engine has the file.
+  /// Covers the resume lookup and any conversion check. Once the engine
+  /// has the file, send gestures straight to it for browser activation.
   Completer<void>? _check;
 
   /// Play or Pause pressed during [_check], for the engine.
@@ -161,11 +161,11 @@ class _WebPlayerScreenState extends State<WebPlayerScreen> {
     // Pictures must come within one time limit, however many steps it takes.
     final waited = Stopwatch()..start();
     _check?.complete();
-    final check = _check = _mayConvert ? Completer<void>() : null;
+    final check = _check = Completer<void>();
     final answer =
-        check == null
-              ? null
-              : widget.api.details(widget.file.fileId, conversion: true, subtitles: _maySubtitle, abort: check.future)
+        _mayConvert
+              ? widget.api.details(widget.file.fileId, conversion: true, subtitles: _maySubtitle, abort: check.future)
+              : null
           ?..ignore();
     MediaDetails? details;
     _playWhenReady = false;
@@ -183,7 +183,8 @@ class _WebPlayerScreenState extends State<WebPlayerScreen> {
     _update();
     try {
       if (answer == null) {
-        await _engine.open(_uri, fileName: widget.file.name, play: false, start: start);
+        _check = null;
+        await _engine.open(_uri, fileName: widget.file.name, play: _playWhenReady, start: start);
       } else {
         final json = await answer.timeout(BrowserEngine.openTimeout - waited.elapsed);
         if (attempt != _attempt) return;
