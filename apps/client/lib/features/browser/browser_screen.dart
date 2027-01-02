@@ -93,6 +93,7 @@ class _BrowserScreenState extends State<BrowserScreen> {
     };
     final key = jsonEncode([
       _groupGeneration,
+      _store.watchRevision,
       widget.sync.result.value == SyncResult.failed,
       for (final i in candidates)
         if (ids.contains(i.itemId))
