@@ -1178,6 +1178,158 @@ void main() {
     await leave(tester);
   });
 
+  testWidgets('syncing marks on sibling recordings without positions refreshes Continue without refetching on no-ops', (
+    tester,
+  ) async {
+    const folder = MediaPlace('r1', '', kind: 'stream');
+    String name(int i) => '[2026-01-01T00-0$i-00.000Z] sample - part.ts';
+    FileEntry entry(int i) => FileEntry(name(i), fileId: 'f-i$i', itemId: 'i$i', sizeBytes: 100);
+    final first = WatchItem(
+      itemId: 'i0',
+      name: name(0),
+      place: folder,
+      file: entry(0),
+      durationMs: 60000,
+      position: (ms: 20000, at: 100),
+    );
+    var syncedItems = <WatchItem>[first];
+    var complete = false;
+    var broadcastCalls = 0;
+    answers['/api/sync'] = () => answer(syncedItems);
+    answers['/api/roots'] = () => {
+      'roots': [
+        {'id': 'r1', 'name': 'Recordings', 'kind': 'stream'},
+      ],
+    };
+    answers['/api/roots/r1/entries'] = () => {
+      'path': '',
+      'entries': [
+        for (var i = 0; i < 3; i++)
+          {'type': 'file', 'name': name(i), 'fileId': 'f-i$i', 'itemId': 'i$i', 'sizeBytes': 100},
+      ],
+    };
+    answers['/api/items/i0/broadcast'] = () {
+      broadcastCalls++;
+      return {
+        'revision': 'same',
+        'durationMs': 180000,
+        'watched': complete,
+        'parts': [
+          for (var i = 0; i < 3; i++) {'itemId': 'i$i', 'fileId': 'f-i$i', 'offsetMs': i * 60000, 'durationMs': 60000},
+        ],
+      };
+    };
+
+    await start(tester, open: false);
+    expect(find.text('Continue'), findsOneWidget);
+    expect(broadcastCalls, 1);
+
+    // A no-op sync must not refetch broadcast metadata.
+    syncedItems = const [];
+    await running!.sync();
+    await tester.pumpAndSettle();
+    expect(broadcastCalls, 1);
+
+    // Marking one sibling watched leaves the unfinished broadcast visible.
+    await tester.tap(find.widgetWithText(ListTile, 'Recordings'));
+    await tester.pumpAndSettle();
+    syncedItems = [
+      WatchItem(itemId: 'i1', name: name(1), place: folder, file: entry(1), watched: true, markedWatchedAt: 200),
+    ];
+    await tester.longPress(find.text(name(1)));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Mark watched'));
+    await tester.pumpAndSettle();
+    expect(broadcastCalls, 2);
+    await tester.tap(find.byIcon(Icons.arrow_back));
+    await tester.pumpAndSettle();
+    expect(find.text('Continue'), findsOneWidget);
+
+    // Marking the final sibling watched hides the completed broadcast.
+    await tester.tap(find.widgetWithText(ListTile, 'Recordings'));
+    await tester.pumpAndSettle();
+    complete = true;
+    syncedItems = [
+      WatchItem(itemId: 'i2', name: name(2), place: folder, file: entry(2), watched: true, markedWatchedAt: 300),
+    ];
+    await tester.longPress(find.text(name(2)));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Mark watched'));
+    await tester.pumpAndSettle();
+    expect(broadcastCalls, 3);
+    await tester.tap(find.byIcon(Icons.arrow_back));
+    await tester.pumpAndSettle();
+    expect(find.text('Continue'), findsNothing);
+
+    // Marking a sibling unwatched brings the broadcast back to Continue.
+    await tester.tap(find.widgetWithText(ListTile, 'Recordings'));
+    await tester.pumpAndSettle();
+    complete = false;
+    syncedItems = [
+      WatchItem(itemId: 'i2', name: name(2), place: folder, file: entry(2), watched: false, markedUnwatchedAt: 400),
+    ];
+    await tester.longPress(find.text(name(2)));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Mark unwatched'));
+    await tester.pumpAndSettle();
+    expect(broadcastCalls, 4);
+    await tester.tap(find.byIcon(Icons.arrow_back));
+    await tester.pumpAndSettle();
+    expect(find.text('Continue'), findsOneWidget);
+    await leave(tester);
+  });
+
+  testWidgets('startup auto-open refreshes stale broadcast discovery after queued sibling mark syncs', (tester) async {
+    const folder = MediaPlace('r1', '', kind: 'stream');
+    String name(int i) => '[2026-01-01T00-0$i-00.000Z] sample - part.ts';
+    FileEntry entry(int i) => FileEntry(name(i), fileId: 'f-i$i', itemId: 'i$i', sizeBytes: 100);
+    final first = WatchItem(
+      itemId: 'i0',
+      name: name(0),
+      place: folder,
+      file: entry(0),
+      durationMs: 60000,
+      position: (ms: 20000, at: 100),
+    );
+    store
+      ..apply(answer([first]), sent: const [], clockOffset: 0)
+      ..remember('i1', entry(1), folder)
+      ..mark('i1', watched: true);
+
+    var complete = false;
+    var broadcastCalls = 0;
+    final syncGate = Completer<Object?>();
+    answers['/api/sync'] = () => syncGate.future;
+    answers['/api/items/i0/broadcast'] = () {
+      broadcastCalls++;
+      return {
+        'revision': 'same',
+        'durationMs': 120000,
+        'watched': complete,
+        'parts': [
+          for (var i = 0; i < 2; i++) {'itemId': 'i$i', 'fileId': 'f-i$i', 'offsetMs': i * 60000, 'durationMs': 60000},
+        ],
+      };
+    };
+
+    await start(tester);
+    expect(broadcastCalls, 1, reason: 'initial discovery ran before startup sync settled');
+    expect(player, findsNothing);
+
+    complete = true;
+    syncGate.complete(
+      answer([
+        WatchItem(itemId: 'i1', name: name(1), place: folder, file: entry(1), watched: true, markedWatchedAt: 200),
+      ]),
+    );
+    await tester.pumpAndSettle();
+
+    expect(broadcastCalls, 2);
+    expect(player, findsNothing);
+    expect(find.text('Continue'), findsNothing);
+    await leave(tester);
+  });
+
   testWidgets('file lists show progress and the watched mark, and the menu changes it', (tester) async {
     answers['/api/roots'] = () => {
       'roots': [
