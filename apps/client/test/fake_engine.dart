@@ -106,6 +106,7 @@ class FakeEngine implements PlayerEngine {
 
   /// False without a connection: an opened file never gets its tracks.
   bool opens = true;
+  bool throwOnOpen = false;
 
   /// Opens at once, as an engine that has read the file.
   @override
@@ -121,6 +122,10 @@ class FakeEngine implements PlayerEngine {
     this.uri = uri;
     position = reportsStart ? start : Duration.zero;
     tracks = const [];
+    if (throwOnOpen) {
+      errors.add('Decoder failed');
+      throw StateError('Open failed');
+    }
     if (!opens) return;
     tracks = [
       const MediaTrack(id: '1', kind: TrackKind.video),

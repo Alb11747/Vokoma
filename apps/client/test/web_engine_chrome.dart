@@ -135,6 +135,15 @@ void main() {
     expect(errors, isEmpty);
   });
 
+  test('a second toggle cancels queued Play while checking a TS file', () async {
+    await engine.setMuted(true);
+    final opening = engine.open(Uri.base.resolve('/renamed/content'), fileName: 'renamed.ts', play: true);
+    expect(engine.playing, isTrue);
+    await engine.playOrPause();
+    await opening;
+    expect(engine.playing, isFalse);
+  });
+
   test('keeps Play that comes while a wrong .ts name is checked', () async {
     await engine.setMuted(true);
     final opening = engine.open(Uri.base.resolve('/renamed/content'), fileName: 'renamed.ts', play: false);

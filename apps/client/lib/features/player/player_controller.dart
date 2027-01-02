@@ -94,6 +94,9 @@ class PlayerController {
   /// passes on the seek bar ([scrubbing]).
   void Function(Duration from, Duration to, {required bool scrubbing})? onSeek;
 
+  /// Called when the engine confirms a frame step.
+  ValueChanged<Duration>? onStep;
+
   /// Where a seek is going until it has ended, so the seek bar shows the new
   /// place at once. Without a connection it stays.
   final seekTarget = ValueNotifier<Duration?>(null);
@@ -299,7 +302,9 @@ class PlayerController {
     try {
       while (_steps.isNotEmpty) {
         final forward = _steps.removeFirst();
-        await (forward ? engine.stepForward() : engine.stepBackward());
+        final from = actualPosition;
+        final shown = await (forward ? engine.stepForward() : engine.stepBackward());
+        if (shown && !_disposed && !switching) onStep?.call(from);
       }
     } catch (_) {
       // The engine rejects commands once it is disposed.

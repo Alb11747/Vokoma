@@ -43,6 +43,8 @@ class FailingEngine extends FakeEngine implements BrowserEngine {
   @override
   Duration? fileTimeOffset;
   MediaDetails? details;
+  bool expectedPlay = false;
+  int openAttempts = 0;
 
   @override
   EngineState get state => failed ? EngineState.idle : super.state;
@@ -57,8 +59,9 @@ class FailingEngine extends FakeEngine implements BrowserEngine {
     MediaDetails? details,
     Duration timeout = BrowserEngine.openTimeout,
   }) {
+    openAttempts++;
     expect(httpHeaders, isEmpty);
-    expect(play, isFalse);
+    expect(play, expectedPlay);
     this.details = details;
     return super.open(uri, fileName: fileName, play: play, start: start);
   }
@@ -75,6 +78,7 @@ class FailingEngine extends FakeEngine implements BrowserEngine {
 class FakeWatch extends WebWatch {
   final calls = <String>[];
   FailingEngine? engine;
+  Completer<Duration>? start;
   final lifecycle = <String>[];
 
   @override
@@ -87,7 +91,8 @@ class FakeWatch extends WebWatch {
   void listed(MediaPlace place, Iterable<FileEntry> files) =>
       calls.add('listed ${place.rootId} ${place.folder} ${files.length}');
   @override
-  Future<Duration> startOf(FileEntry file, MediaPlace place) async => const Duration(seconds: 42);
+  Future<Duration> startOf(FileEntry file, MediaPlace place) =>
+      start?.future ?? Future.value(const Duration(seconds: 42));
   @override
   VoidCallback? opened(PlayerController controller, FileEntry file, MediaPlace place) {
     calls.add('opened at ${controller.position.inSeconds}');
@@ -173,7 +178,13 @@ void main() {
     await start(tester);
     for (final name in ['Shows', 'A & B', 'Episode 1']) {
       await tester.tap(find.text(name));
-      await tester.pumpAndSettle();
+      if (name == 'Episode 1' && watch.start != null) {
+        // The spinner runs until the test releases the resume lookup.
+        await tester.pump();
+        await tester.pump(const Duration(seconds: 1));
+      } else {
+        await tester.pumpAndSettle();
+      }
     }
     return engines.single;
   }
@@ -256,6 +267,37 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('Shows'), findsOneWidget);
     expect(deviceId, 'browser-1');
+  });
+
+  for (final cancel in [false, true]) {
+    testWidgets('Play during resume lookup reaches the engine unless toggled off (cancel=$cancel)', (tester) async {
+      final start = watch.start = Completer<Duration>();
+      final engine = await openVideo(tester);
+      await tester.tap(find.byTooltip('Play'));
+      await tester.pump();
+      expect(find.byTooltip('Pause'), findsOneWidget);
+      if (cancel) await tester.sendKeyEvent(LogicalKeyboardKey.space);
+      expect(engine.calls, isEmpty);
+      engine.expectedPlay = !cancel;
+      start.complete(const Duration(seconds: 42));
+      await tester.pumpAndSettle();
+      expect(engine.calls, ['open Episode 1.mp4 42']);
+    });
+  }
+
+  testWidgets('leaving during resume lookup discards queued Play', (tester) async {
+    final start = watch.start = Completer<Duration>();
+    final engine = await openVideo(tester);
+    await tester.tap(find.byTooltip('Play'));
+    await tester.tap(find.byTooltip('Back'));
+    await tester.pump();
+    start.complete(const Duration(seconds: 42));
+    await tester.pump();
+    expect(engine.disposed, isFalse, reason: 'the route is still animating out');
+    expect(engine.openAttempts, 0);
+    await tester.pumpAndSettle();
+    expect(engine.disposed, isTrue);
+    expect(engine.openAttempts, 0);
   });
 
   testWidgets('browses to a file and plays it on a click', (tester) async {

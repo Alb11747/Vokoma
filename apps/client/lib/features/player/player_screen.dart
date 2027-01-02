@@ -179,6 +179,9 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
   /// Set until an opened file has its tracks and plays.
   ({Duration position, bool play})? _pending;
 
+  // A failed open has its own panel. Show decoder warnings only if it succeeds.
+  String? _openingError;
+
   /// The phone has no network. Elsewhere this is not known.
   bool _offline = false;
 
@@ -581,6 +584,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     final opening = ++_opening;
     final cancel = _cancelOpen = Completer<void>();
     bool outdated() => !mounted || opening != _opening || request != _controller.pendingSwitch;
+    _openingError = null;
     if (request == null) _pending = (position: position, play: play);
     _syncNumpad();
     _uri = null;
@@ -674,6 +678,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
         resume = _pending!.play;
         _pending = null;
         _recorder.start();
+        if (_openingError case final message?) _showError(message);
       }
       _syncNumpad();
       final positionFromSync = _deferredPosition;
@@ -685,13 +690,15 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
         _considerPosition(positionFromSync);
       }
     } catch (error) {
-      debugPrint('Could not open the file: $error');
-      if (mounted && opening == _opening) {
-        if (_timeline != null) {
-          _block(_Hold.failed);
-        } else {
-          _showError('Could not open this video.');
-        }
+      if (!mounted || opening != _opening) return;
+      debugPrint('Could not open the file: ${error.runtimeType}');
+      if (_timeline != null) {
+        _block(_Hold.failed);
+      } else if (_pending != null) {
+        // Keep the requested start and play intent until Retry, even offline.
+        _block(_broken ? _Hold.lost : _Hold.failed);
+      } else {
+        _showError('Could not open this video.');
       }
     } finally {
       if (_cancelOpen == cancel) _cancelOpen = null;
@@ -875,7 +882,12 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     // [_checkConnection] shows it in plain words, unless it was only short.
     if (_broken || _controller.switching && _uri == null) return;
     final internal = message.contains(_file.fileId) || message.contains(RegExp(r'://|127\.0\.0\.1|[/\\]\w'));
-    _showError(internal ? 'This video could not be loaded.' : message);
+    final warning = internal ? 'This video could not be loaded.' : message;
+    if (_pending != null && _timeline == null) {
+      _openingError = warning;
+    } else {
+      _showError(warning);
+    }
   }
 
   void _showError(String message) {

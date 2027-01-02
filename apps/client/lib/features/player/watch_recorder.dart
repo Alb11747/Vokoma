@@ -18,10 +18,12 @@ class WatchRecorder {
     // Read before subscribing so a storage error cannot strand listeners.
     _showRanges();
     _controller.onSeek = _onSeek;
+    _controller.onStep = _onStep;
     _controller.seekTarget.addListener(_landed);
     _subscriptions = [
       engine.positionStream.listen((position) {
         if (!_live || _controller.timeline != null && _controller.scrubbing) return;
+        if (_stepFrom != null) _checkStep();
         _tracker.position(_controller.globalSample(position), playing: engine.playing, speed: engine.speed);
         // The position still moves a little after a pause, and with frame
         // steps. Saved only when the app is left, maybe hours later, it would
@@ -71,6 +73,7 @@ class WatchRecorder {
   /// Whether the user did anything. Only opening a video, as the app does on
   /// its start, must not make it the last one played.
   bool _touched = false;
+  Duration? _stepFrom;
   TransportPlayback? _transport;
   Duration? _jumpFrom;
   Duration? _saved;
@@ -87,6 +90,7 @@ class WatchRecorder {
       TransportPlayback transport when transport.remuxing => transport,
       _ => null,
     };
+    _stepFrom = null;
     _tracker.reset();
     _recording = true;
     if (_controller.engine.playing) _onPlaying(true);
@@ -127,6 +131,21 @@ class WatchRecorder {
 
   void _landed() {
     if (_transport != null && _controller.seekTarget.value == null) save();
+  }
+
+  void _onStep(Duration from) {
+    if (!_live) return;
+    // mpv can confirm a stuck back step. The new position can arrive on
+    // either side of completion, so check now and on subsequent samples.
+    _stepFrom = from;
+    _checkStep();
+    if (_touched) _saveSoon();
+  }
+
+  void _checkStep() {
+    if (_controller.actualPosition == _stepFrom) return;
+    _stepFrom = null;
+    _touched = true;
   }
 
   void _onSeek(Duration from, Duration to, {required bool scrubbing}) {
@@ -245,6 +264,7 @@ class WatchRecorder {
     _recording = false;
     _controller.seekTarget.removeListener(_landed);
     _controller.onSeek = null;
+    _controller.onStep = null;
     _settle?.cancel();
     _stopTimers();
     for (final s in _subscriptions) {

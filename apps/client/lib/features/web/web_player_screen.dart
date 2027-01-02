@@ -92,8 +92,8 @@ class _WebPlayerScreenState extends State<WebPlayerScreen> {
   Duration? _resumeAt;
   VoidCallback? _closeWatch;
 
-  /// Ends the question to the server that comes before opening. Null once the
-  /// engine has the file.
+  /// Covers the resume lookup and any conversion check. Once the engine
+  /// has the file, send gestures straight to it for browser activation.
   Completer<void>? _check;
 
   /// Play or Pause pressed during [_check], for the engine.
@@ -128,10 +128,16 @@ class _WebPlayerScreenState extends State<WebPlayerScreen> {
     unawaited(_open());
   }
 
-  @override
-  void dispose() {
+  void _cancelOpen() {
     _attempt++;
     _check?.complete();
+    _check = null;
+    _playWhenReady = false;
+  }
+
+  @override
+  void dispose() {
+    _cancelOpen();
     _hideTimer?.cancel();
     for (final s in _subscriptions) {
       unawaited(s.cancel());
@@ -161,11 +167,11 @@ class _WebPlayerScreenState extends State<WebPlayerScreen> {
     // Pictures must come within one time limit, however many steps it takes.
     final waited = Stopwatch()..start();
     _check?.complete();
-    final check = _check = _mayConvert ? Completer<void>() : null;
+    final check = _check = Completer<void>();
     final answer =
-        check == null
-              ? null
-              : widget.api.details(widget.file.fileId, conversion: true, subtitles: _maySubtitle, abort: check.future)
+        _mayConvert
+              ? widget.api.details(widget.file.fileId, conversion: true, subtitles: _maySubtitle, abort: check.future)
+              : null
           ?..ignore();
     MediaDetails? details;
     _playWhenReady = false;
@@ -183,7 +189,8 @@ class _WebPlayerScreenState extends State<WebPlayerScreen> {
     _update();
     try {
       if (answer == null) {
-        await _engine.open(_uri, fileName: widget.file.name, play: false, start: start);
+        _check = null;
+        await _engine.open(_uri, fileName: widget.file.name, play: _playWhenReady, start: start);
       } else {
         final json = await answer.timeout(BrowserEngine.openTimeout - waited.elapsed);
         if (attempt != _attempt) return;
@@ -347,7 +354,18 @@ class _WebPlayerScreenState extends State<WebPlayerScreen> {
   }
 
   @override
-  Widget build(BuildContext context) => Scaffold(
+  Widget build(BuildContext context) => PopScope(
+    onPopInvokedWithResult: (didPop, _) {
+      // The route stays mounted during the reverse animation. Cancel both
+      // the lookup and any Play already handed to a loading engine.
+      if (!didPop) return;
+      _cancelOpen();
+      if (!_opened) unawaited(_engine.pause());
+    },
+    child: _player(),
+  );
+
+  Widget _player() => Scaffold(
     backgroundColor: Colors.black,
     body: Focus(
       autofocus: true,

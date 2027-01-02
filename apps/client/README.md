@@ -43,6 +43,10 @@ The subset covers kana, Japanese punctuation, full-width ASCII, half-width kana,
 - Import `engine/web_engine.dart` only in browser code. Pass `WebEngine()` to `PlayerController` and mount one bounded `engine.buildView()` per engine. Use `BoxFit.cover` for crop. Subscribe to `errorStream` and `failedStream` before opening a file. Dispose the engine on exit.
 - `api/web_api.dart` binds sync and logout to the first device ID returned by the session endpoint. Both requests include `X-Vokoma-Device`. The server must reject a different device with HTTP 401. The HttpOnly cookie remains the only credential. A 401 ends the tab's sync and returns to sign-in once.
 
+### Checking unmuted startup
+
+In a fresh browser profile with default autoplay restrictions, use generated clips with audible sound, one direct MP4 without conversion and one TS. Delay the initial history sync long enough to press Play once before the resume lookup returns. Verify that playback starts at the saved position with sound, or that a browser refusal leaves a visible Play button and a clear prompt and the next click starts sound. Repeat with a second press before sync returns and with Back just before it returns. Neither case should produce sound. Muted tests cannot verify browser activation.
+
 ### Browser watch history
 
 Serve the sqlite3.dart **3.9.4** release's `sqlite3.wasm` at `/sqlite3.wasm` with type `application/wasm`. Use the matching pinned build for the client and Chrome fixtures. With the file staged at `test/sqlite3.wasm`, run `flutter test --platform chrome test/web_watch_chrome.dart`. The fixture uses generated device IDs and an HTTP test client.
